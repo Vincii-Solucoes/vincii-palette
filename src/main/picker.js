@@ -105,14 +105,21 @@ function listDir(dir, exts) {
 /**
  * Coordena um pedido por vez: manda o diálogo para a barra (sendCommand('picker', spec)) e espera
  * shell:picker-result. open() resolve com caminhos (ou null), save() com um caminho (ou null).
+ * Pedidos que chegam com um diálogo aberto (dois downloads terminando juntos, download com o anexar aberto)
+ * esperam a vez — antes, o pedido novo cancelava o anterior e o download era apagado.
  */
 function createPicker({ sendCommand, fromShell }) {
   let pending = null;
+  const queue = [];
+  const next = () => {
+    if (pending || !queue.length) return;
+    pending = queue.shift();
+    sendCommand('picker', pending.spec);
+  };
   const request = (spec) =>
     new Promise((resolve) => {
-      if (pending) pending.resolve(null);
-      pending = { resolve, spec };
-      sendCommand('picker', spec);
+      queue.push({ resolve, spec });
+      next();
     });
 
   ipcMain.handle('shell:picker-list', (event, dir, all) => {
@@ -123,6 +130,7 @@ function createPicker({ sendCommand, fromShell }) {
     if (!fromShell(event) || !pending) return;
     const { resolve, spec } = pending;
     pending = null;
+    setTimeout(next, 0); // o próximo da fila abre depois que a barra fechou este
     if (result == null) return resolve(null);
     if (spec.kind === 'save') {
       const chosen = String(result);
@@ -143,7 +151,7 @@ function createPicker({ sendCommand, fromShell }) {
       return request({ kind: 'save', title: title || 'Salvar arquivo', suggestedName, exts: null, kinds: [], start: special('downloads') || app.getPath('home'), places: places() });
     },
     cancel() {
-      if (pending) pending.resolve(null);
+      for (const item of [pending, ...queue.splice(0)]) if (item) item.resolve(null);
       pending = null;
     },
   };

@@ -132,7 +132,8 @@ function closeModal() {
 
 /** Fecha o diálogo atual ou volta ao que o abriu (ex.: Editar conta aberto pelas configurações). */
 function dismiss() {
-  if (modal && modal.back) openModal({ type: modal.back });
+  if (modal && modal.type === 'picker' && picker) finishPicker(null); // Esc/clique fora no seletor: cancela e volta ao diálogo de origem
+  else if (modal && modal.back) openModal({ type: modal.back });
   else closeModal();
 }
 
@@ -175,6 +176,7 @@ function createAccountButton() {
   button.addEventListener('dragend', () => {
     dragId = null;
     button.classList.remove('dragging');
+    if (!modal) api.focusActive(); // o teclado volta para o WhatsApp (Ctrl/Cmd+V, digitação)
   });
   button.addEventListener('dragover', (event) => {
     if (!dragId || dragId === button.dataset.id) return;
@@ -203,7 +205,6 @@ function updateAccountButton(button, account, index) {
   button.classList.toggle('muted', !!account.muted);
   button.classList.toggle('loading', !account.loaded);
   button.classList.toggle('ringing', !!account.ringing);
-  button.classList.toggle('audible', !account.ringing && !!account.audible && !active);
   button.classList.toggle('warn-state', !!account.needsLink);
   button.style.setProperty('--c', account.color);
   const parts = [];
@@ -242,8 +243,13 @@ function renderContent() {
   // Não reconstrói o formulário a cada atualização (perderia o que está sendo digitado); as configurações
   // só são reconstruídas quando algo que elas mostram muda (não a cada som ou mensagem), mantendo a rolagem.
   const isSettings = key === 'settings:';
-  const nextSettingsKey = isSettings ? JSON.stringify([state.settings, state.update, state.media, state.spellOptions, state.accounts.map((a) => [a.id, a.name, a.color, a.avatar, a.icon, (a.image || '').length, (a.photo || '').length, a.needsLink]), fileDialogTest, notificationTest]) : '';
-  if (key === contentKey && (!isSettings || nextSettingsKey === settingsKey)) return;
+  const nextSettingsKey = isSettings ? JSON.stringify([state.settings, { ...state.update, percent: 0, since: 0 }, state.media, state.spellOptions, state.accounts.map((a) => [a.id, a.name, a.color, a.avatar, a.icon, (a.image || '').length, (a.photo || '').length, a.needsLink]), fileDialogTest, notificationTest]) : '';
+  if (key === contentKey && (!isSettings || nextSettingsKey === settingsKey)) {
+    // Progresso do download muda só o texto: reconstruir o painel a cada evento perdia cliques e foco nas configurações
+    const label = isSettings && state.update && state.update.status === 'downloading' ? $('.update-label') : null;
+    if (label) label.textContent = `Baixando a versão ${state.update.version}… ${state.update.percent || 0}%`;
+    return;
+  }
   contentKey = key;
   settingsKey = nextSettingsKey;
   const main = $('#content');
@@ -277,9 +283,27 @@ const joinPath = (dir, name) => (state.platform === 'win32' ? (dir.endsWith('\\'
 const formatSize = (bytes) => (bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`);
 
 function openPicker(spec) {
-  picker = { spec, dir: spec.start, parent: null, entries: [], selected: new Set(), error: '', showAll: false, els: null };
+  // Pedido feito de dentro de um diálogo (ex.: "Escolher imagem…" na conta, "Testar seletor" nas configurações): o
+  // seletor entra no lugar dele e, ao terminar, o diálogo volta como estava (com o que já foi digitado)
+  const main = $('#content');
+  const saved = modal && modal.type !== 'picker' ? { modal, contentKey, settingsKey, className: main.className, nodes: [...main.childNodes], scrollTop: main.scrollTop } : picker ? picker.saved : null;
+  picker = { spec, dir: spec.start, parent: null, entries: [], selected: new Set(), error: '', showAll: false, els: null, saved };
+  contentKey = ''; // sempre desenha o painel do pedido novo
   openModal({ type: 'picker' });
   loadDir(spec.start);
+}
+
+function restoreModal(saved) {
+  logModal('restore', saved.modal);
+  const main = $('#content');
+  modal = saved.modal;
+  main.className = saved.className;
+  main.replaceChildren(...saved.nodes);
+  main.scrollTop = saved.scrollTop;
+  contentKey = saved.contentKey;
+  settingsKey = saved.settingsKey;
+  api.setModal(true);
+  render();
 }
 
 async function loadDir(dir) {
@@ -297,9 +321,11 @@ async function loadDir(dir) {
 
 function finishPicker(result) {
   if (!picker) return;
+  const { saved } = picker;
   picker = null;
   api.pickerResult(result);
-  closeModal();
+  if (saved) restoreModal(saved);
+  else closeModal();
 }
 
 function submitPicker() {
@@ -324,7 +350,7 @@ function pickerPanel() {
   const nameInput = spec.kind === 'save' ? el('input', { class: 'input', type: 'text', value: spec.suggestedName || '', spellcheck: 'false' }) : null;
   const okBtn = el('button', { type: 'submit', class: 'btn primary', text: spec.kind === 'save' ? 'Salvar aqui' : spec.multiple ? 'Anexar selecionados' : 'Escolher' });
   const allBtn = spec.exts
-    ? el('button', { type: 'button', class: 'chip picker-all', text: 'Mostrar todos os arquivos', onclick: () => { p.showAll = !p.showAll; allBtn.classList.toggle('active', p.showAll); loadDir(p.dir); } })
+    ? el('button', { type: 'button', class: 'chip picker-all', text: 'Mostrar todos os arquivos', onclick: () => { p.showAll = !p.showAll; allBtn.classList.toggle('on', p.showAll); loadDir(p.dir); } })
     : null;
   p.els = { pathBar, list, status, nameInput, okBtn };
   return el('form', { class: 'panel picker', onsubmit: (event) => { event.preventDefault(); submitPicker(); } }, [
@@ -457,9 +483,11 @@ function accountForm(id) {
       const name = nameInput.value.trim();
       if (!name) return nameInput.focus();
       const data = { name, color, avatar, icon, image };
+      // Fecha antes de esperar a resposta: um seletor que chegue nesse intervalo (download terminando) não pode
+      // ser cancelado nem devolver o formulário de uma conta já criada
+      dismiss();
       if (existing) await api.update(existing.id, data);
       else await api.add(data);
-      dismiss();
     },
   }, [
     el('h2', { text: existing ? 'Editar conta' : 'Nova conta' }),
@@ -676,7 +704,7 @@ function settingsPanel() {
   items.push(
     el('h3', { text: 'Sobre' }),
     el('p', { class: 'hint small', text: `Palette ${state.version} · Vincii · Electron ${state.versions.electron || ''} · Chrome ${state.versions.chrome || ''}` }),
-    el('div', { class: `status ${update.status === 'error' ? 'bad' : update.status === 'downloaded' || update.status === 'available' ? 'ok' : ''}` }, [el('b', { text: 'Atualizações' }), el('span', { text: UPDATE_LABELS[update.status] || '' })]),
+    el('div', { class: `status ${update.status === 'error' ? 'bad' : update.status === 'downloaded' || update.status === 'available' ? 'ok' : ''}` }, [el('b', { text: 'Atualizações' }), el('span', { class: 'update-label', text: UPDATE_LABELS[update.status] || '' })]),
     updateActions.length ? el('div', { class: 'actions' }, updateActions) : null,
     el('p', { class: 'hint small', text: 'Cada conta usa o WhatsApp Web oficial numa sessão isolada; o Palette só organiza as janelas, notificações e permissões.' }),
     el('div', { class: 'actions' }, [el('button', { type: 'button', class: 'btn primary', text: 'Fechar', onclick: closeModal })]),
@@ -713,9 +741,21 @@ $('#settings').addEventListener('click', () => (modal && modal.type === 'setting
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && modal) dismiss();
 });
-// Clique fora do painel (no fundo escuro) fecha o diálogo
+// Clique fora do painel (no fundo escuro) fecha o diálogo — só se começou e terminou no fundo: arrastar uma seleção de
+// texto de dentro do painel para fora (ou de fora para dentro) não pode fechar o formulário
+const isBackdrop = (event) => event.target === event.currentTarget || event.target.classList.contains('drag-strip');
+let downOnBackdrop = false;
+let upOnBackdrop = true;
+$('#content').addEventListener('mousedown', (event) => {
+  downOnBackdrop = isBackdrop(event);
+  upOnBackdrop = true;
+});
+$('#content').addEventListener('mouseup', (event) => {
+  upOnBackdrop = isBackdrop(event);
+});
 $('#content').addEventListener('click', (event) => {
-  if (modal && (event.target === event.currentTarget || event.target.classList.contains('drag-strip'))) dismiss();
+  if (modal && downOnBackdrop && upOnBackdrop && isBackdrop(event)) dismiss();
+  downOnBackdrop = false;
 });
 // Links dentro da área de conteúdo abrem no navegador
 document.addEventListener('click', (event) => {

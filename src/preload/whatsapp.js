@@ -9,6 +9,9 @@
 //    nome. Avisa o main (wa:incoming-call / wa:call-ended após 3 s sem sinal), que marca a conta, mostra a
 //    janelinha e, opcionalmente, troca para ela; atender/recusar (wa:call-action) clica o botão do WhatsApp.
 // 3. A comunicação página → preload sai por eventos DOM e atributos; não há ponte exposta no window.
+// 4. Diagnóstico do colar e dos quadros: o WhatsApp só conclui o envio de um print colado depois de um quadro
+//    (requestAnimationFrame → ui_idle); sem quadros ele fica em "Rascunho". Cada colar com arquivo e cada Enter
+//    conferem se a página está desenhando (wa:frames) — o main registra em calls.log e recupera a view.
 const { ipcRenderer, webFrame } = require('electron');
 
 // pt-BR do WhatsApp Web: "Ligação de voz recebida (de X)" (título da aba, Notification e mini player); "chamada" fica por garantia
@@ -107,6 +110,11 @@ let callNotificationText = '';
 let callTitleAt = 0;
 let callTitleCaller = '';
 let callTitleKind = '';
+// Depois de Atender/Recusar o botão continua na tela (desabilitado) enquanto o WhatsApp pede o microfone e conecta, e o
+// título ainda alterna: isso não é outra chamada. Sem a trava, o toque e a janelinha voltavam e um novo Atender não
+// fazia nada. Solta quando botão e título somem por 4,5 s ou em 20 s (Atender que falhou volta a tocar).
+let actedUntil = 0;
+let actedSeen = 0;
 
 const callKind = (text) => (/v[ií]deo/i.test(text || '') ? 'Ligação de vídeo recebida' : 'Ligação de voz recebida');
 
@@ -116,6 +124,11 @@ function callSnapshot() {
   const title = document.title || '';
   const now = Date.now();
   if (ringing && ringing.sawButton && !accept) return null; // o mini player apareceu e sumiu: atendida, recusada ou ignorada
+  if (now < actedUntil) {
+    if (accept || CALL_RE.test(title)) actedSeen = now;
+    if (now - actedSeen < 4500) return null;
+    actedUntil = 0;
+  }
   if (CALL_RE.test(title)) {
     // o WhatsApp alterna o título (2 s normal, 2 s chamada): vale como sinal por 4,5 s depois da última vez visto
     callTitleAt = now;
@@ -179,10 +192,62 @@ ipcRenderer.on('wa:call-action', (_event, action) => {
   const target = exact || fallback();
   if (target) {
     target.click();
-    stopRinging(); // o usuário agiu: encerra o toque na hora (o WhatsApp some com o botão em seguida)
+    actedUntil = Date.now() + 20000;
+    actedSeen = Date.now();
+    stopRinging(); // o usuário agiu: encerra o toque na hora
   }
   ipcRenderer.send('wa:call-action-result', action, !!target);
 });
+
+// ---------- colar e quadros ----------
+// O mundo isolado vê os mesmos eventos DOM da página. Só olha kind/type dos itens: ler .files ou getAsFile() faria o
+// Chromium buscar a imagem na área de transferência de novo, e isso pesaria justamente no colar de um print
+let probing = false;
+function probeFrames(reason, reportOk) {
+  if (probing) return;
+  probing = true;
+  let done = false;
+  const finish = (ok) => {
+    if (done) return;
+    done = true;
+    probing = false;
+    if (!ok || reportOk) ipcRenderer.send('wa:frames', reason, ok, document.visibilityState);
+  };
+  requestAnimationFrame(() => finish(true));
+  // Página ocupada (tarefa longa) atrasa o timer junto com o quadro: nesse caso dá mais uma chance antes de acusar
+  const started = performance.now();
+  let retried = false;
+  const check = () => {
+    if (done) return;
+    if (!retried && performance.now() - started > 2000) {
+      retried = true;
+      setTimeout(check, 1000);
+      return;
+    }
+    finish(false);
+  };
+  setTimeout(check, 1500);
+}
+document.addEventListener(
+  'paste',
+  (event) => {
+    const data = event.clipboardData;
+    const kinds = data ? Array.from(data.items, (item) => [item.kind, item.type]) : [];
+    const items = kinds.slice(0, 8).map(([kind, type]) => `${kind}:${type}`);
+    const files = kinds.filter(([kind]) => kind === 'file').length;
+    ipcRenderer.send('wa:paste', { items, files, editable: !!(event.target && event.target.isContentEditable) });
+    if (files) setTimeout(() => probeFrames('colar', true), 300);
+  },
+  true,
+);
+document.addEventListener(
+  'keydown',
+  (event) => {
+    if (event.key === 'Enter' && !event.shiftKey) setTimeout(() => probeFrames('enviar', false), 300);
+  },
+  true,
+);
+ipcRenderer.on('wa:frame-probe', (_event, reason) => probeFrames(String(reason || 'vigia'), false));
 
 // ---------- estado de login (QR code x app logado) e foto do perfil ----------
 let lastLogin;
@@ -248,7 +313,10 @@ function sendProfilePhoto() {
   } catch {}
 }
 
+// Pop-out da ligação e outras janelas abertas pela conta não têm lista de conversas: não falam pelo login da conta
+const isPopup = !!window.opener || location.pathname.startsWith('/call');
 window.addEventListener('DOMContentLoaded', () => {
+  if (isPopup) return;
   setTimeout(checkLogin, 2500);
   setInterval(checkLogin, 5000);
   setInterval(sendProfilePhoto, 10 * 60 * 1000);

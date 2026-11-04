@@ -17,6 +17,8 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 .who { color: var(--text); }
 .account { color: var(--muted); font-size: 12px; }
 .actions { flex: none; display: flex; gap: 10px; -webkit-app-region: no-drag; }
+/* Clique no avatar ou no texto abre a conta (região de arrasto engolia o clique); arrastar continua pelas bordas */
+.avatar, .info { -webkit-app-region: no-drag; cursor: pointer; }
 .btn { width: 42px; height: 42px; border-radius: 50%; border: 0; display: grid; place-items: center; color: #fff; cursor: pointer; transition: transform 0.12s ease, filter 0.12s ease; }
 .btn svg { width: 20px; height: 20px; }
 .btn:hover { transform: scale(1.06); filter: brightness(1.1); }

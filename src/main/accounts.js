@@ -6,7 +6,7 @@
 const { EventEmitter } = require('node:events');
 const crypto = require('node:crypto');
 const path = require('node:path');
-const { Menu, WebContentsView, clipboard, session, shell } = require('electron');
+const { Menu, WebContentsView, clipboard, dialog, session, shell } = require('electron');
 const { RAIL_WIDTH, FRAME_MARGIN, FRAME_RADIUS, WA_URL, WA_ORIGIN, ACCOUNT_COLORS, BG, MAX_NAME_LENGTH, AVATAR_KINDS, ACCOUNT_ICON_KEYS, MAX_IMAGE_DATA_URL } = require('./constants');
 
 // Título da aba durante uma chamada recebida (pt-BR usa "Ligação"; "chamada" por garantia)
@@ -14,6 +14,16 @@ const CALL_TITLE_RE = /(liga[çc][ãa]o|chamada) de (voz|v[ií]deo) recebida|inc
 const { configureSession, applySpellLanguages, USER_AGENT } = require('./wa-session');
 
 const PRELOAD = path.join(__dirname, '..', 'preload', 'whatsapp.js');
+// Página do WhatsApp de verdade: prefixo deixaria passar https://web.whatsapp.com@outro.site e
+// https://web.whatsapp.com.outro.site; só `origin` deixaria passar blob:https://web.whatsapp.com/… (o que trocaria a página)
+const isWaUrl = (url) => {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && parsed.origin === WA_ORIGIN;
+  } catch {
+    return false;
+  }
+};
 const partitionOf = (id) => `persist:wa-${id}`;
 
 const offlineHtml = (detail) => `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>WhatsApp</title>
@@ -130,7 +140,7 @@ class AccountManager extends EventEmitter {
     // Popups do próprio WhatsApp Web viram janelas de verdade com a mesma sessão: é assim que a tela da chamada
     // (voz/vídeo) abre. Negar isso (ou mandar para o navegador do sistema) fazia a chamada não conectar.
     wc.setWindowOpenHandler(({ url }) => {
-      if (url.startsWith(WA_ORIGIN) || url === 'about:blank') {
+      if (isWaUrl(url) || url === 'about:blank') {
         return {
           action: 'allow',
           overrideBrowserWindowOptions: {
@@ -153,7 +163,10 @@ class AccountManager extends EventEmitter {
       this.popups.set(popupWc, account.id);
       this.emit('popup', account.id, details && details.url);
       popupWc.on('will-navigate', (event, url) => {
-        if (!url.startsWith(WA_ORIGIN) && url !== 'about:blank') event.preventDefault();
+        if (!isWaUrl(url) && url !== 'about:blank') event.preventDefault();
+      });
+      popupWc.on('will-redirect', (event, url, _isInPlace, isMainFrame) => {
+        if (isMainFrame && !isWaUrl(url) && url !== 'about:blank') event.preventDefault();
       });
       child.on('page-title-updated', (event) => event.preventDefault()); // mantém "Ligação · conta"
       popupWc.once('destroyed', () => {
@@ -164,12 +177,12 @@ class AccountManager extends EventEmitter {
     // A view só navega dentro do WhatsApp Web; qualquer outro destino (clique ou redirecionamento do
     // servidor) é bloqueado e, se for http(s), vai para o navegador do sistema.
     wc.on('will-navigate', (event, url) => {
-      if (url.startsWith(WA_ORIGIN)) return;
+      if (isWaUrl(url)) return;
       event.preventDefault();
       if (/^https?:\/\//i.test(url)) shell.openExternal(url);
     });
     wc.on('will-redirect', (event, url, _isInPlace, isMainFrame) => {
-      if (isMainFrame && !url.startsWith(WA_ORIGIN)) event.preventDefault();
+      if (isMainFrame && !isWaUrl(url)) event.preventDefault();
     });
     // O WhatsApp Web põe as não lidas no título: "(3) WhatsApp"
     // (ao chegar mensagem o título pisca; espera assentar para não redesenhar a barra a cada piscada)
@@ -200,6 +213,7 @@ class AccountManager extends EventEmitter {
     });
     wc.on('did-finish-load', () => {
       entry.loaded = true;
+      entry.forceUnload = false;
       entry.crashes = 0;
       this.pushMuted(account.id);
       this.emit('change', this.state());
@@ -208,9 +222,28 @@ class AccountManager extends EventEmitter {
       if (!isMainFrame || code === -3) return; // -3 = navegação abortada (normal)
       wc.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(offlineHtml(description)));
     });
+    // Diagnóstico (userData/calls.log): travamentos e quedas da página deixam rastro
+    wc.on('unresponsive', () => this.emit('diag', `página travada conta="${account.name}"`));
+    wc.on('responsive', () => this.emit('diag', `página voltou a responder conta="${account.name}"`));
+    // Recarregar pedido pelo usuário com algo pendente na página (mensagem no relógio, edição, ligação): o WhatsApp
+    // bloqueia a saída (beforeunload) e a recarga morria calada, com o avatar esmaecido para sempre. Pergunta antes.
+    wc.on('will-prevent-unload', (event) => {
+      if (!entry.forceUnload) return;
+      entry.forceUnload = false;
+      const response = dialog.showMessageBoxSync(this.win, {
+        type: 'warning',
+        buttons: ['Recarregar mesmo assim', 'Cancelar'],
+        defaultId: 1,
+        cancelId: 1,
+        message: `A conta "${account.name}" ainda tem algo pendente (mensagem enviando ou ligação).`,
+        detail: 'Recarregar agora pode perder o que não foi enviado.',
+      });
+      if (response === 0) event.preventDefault();
+    });
     // Renderer caiu: recarrega com recuo crescente e desiste depois de 3 vezes seguidas (evita laço de crash)
     wc.on('render-process-gone', (_event, details) => {
       if (details.reason === 'clean-exit') return;
+      this.emit('diag', `página caiu conta="${account.name}" motivo=${details.reason} código=${details.exitCode}`);
       entry.crashes = (entry.crashes || 0) + 1;
       if (entry.crashes > 3) return console.error(`[contas] ${account.name}: renderer caiu ${entry.crashes}x (${details.reason}); use Recarregar`);
       setTimeout(() => !wc.isDestroyed() && wc.loadURL(WA_URL), 1500 * entry.crashes);
@@ -277,6 +310,29 @@ class AccountManager extends EventEmitter {
     return true;
   }
 
+  /**
+   * Depois de Atender/Recusar o WhatsApp ainda alterna o título por um tempo: não é outra chamada. Solta quando o título
+   * some por 4,5 s (ele alterna a cada 2 s) ou em 20 s, para uma chamada nova de verdade voltar a tocar.
+   */
+  markCallActed(id) {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    entry.callActedUntil = Date.now() + 20000;
+    entry.callActedSeen = Date.now();
+  }
+
+  callActedRecently(id) {
+    const entry = this.entries.get(id);
+    if (!entry || !entry.callActedUntil) return false;
+    const now = Date.now();
+    if (now < entry.callActedUntil && now - entry.callActedSeen < 4500) {
+      entry.callActedSeen = now;
+      return true;
+    }
+    entry.callActedUntil = 0;
+    return false;
+  }
+
   focusActive() {
     if (this.modalOpen) return;
     const wc = this.activeWebContents();
@@ -293,6 +349,12 @@ class AccountManager extends EventEmitter {
     return entry && !entry.view.webContents.isDestroyed() ? entry.view.webContents : null;
   }
 
+  /** Id da conta só para a view principal (pop-outs da chamada não contam: não têm lista de conversas nem foto). */
+  viewIdOf(webContents) {
+    for (const [id, { view }] of this.entries) if (view.webContents === webContents) return id;
+    return null;
+  }
+
   idOf(webContents) {
     for (const [id, { view }] of this.entries) if (view.webContents === webContents) return id;
     return this.popups.get(webContents) || null;
@@ -301,7 +363,8 @@ class AccountManager extends EventEmitter {
   // ---------- ações ----------
 
   select(id) {
-    if (!this.find(id) || id === this.activeId) return;
+    if (!this.find(id)) return;
+    if (id === this.activeId) return this.focusActive(); // clique no avatar da conta já ativa: o teclado volta ao WhatsApp
     this.activeId = id;
     this.applyVisibility();
     this.changed();
@@ -384,14 +447,49 @@ class AccountManager extends EventEmitter {
   reload(id = this.activeId) {
     const entry = id ? this.entries.get(id) : null;
     if (!entry) return;
+    const wc = entry.view.webContents;
     entry.loaded = false;
-    entry.view.webContents.loadURL(WA_URL);
+    entry.forceUnload = true;
     this.emit('change', this.state());
+    // Recarga cancelada (o usuário escolheu Cancelar): a página continua a mesma e já estava carregada. A rejeição
+    // chega com a navegação ainda terminando: decide só quando ela parar
+    const settle = () => {
+      if (wc.isDestroyed() || entry.loaded || wc.isLoading()) return;
+      entry.loaded = true;
+      entry.forceUnload = false;
+      this.emit('change', this.state());
+    };
+    wc.loadURL(WA_URL).catch(() => {
+      if (wc.isDestroyed()) return;
+      if (wc.isLoading()) wc.once('did-stop-loading', settle);
+      else settle();
+    });
+  }
+
+  /**
+   * Página sem quadros (requestAnimationFrame parado) na conta na tela: o WhatsApp só conclui o envio de mídia colada
+   * depois de um quadro (ui_idle), então sem quadros o print fica em "Rascunho". Força o redesenho e, se for a conta
+   * visível, esconde e mostra a view de novo para o compositor voltar a entregar quadros.
+   */
+  recoverFrames(id) {
+    const entry = this.entries.get(id);
+    if (!entry || entry.view.webContents.isDestroyed()) return;
+    entry.view.webContents.invalidate();
+    if (id !== this.activeId || this.modalOpen) return;
+    entry.view.setVisible(false);
+    setTimeout(() => {
+      if (this.entries.get(id) !== entry || entry.view.webContents.isDestroyed()) return;
+      entry.view.setVisible(id === this.activeId && !this.modalOpen);
+      this.focusActive();
+    }, 50);
   }
 
   openInActive(url) {
     const wc = this.activeWebContents();
-    if (wc && url.startsWith(WA_ORIGIN)) wc.loadURL(url);
+    if (!wc || !isWaUrl(url)) return;
+    const entry = this.entries.get(this.activeId);
+    if (entry) entry.forceUnload = true;
+    wc.loadURL(url).catch(() => {});
   }
 
   zoom(delta) {

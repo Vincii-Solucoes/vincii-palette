@@ -1,7 +1,7 @@
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    xvfb x11-utils x11-xserver-utils imagemagick dbus-x11 ca-certificates fonts-dejavu-core \
+    xvfb x11-utils x11-xserver-utils imagemagick dbus-x11 ca-certificates fonts-dejavu-core xdotool \
     libgtk-3-0t64 libnss3 libasound2t64 libxss1 libgbm1 libatk-bridge2.0-0t64 libdrm2 libxkbcommon0 libnotify4 libsecret-1-0 libayatana-appindicator3-1 xdg-utils \
     && rm -rf /var/lib/apt/lists/*
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-gi gir1.2-glib-2.0 && rm -rf /var/lib/apt/lists/*

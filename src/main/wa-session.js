@@ -124,8 +124,10 @@ function configureSession(ses, { spellLanguages, getSettings = () => ({}), pickS
       item.setSavePath(tmpPath);
       item.once('done', async (_e, state) => {
         if (state !== 'completed') return;
-        const dest = await pickSave({ suggestedName: name });
-        if (!dest) return fs.rm(tmpPath, { force: true }, () => {});
+        const chosen = await pickSave({ suggestedName: name });
+        if (!chosen) return fs.rm(tmpPath, { force: true }, () => {});
+        // Nome que já existe na pasta: salva como "nome (2).ext" em vez de sobrescrever sem perguntar
+        const dest = fs.existsSync(chosen) ? uniquePath(path.dirname(chosen), path.basename(chosen)) : chosen;
         try {
           fs.mkdirSync(path.dirname(dest), { recursive: true });
           fs.copyFileSync(tmpPath, dest);

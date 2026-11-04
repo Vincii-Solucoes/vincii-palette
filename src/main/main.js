@@ -5,7 +5,7 @@
 //   Dev:    npm start        (electron .)
 //   Smoke:  npm run smoke    (PALETTE_SMOKE=<pasta> PALETTE_USER_DATA=<perfil> electron . — cria uma
 //           conta de teste, tira screenshots, grava smoke.json e sai)
-const { app, BrowserWindow, Menu, Notification, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, screen, session, shell, systemPreferences } = require('electron');
+const { app, BrowserWindow, ClipboardItem, Menu, Notification, clipboard, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, powerMonitor, screen, session, shell, systemPreferences } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { Store } = require('./store');
@@ -167,11 +167,21 @@ function createWindow() {
   win.on('focus', () => manager.pushAllBackground());
   win.on('blur', () => manager.pushAllBackground());
   manager.on('call-title', (id, text) => {
+    if (manager.callActedRecently(id)) return; // o título ainda alterna depois de Atender/Recusar: não é outra chamada
     const entry = manager.entries.get(id);
     if (entry && entry.ringing) manager.touchRinging(id);
     else onIncomingCall(id, text, null);
   });
   manager.on('popup', (id, url) => logCall(`pop-out aberto conta=${id} url=${url || '?'}`));
+  manager.on('diag', (text) => logCall(text));
+  // Vigia de quadros: com a janela em foco, a conta na tela precisa estar desenhando (o envio de um print colado
+  // depende disso). O preload só responde se a página parou de entregar quadros.
+  // Tela bloqueada ou apagada não entrega quadro a nenhuma janela: só vale com o usuário em atividade.
+  setInterval(() => {
+    if (!win || win.isDestroyed() || !win.isFocused() || win.isMinimized() || manager.modalOpen || !userActive()) return;
+    const wc = manager.activeWebContents();
+    if (wc && !wc.isLoading()) wc.send('wa:frame-probe', 'vigia');
+  }, 20000);
   manager.on('call-cleared', (id) => callPopup.hide(id)); // vigia/título/remoção: a janelinha some junto com o toque
   manager.on('change', onAccountsChanged);
   // Conta vinculada caiu para a página de QR code: avisa para o usuário vincular de novo
@@ -202,8 +212,11 @@ function createWindow() {
   });
   win.on('closed', () => {
     win = null;
+    // Windows/Linux sem bandeja: fechar encerra (a janelinha de chamada e pop-outs não podem segurar o processo vivo)
+    if (!isMac && !SMOKE_DIR) app.quit();
   });
-  if (saved && saved.maximized) win.maximize();
+  // maximize() também mostra a janela: só quando ela aparecer (no início escondido com o sistema, fica escondida)
+  if (saved && saved.maximized) win.once('show', () => !win.isDestroyed() && !win.isMaximized() && win.maximize());
   rebuildMenu(true);
   updateBadges(manager.state());
 }
@@ -470,7 +483,7 @@ function showAccountMenu(id) {
     { type: 'separator' },
     { label: 'Remover conta…', click: () => confirmRemove(id) },
     ...(isDev ? [{ type: 'separator' }, { label: 'Inspecionar conta', click: () => manager.devTools(id) }] : []),
-  ]).popup({ window: win });
+  ]).popup({ window: win, callback: () => setTimeout(() => manager.focusActive(), 0) });
 }
 
 function registerIpc() {
@@ -499,6 +512,7 @@ function registerIpc() {
     const id = manager.idOf(event.sender);
     if (!id) return;
     logCall(`ação ${action} conta=${id} botão ${found ? 'encontrado' : 'NÃO encontrado'}`);
+    if (found) manager.markCallActed(id);
     callPopup.hide(id);
     if (action === 'accept' || !found) {
       manager.select(id);
@@ -507,6 +521,7 @@ function registerIpc() {
   });
   shellHandle('shell:ready', () => fullState());
   shellOn('shell:select', (_event, id) => manager.select(String(id)));
+  shellOn('shell:focus-active', () => manager.focusActive());
   shellHandle('shell:add', (_event, data) => manager.add(sanitizeAccount(data || {})).id);
   shellHandle('shell:update', (_event, id, data) => {
     const ok = !!manager.update(String(id), sanitizeAccount(data || {}, manager.find(String(id)) || {}));
@@ -541,7 +556,6 @@ function registerIpc() {
     manager.setModalOpen(!!open);
     if (open && win && !win.isDestroyed()) {
       win.webContents.focus();
-      isProtocolDefault(true); // o painel de configurações mostra o valor atual
       sendState();
     }
   });
@@ -595,12 +609,27 @@ function registerIpc() {
     callPopup.hide(id);
   });
   ipcMain.on('wa:login-state', (event, loggedIn) => {
-    const id = manager.idOf(event.sender);
+    const id = manager.viewIdOf(event.sender);
     if (id) manager.setLoginState(id, loggedIn === true ? true : loggedIn === false ? false : null);
   });
   ipcMain.on('wa:profile-photo', (event, dataUrl) => {
-    const id = manager.idOf(event.sender);
+    const id = manager.viewIdOf(event.sender);
     if (id) manager.setPhoto(id, dataUrl);
+  });
+  // Colar e quadros (diagnóstico do print que fica em "Rascunho"): registra o que chegou ao colar e, se a página
+  // parou de desenhar, recupera a view
+  ipcMain.on('wa:paste', (event, info) => {
+    const id = manager.idOf(event.sender);
+    const account = id && manager.find(id);
+    const data = info && typeof info === 'object' ? info : {};
+    const items = Array.isArray(data.items) ? data.items.map((i) => String(i).slice(0, 40)).join(',') : '';
+    logCall(`colar conta="${account ? account.name : '?'}" itens=[${items}] arquivos=${Number(data.files) || 0} editável=${!!data.editable} ativa=${manager.activeId === id} janelaFocada=${!!win && !win.isDestroyed() && win.isFocused()}`);
+  });
+  ipcMain.on('wa:frames', (event, reason, ok, visibility) => {
+    const id = manager.viewIdOf(event.sender);
+    const account = id && manager.find(id);
+    logCall(`quadros ${ok ? 'ok' : 'PARADOS'} (${String(reason).slice(0, 20)}) conta="${account ? account.name : '?'}" visibilidade=${String(visibility).slice(0, 10)} ativa=${manager.activeId === id} janelaVisível=${windowVisible()}`);
+    if (!ok && id && windowVisible() && userActive()) manager.recoverFrames(id);
   });
   // Clique numa notificação do WhatsApp: traz a janela e mostra a conta de origem
   ipcMain.on('wa:notification-click', (event) => {
@@ -614,7 +643,14 @@ function registerIpc() {
 
 async function runSmoke(dir) {
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const shot = async (name, wc) => fs.writeFileSync(path.join(dir, name), (await wc.capturePage()).toPNG());
+  const shotErrors = [];
+  const shot = async (name, wc) => {
+    try {
+      fs.writeFileSync(path.join(dir, name), (await wc.capturePage()).toPNG());
+    } catch (e) {
+      shotErrors.push(`${name}: ${e.message}`);
+    }
+  };
   const shellJs = (code) => win.webContents.executeJavaScript(code, true);
   const probe = (code) => manager.activeWebContents().executeJavaScript(code, true).catch((e) => `erro: ${e.message}`);
   const closeModal = () => shellJs(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
@@ -709,6 +745,18 @@ async function runSmoke(dir) {
   info.manager.secondActive = manager.activeId === second.id;
   manager.cycle(1);
   info.manager.cycledBackToFirst = manager.activeId === first;
+  // Som numa conta inativa (mensagem chegando): só o pontinho pisca no canto do avatar; o botão não sai do lugar
+  // (a classe do botão colidia com a do selo e ele caía para o rodapé da janela, e a conta de baixo subia)
+  const railBox = (id) => shellJs(`(() => { const b = document.querySelector('.acc[data-id="${id}"]'); const r = b.getBoundingClientRect(); const dot = b.querySelector('.audible'); const d = dot.getBoundingClientRect(); const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), position: getComputedStyle(b).position, hit: !!hit && b.contains(hit), dotHidden: dot.hidden, dotInside: d.width > 0 && d.left >= r.left - 2 && d.bottom <= r.bottom + 2 }; })()`);
+  const audibleBefore = await railBox(second.id);
+  manager.entries.get(second.id).audible = true;
+  manager.emit('change', manager.state());
+  await delay(400);
+  const audibleDuring = await railBox(second.id);
+  manager.entries.get(second.id).audible = false;
+  manager.emit('change', manager.state());
+  await delay(300);
+  info.manager.audibleRail = { before: audibleBefore, during: audibleDuring, ok: audibleDuring.position === 'relative' && audibleDuring.x === audibleBefore.x && audibleDuring.y === audibleBefore.y && audibleDuring.w === audibleBefore.w && audibleDuring.hit && !audibleDuring.dotHidden && audibleDuring.dotInside };
   // Chamada recebida simulada na conta inativa: aviso com texto + botões, como o WhatsApp Web desenha
   const secondEntry = manager.entries.get(second.id);
   await new Promise((resolve) => {
@@ -741,8 +789,10 @@ async function runSmoke(dir) {
   info.call.titlePopupHidden = !callPopup.isVisible();
   await probe(`document.title = 'WhatsApp'; true`);
   mark('mini player falso');
-  // Mini player como o WhatsApp monta (data-testid reais) na conta inativa
-  await secondJs(`(() => { const d = document.createElement('div'); d.id = 'palette-fake-call'; d.innerHTML = '<div data-testid="voip-call-header"><span data-testid="voip-call-header-name">Fulano</span><span data-testid="voip-call-participant-info-call-state-text">Ligação de voz recebida</span></div><button data-testid="voip-accept-call-button" aria-label="Aceitar">Aceitar</button><button data-testid="voip-reject-call-button" aria-label="Recusar">Recusar</button>'; d.querySelector('[data-testid="voip-accept-call-button"]').addEventListener('click', () => { window.__fakeAccepted = true; }); document.body.appendChild(d); return true; })()`);
+  // Mini player como o WhatsApp monta (data-testid reais) na conta inativa. Como no real, depois do clique o botão
+  // continua na tela (desabilitado depois de 150 ms) e o título alterna até a chamada conectar
+  const fakeCall = () => secondJs(`(() => { const d = document.createElement('div'); d.id = 'palette-fake-call'; d.innerHTML = '<div data-testid="voip-call-header"><span data-testid="voip-call-header-name">Fulano</span><span data-testid="voip-call-participant-info-call-state-text">Ligação de voz recebida</span></div><button data-testid="voip-accept-call-button" aria-label="Aceitar">Aceitar</button><button data-testid="voip-reject-call-button" aria-label="Recusar">Recusar</button>'; const act = (selector, flag) => { const button = d.querySelector(selector); button.addEventListener('click', () => { window[flag] = (window[flag] || 0) + 1; document.title = 'Ligação de voz recebida de Fulano'; setTimeout(() => { button.disabled = true; }, 150); setTimeout(() => { d.remove(); document.title = 'WhatsApp'; }, 2500); }); }; act('[data-testid="voip-accept-call-button"]', '__fakeAccepted'); act('[data-testid="voip-reject-call-button"]', '__fakeDeclined'); document.body.appendChild(d); return true; })()`);
+  await fakeCall();
   await delay(1800);
   await shot('ringing.png', win.webContents);
   Object.assign(info.call, {
@@ -752,19 +802,69 @@ async function runSmoke(dir) {
     ringVisible: await shellJs(`(() => { const r = document.querySelector('.acc.ringing .ring'); if (!r) return false; const s = getComputedStyle(r); return s.display !== 'none' && s.animationName !== 'none'; })()`),
     audibleHidden: await shellJs(`(document.querySelector('.acc.ringing .audible') || { hidden: null }).hidden`),
   });
-  // Janelinha de chamada: aparece com quem liga e a conta; "Atender" clica no botão do WhatsApp (aqui, o falso)
+  // Janelinha de chamada: aparece com quem liga e a conta
   info.call.popupVisible = callPopup.isVisible();
   const popupWc = callPopup.webContents();
   info.call.popupText = popupWc ? await popupWc.executeJavaScript(`[document.getElementById('title').textContent, document.getElementById('who').textContent, document.getElementById('account').textContent].join(' | ')`).catch((e) => `erro: ${e.message}`) : null;
   if (popupWc) await shot('call-popup.png', popupWc);
-  mark('janelinha: atender');
-  manager.select(first); // volta para a primeira: atender pela janelinha deve trazer a segunda
+  // Clique por evento de mouse, não .click(): avatar e texto não podem ser região de arrasto (no macOS ela engole o
+  // clique) e o cartão abre a conta; os botões atendem ou recusam
+  const popupClick = async (selector) => {
+    const p = await popupWc.executeJavaScript(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`);
+    for (const type of ['mouseDown', 'mouseUp']) popupWc.sendInputEvent({ type, x: p.x, y: p.y, button: 'left', clickCount: 1 });
+  };
+  if (popupWc) {
+    info.call.popupRegions = await popupWc.executeJavaScript(`Object.fromEntries(['.card', '.avatar', '.info', '.actions'].map((s) => [s, getComputedStyle(document.querySelector(s)).webkitAppRegion]))`).catch((e) => `erro: ${e.message}`);
+    manager.select(first);
+    await delay(200);
+    await popupClick('#who');
+    await delay(500);
+    info.call.cardOpensAccount = manager.activeId === second.id;
+    info.call.dockVisible = isMac ? app.dock.isVisible() : null;
+  }
+  // Quem ligou desistiu (ou atendeu em outro aparelho): o mini player some sem ação no Palette; toque, anel e janelinha
+  // acabam sozinhos
+  mark('mini player some sozinho');
+  manager.select(first);
   await delay(200);
-  if (popupWc) await popupWc.executeJavaScript(`document.getElementById('accept').click()`).catch(() => {});
-  await delay(800);
-  info.call.acceptedInPage = await secondJs('window.__fakeAccepted === true');
-  info.call.switchedAfterAccept = manager.activeId === second.id;
-  info.call.popupHiddenAfterAccept = !callPopup.isVisible();
+  info.call.popupVisibleBeforeRemove = callPopup.isVisible();
+  await secondJs(`document.getElementById('palette-fake-call').remove(); true`);
+  await delay(4500);
+  info.call.clearedAfterRemove = !secondEntry.ringing;
+  info.call.popupHiddenAfterRemove = !callPopup.isVisible();
+  await delay(400);
+  info.call.railCleared = await shellJs(`!document.querySelector('.acc.ringing')`);
+  // Atender pela janelinha com o botão ainda na tela: traz a conta e o toque NÃO recomeça (só conta "toque de novo" se o
+  // preload ou o título o religarem; a janelinha sozinha não prova nada com a conta na tela e a janela em foco)
+  let incomingAfterAction = 0;
+  const countIncoming = () => {
+    incomingAfterAction++;
+  };
+  ipcMain.on('wa:incoming-call', countIncoming);
+  const sampleNoRing = async (ms) => {
+    let rang = false;
+    for (let t = 0; t < ms; t += 500) {
+      await delay(500);
+      if (secondEntry.ringing) rang = true;
+    }
+    return rang;
+  };
+  mark('janelinha: atender');
+  manager.select(first);
+  await delay(200);
+  await fakeCall();
+  await delay(1800);
+  info.call.popupVisibleForAccept = callPopup.isVisible();
+  incomingAfterAction = 0;
+  if (popupWc) await popupClick('#accept').catch(() => {});
+  const rangAfterAccept = await sampleNoRing(3500);
+  Object.assign(info.call, {
+    acceptedInPage: (await secondJs('window.__fakeAccepted')) === 1,
+    switchedAfterAccept: manager.activeId === second.id,
+    popupHiddenAfterAccept: !callPopup.isVisible(),
+    rangAgainAfterAccept: rangAfterAccept,
+    incomingAfterAccept: incomingAfterAction,
+  });
   mark('popup do WhatsApp');
   // Popup do próprio WhatsApp (tela da chamada): vira janela de verdade, com a mesma sessão
   const windowsBefore = BrowserWindow.getAllWindows().length;
@@ -773,12 +873,26 @@ async function runSmoke(dir) {
   const popups = BrowserWindow.getAllWindows().filter((w) => w !== win && w.webContents !== callPopup.webContents());
   info.call.waPopup = { opened: BrowserWindow.getAllWindows().length > windowsBefore, url: popups[0] ? popups[0].webContents.getURL() : null, title: popups[0] ? popups[0].getTitle() : null };
   for (const w of popups) w.close();
+  // Chamada nova depois da trava tem de tocar; Recusar pela janelinha clica o botão certo e também não religa o toque
+  mark('janelinha: recusar');
+  await delay(4000);
+  manager.select(first);
+  await delay(200);
+  await fakeCall();
+  await delay(1800);
+  info.call.newCallRingsAfterLock = !!secondEntry.ringing;
+  info.call.popupVisibleForDecline = callPopup.isVisible();
+  incomingAfterAction = 0;
+  if (popupWc) await popupClick('#decline').catch(() => {});
+  const rangAfterDecline = await sampleNoRing(3500);
+  Object.assign(info.call, {
+    declinedInPage: (await secondJs('window.__fakeDeclined')) === 1,
+    popupHiddenAfterDecline: !callPopup.isVisible(),
+    rangAgainAfterDecline: rangAfterDecline,
+    incomingAfterDecline: incomingAfterAction,
+  });
+  ipcMain.removeListener('wa:incoming-call', countIncoming);
   mark('fim da chamada falsa');
-  await secondJs(`document.getElementById('palette-fake-call').remove()`);
-  await delay(4500);
-  info.call.clearedAfterRemove = !secondEntry.ringing;
-  await delay(400);
-  info.call.railCleared = await shellJs(`!document.querySelector('.acc.ringing')`);
   manager.select(first);
   manager.reorder([second.id, first]);
   await delay(300);
@@ -796,6 +910,14 @@ async function runSmoke(dir) {
   // 4. Seletor do Palette: <input type=file> da página abre o diálogo da barra; a escolha chega ao input via protocolo
   info.picker = await smokePicker({ dir, wc, shellJs, probe, shot, delay }).catch((e) => ({ erro: e.message }));
   await step('seletor testado');
+  mark('colar e foco');
+
+  // 5. Diálogos, foco do teclado e colar
+  info.extras = {};
+  await smokeExtras({ result: info.extras, dir, wc, shellJs, probe, delay }).catch((e) => {
+    info.extras.erro = e.message;
+  });
+  await step('colar testado');
   mark('fim');
   info.url = wc.getURL();
   info.page = await probe(`(() => ({
@@ -815,6 +937,7 @@ async function runSmoke(dir) {
   info.shell = await shellJs(`(() => ({ accounts: document.querySelectorAll('.acc').length, active: (document.querySelector('.acc.active') || {}).title || null, content: document.getElementById('content').className, modal: JSON.stringify(modal), modalLog }))()`).catch((e) => `erro: ${e.message}`);
   await shot('account.png', wc);
   await shot('shell.png', win.webContents);
+  info.shotErrors = shotErrors;
   fs.writeFileSync(path.join(dir, 'smoke.json'), JSON.stringify(info, null, 2));
   console.log('[smoke]', JSON.stringify(info, null, 2));
 }
@@ -925,6 +1048,140 @@ async function smokePicker({ dir, wc, shellJs, probe, shot, delay }) {
   return result;
 }
 
+async function smokeExtras({ result, dir, wc, shellJs, probe, delay }) {
+  const wcAccountId = manager.viewIdOf(wc);
+  const waitFor = async (code, timeout = 6000, target = shellJs) => {
+    const until = Date.now() + timeout;
+    while (Date.now() < until) {
+      if (await target(code)) return true;
+      await delay(100);
+    }
+    return false;
+  };
+  const esc = () => shellJs(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
+  // Seletor pedido com o formulário de conta aberto ("Escolher imagem…" no Linux): cancelar volta ao formulário com o
+  // nome digitado
+  await shellJs(`document.getElementById('add').click()`);
+  await waitFor(`!!document.querySelector('#content .panel .input')`);
+  await shellJs(`(() => { const i = document.querySelector('#content .panel .input'); i.value = 'Nome digitado'; i.dispatchEvent(new Event('input')); return true; })()`);
+  const pick = picker.open({ accept: 'image/png', title: 'Escolher imagem' });
+  result.pickerOverForm = await waitFor(`!!document.querySelector('.panel.picker')`);
+  await esc();
+  result.pickerCanceled = (await Promise.race([pick, delay(3000).then(() => 'timeout')])) === null;
+  result.formBack = await shellJs(`(() => { const i = document.querySelector('#content .panel .input'); return { modal: JSON.stringify(modal), name: i ? i.value : null, viewsHidden: true }; })()`);
+  result.formBack.viewsHidden = manager.modalOpen;
+  // Clique que começa no campo e termina no fundo (seleção arrastada para fora) não fecha; clique no fundo fecha
+  await shellJs(`(() => { const input = document.querySelector('#content .panel .input'); const content = document.getElementById('content'); input.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); content.dispatchEvent(new MouseEvent('click', { bubbles: true })); return true; })()`);
+  result.dragOutKeepsForm = await shellJs(`!!(modal && modal.type === 'account')`);
+  await shellJs(`(() => { const content = document.getElementById('content'); content.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); content.dispatchEvent(new MouseEvent('click', { bubbles: true })); return true; })()`);
+  result.backdropCloses = await shellJs(`modal === null`);
+  await delay(200);
+  // Dois pedidos de salvar ao mesmo tempo (dois downloads): o segundo espera o primeiro, nenhum é cancelado à força
+  const firstSave = picker.save({ suggestedName: 'um.txt' });
+  const secondSave = picker.save({ suggestedName: 'dois.txt' });
+  result.queue = { firstShown: await waitFor(`(document.querySelector('.panel.picker input.input') || {}).value === 'um.txt'`) };
+  await esc();
+  result.queue.firstResolved = (await Promise.race([firstSave, delay(3000).then(() => 'timeout')])) === null;
+  result.queue.secondShown = await waitFor(`(document.querySelector('.panel.picker input.input') || {}).value === 'dois.txt'`);
+  await esc();
+  result.queue.secondResolved = (await Promise.race([secondSave, delay(3000).then(() => 'timeout')])) === null;
+  await waitFor(`modal === null`);
+  await delay(300);
+  // Campo editável de teste na conta (a página de QR code não tem a caixa de mensagem)
+  await probe(`(() => { const ed = document.createElement('div'); ed.id = 'palette-paste-test'; ed.contentEditable = 'true'; ed.style.cssText = 'position:fixed;left:20px;top:20px;width:240px;height:80px;z-index:2147483647;background:#fff;color:#000'; window.__pastes = []; ed.addEventListener('paste', (e) => { window.__pastes.push({ files: e.clipboardData.files.length, types: [...e.clipboardData.types], at: Date.now() }); e.preventDefault(); }); document.body.appendChild(ed); ed.focus(); return true; })()`);
+  // Clique no avatar da conta que já está na tela: o teclado volta para o WhatsApp (antes ficava na barra)
+  win.focus();
+  await delay(300);
+  win.webContents.focus();
+  await delay(200);
+  const before = { view: wc.isFocused(), shell: win.webContents.isFocused() };
+  const point = await shellJs(`(() => { const r = document.querySelector('.acc.active').getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`);
+  for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, x: point.x, y: point.y, button: 'left', clickCount: 1 });
+  await delay(500);
+  result.focusBack = { windowFocused: win.isFocused(), before, viewFocused: wc.isFocused(), shellFocused: win.webContents.isFocused(), pageEditorFocused: await probe(`document.activeElement && document.activeElement.id === 'palette-paste-test'`) };
+  // Colar com arquivo: o preload registra e confere que a página segue desenhando (sem quadros o print vira Rascunho)
+  const logFile = path.join(app.getPath('userData'), 'calls.log');
+  const logBefore = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').length : 0;
+  await probe(`(() => { const dt = new DataTransfer(); dt.items.add(new File([new Uint8Array([137, 80, 78, 71])], 'print.png', { type: 'image/png' })); document.getElementById('palette-paste-test').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); return true; })()`);
+  await delay(2500);
+  const logAfter = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').slice(logBefore) : '';
+  result.pasteDiag = { logged: /colar conta=.*arquivos=1/.test(logAfter), framesOk: /quadros ok \(colar\)/.test(logAfter), lines: logAfter.trim().split('\n').slice(-3) };
+  // Vigia: página sem quadros é recuperada (simula a resposta "parados" do preload)
+  const vis = [];
+  const entry = manager.entries.get(manager.activeId);
+  const origSet = entry.view.setVisible.bind(entry.view);
+  entry.view.setVisible = (v) => {
+    vis.push(v);
+    origSet(v);
+  };
+  manager.recoverFrames(manager.activeId);
+  await delay(300);
+  entry.view.setVisible = origSet;
+  result.recoverFrames = { toggled: vis.join(','), visibleAfter: entry.view.getVisible() };
+  // Colar de verdade pela área de transferência (só no contêiner de teste: no Mac não mexe na área de transferência
+  // do usuário): menu Colar e Ctrl+V do teclado (xdotool, de fora do app) chegam uma vez só, com o arquivo
+  if (process.env.PALETTE_SMOKE_CLIPBOARD) {
+    const icon = [path.join(__dirname, '..', '..', 'build', 'icon.png'), path.join(process.resourcesPath || '', 'build', 'icon.png')].find((p) => fs.existsSync(p));
+    await clipboard.write([new ClipboardItem({ 'image/png': new Blob([nativeImage.createFromPath(icon).toPNG()], { type: 'image/png' }) })]);
+    await probe(`window.__pastes = []; document.getElementById('palette-paste-test').focus(); true`);
+    wc.focus();
+    wc.paste();
+    await delay(1200);
+    result.menuPaste = await probe('window.__pastes');
+    // Foco na barra e clique no avatar da conta ativa antes do Ctrl+V (o caso relatado)
+    await probe(`window.__pastes = []; true`);
+    win.webContents.focus();
+    await delay(150);
+    for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, x: point.x, y: point.y, button: 'left', clickCount: 1 });
+    await delay(400);
+    fs.writeFileSync(path.join(dir, 'paste-ready'), String(Date.now()));
+    await waitFor('window.__pastes.length > 0', 25000, probe);
+    await delay(1500);
+    result.keyboardPaste = await probe('window.__pastes');
+  }
+  // Formulário de nova conta enviado de verdade: fecha na hora e a conta entra
+  const before2 = manager.accounts.length;
+  await shellJs(`document.getElementById('add').click()`);
+  await waitFor(`!!document.querySelector('#content .panel .input')`);
+  await shellJs(`(() => { const i = document.querySelector('#content .panel .input'); i.value = 'Conta do formulário'; i.dispatchEvent(new Event('input')); i.form.requestSubmit(); return true; })()`);
+  await delay(600);
+  const created = manager.accounts.find((a) => a.name === 'Conta do formulário');
+  result.formSubmit = { added: manager.accounts.length === before2 + 1, modalClosed: await shellJs('modal === null'), viewsBack: !manager.modalOpen };
+  if (created) await manager.remove(created.id);
+  await delay(300);
+  manager.select(wcAccountId);
+  await delay(300);
+  // Recarregar com algo pendente na página (beforeunload com gesto do usuário): pergunta; Cancelar deixa a página e o
+  // avatar como estavam, "Recarregar mesmo assim" recarrega
+  const reloadEntry = manager.entries.get(wcAccountId);
+  const realBox = dialog.showMessageBoxSync;
+  let asked = 0;
+  await probe(`window.addEventListener('beforeunload', (e) => { e.preventDefault(); e.returnValue = ''; }); true`);
+  for (const type of ['mouseDown', 'mouseUp']) wc.sendInputEvent({ type, x: 60, y: 60, button: 'left', clickCount: 1 });
+  await delay(300);
+  try {
+    dialog.showMessageBoxSync = () => {
+      asked++;
+      return 1;
+    };
+    manager.reload(wcAccountId);
+    await delay(2000);
+    result.reloadCancel = { asked, loaded: reloadEntry.loaded, samePage: await probe(`!!document.getElementById('palette-paste-test')`) };
+    dialog.showMessageBoxSync = () => {
+      asked++;
+      return 0;
+    };
+    const finished = new Promise((resolve) => {
+      wc.once('did-finish-load', () => resolve(true));
+      setTimeout(() => resolve(false), 30000);
+    });
+    manager.reload(wcAccountId);
+    result.reloadForce = { finished: await finished, asked, loaded: reloadEntry.loaded, samePage: await probe(`!!document.getElementById('palette-paste-test')`) };
+  } finally {
+    dialog.showMessageBoxSync = realBox;
+  }
+}
+
 // ---------- atualização automática (GitHub Releases, como no Vincii Canvas) ----------
 // Windows e Linux (AppImage e .deb) baixam e aplicam sozinhos; no macOS sem assinatura Apple o Squirrel
 // não consegue trocar o app, então só avisamos e abrimos a página de download. Dormente em dev e nos
@@ -938,6 +1195,8 @@ const UPDATE_FOCUS_THROTTLE = 30 * 60 * 1000;
 const updateState = { status: 'unsupported', version: null, percent: 0, message: '', checkedAt: null, since: 0 };
 let autoUpdater = null;
 let lastUpdateCheck = 0;
+let notifiedVersion = null; // macOS: versão já avisada por notificação nesta sessão
+let manualUpdateCheck = false; // botão "Verificar" nas configurações: avisa mesmo se a versão já foi oferecida
 let updateWatchdog = null;
 
 function logUpdate(...parts) {
@@ -959,6 +1218,7 @@ function setUpdateState(patch) {
 }
 
 const windowVisible = () => !!win && !win.isDestroyed() && win.isVisible();
+const userActive = () => powerMonitor.getSystemIdleState(60) === 'active';
 
 // Chamada recebida: sinal do preload (UI/título/Notification da página, vindo da view ou do pop-out) ou do
 // título da aba visto pelo main. Não roubamos o foco nem duplicamos a notificação do próprio WhatsApp: a
@@ -994,10 +1254,18 @@ function logCall(message) {
   } catch {}
 }
 
+const liveNotifications = new Set(); // referência até o fim: uma Notification coletada pelo GC perde o clique
 function notify(title, body, onClick) {
   if (!Notification.isSupported()) return false;
   const notification = new Notification({ title, body });
-  notification.on('click', onClick);
+  const done = () => liveNotifications.delete(notification);
+  notification.on('click', (...args) => {
+    done();
+    onClick(...args);
+  });
+  notification.on('failed', done);
+  liveNotifications.add(notification);
+  setTimeout(done, 60 * 60 * 1000); // no macOS segue clicável na Central de Notificações depois que o banner some
   notification.show();
   return true;
 }
@@ -1018,7 +1286,8 @@ function setupAutoUpdate() {
   autoUpdater.on('update-not-available', (info) => setUpdateState({ status: 'up-to-date', version: info && info.version, checkedAt: Date.now() }));
   autoUpdater.on('update-available', (info) => {
     setUpdateState({ status: isMac ? 'available' : 'downloading', version: info && info.version, percent: 0, checkedAt: Date.now() });
-    if (isMac) offerDownload();
+    const version = (info && info.version) || '';
+    if (isMac && (manualUpdateCheck || store.get('updateOffered') !== version)) offerDownload();
   });
   autoUpdater.on('download-progress', (progress) => setUpdateState({ status: 'downloading', percent: Math.round((progress && progress.percent) || 0) }));
   autoUpdater.on('update-downloaded', (info) => {
@@ -1040,6 +1309,7 @@ function checkForUpdates(manual = false) {
   const stale = Date.now() - (updateState.since || 0) > 60000;
   if ((updateState.status === 'checking' || updateState.status === 'downloading') && !(manual && stale)) return Promise.resolve({ ...updateState });
   lastUpdateCheck = Date.now();
+  manualUpdateCheck = manual;
   return autoUpdater
     .checkForUpdates()
     .then(() => ({ ...updateState }))
@@ -1056,10 +1326,18 @@ function maybeCheckForUpdates() {
 /** macOS: só avisa e leva à página de download. */
 async function offerDownload() {
   const version = updateState.version || '';
+  // Só conta como oferecida quando o usuário pode ver: com a janela escondida notifica uma vez e o diálogo ainda aparece
+  // na primeira verificação com a janela na tela
   if (!windowVisible()) {
-    notify('Nova versão do Palette', `Palette ${version} está disponível. Clique para baixar.`, () => shell.openExternal(RELEASES_URL));
+    if (notifiedVersion === version) return;
+    notifiedVersion = version;
+    notify('Nova versão do Palette', `Palette ${version} está disponível. Clique para baixar.`, () => {
+      store.set('updateOffered', version);
+      shell.openExternal(RELEASES_URL);
+    });
     return;
   }
+  store.set('updateOffered', version);
   const { response } = await dialog.showMessageBox(win, {
     type: 'info',
     buttons: ['Baixar', 'Depois'],
@@ -1138,6 +1416,10 @@ function main() {
     if (store) store.flush();
   });
   app.on('activate', () => showWindow());
+  // GPU ou outro processo auxiliar caiu: deixa rastro (tela da conta congelada/preta costuma vir daí)
+  app.on('child-process-gone', (_event, details) => {
+    if (details && details.reason !== 'clean-exit') logCall(`processo ${details.type} caiu motivo=${details.reason} código=${details.exitCode}`);
+  });
   app.on('window-all-closed', () => {
     if (!isMac) app.quit();
   });
@@ -1198,7 +1480,10 @@ function main() {
     } catch {}
     const startHidden = !SMOKE_DIR && (process.argv.includes('--hidden') || (isMac && openedAtLogin));
     win.once('ready-to-show', () => {
-      if (!startHidden) win.show();
+      if (startHidden) return;
+      const bounds = store.get('bounds');
+      if (bounds && bounds.maximized) win.maximize();
+      win.show();
     });
 
     const initialUrl = protocolUrlFromArgv(process.argv) || pendingProtocolUrl;

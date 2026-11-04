@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('palette', {
   platform: process.platform,
   ready: () => ipcRenderer.invoke('shell:ready'),
   select: (id) => ipcRenderer.send('shell:select', id),
+  focusActive: () => ipcRenderer.send('shell:focus-active'),
   add: (data) => ipcRenderer.invoke('shell:add', data),
   update: (id, data) => ipcRenderer.invoke('shell:update', id, data),
   remove: (id) => ipcRenderer.invoke('shell:remove', id),

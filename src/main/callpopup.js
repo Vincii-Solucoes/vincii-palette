@@ -33,10 +33,15 @@ function createCallPopup({ onAction }) {
       hasShadow: true,
       backgroundColor: BG,
       title: 'Ligação',
+      // macOS: "panel" flutua por cima de apps em tela cheia e em todas as mesas sem ativar o Palette; o clique nos
+      // botões vale de primeira
+      type: process.platform === 'darwin' ? 'panel' : undefined,
+      acceptFirstMouse: true,
       webPreferences: { preload: path.join(__dirname, '..', 'preload', 'call.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
     });
     win.setAlwaysOnTop(true, 'screen-saver');
-    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    // skipTransformProcessType: sem ele o Electron esconde o Palette do Dock (vira app de fundo) na primeira ligação
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
     win.setMenuBarVisibility(false);
     win.loadFile(path.join(__dirname, '..', 'renderer', 'call.html'));
     win.on('closed', () => {

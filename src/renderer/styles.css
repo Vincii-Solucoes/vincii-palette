@@ -179,7 +179,7 @@ body[data-platform='darwin'] #rail { padding-top: 48px; } /* espaço para os bot
   pointer-events: none;
 }
 .call svg { width: 11px; height: 11px; }
-.audible {
+.acc > .audible {
   position: absolute;
   bottom: 0;
   left: -1px;
