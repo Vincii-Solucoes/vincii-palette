@@ -413,9 +413,57 @@ function sendProfilePhoto() {
 
 // Pop-out da ligação e outras janelas abertas pela conta não têm lista de conversas: não falam pelo login da conta
 const isPopup = !!window.opener || location.pathname.startsWith('/call');
+// ---------- inicialização da página (vigia de carga presa) ----------
+// O WhatsApp Web recarrega sozinho (ex.: ≥ 1000 mensagens acumuladas na noite → refreshWindow("open_tab_limit")); se a
+// recarga pega a rede voltando do sono e um arquivo dele falha, ele fica para sempre na tela de carregamento — não tem
+// recuperação própria (Bootloader sem nova tentativa). O main recarrega a conta se o estado não andar (wa:boot).
+// Sinais do DOM lidos no código do WhatsApp Web em 04/12/2026 (ver AGENTS.md).
+function bootState() {
+  if (IS_TELEGRAM) {
+    const s = telegramLoginState();
+    return s === null ? { state: 'carregando', sig: document.readyState } : { state: s ? 'pronto' : 'entrar', sig: '' };
+  }
+  if (document.querySelector('#pane-side')) return { state: 'pronto', sig: '' };
+  if (document.querySelector('div[data-ref]')) return { state: 'entrar', sig: '' };
+  const popup = document.querySelector('[data-testid="confirm-popup"]');
+  if (popup) return { state: 'erro', sig: (popup.textContent || '').replace(/\s+/g, ' ').slice(0, 60) };
+  const loading = document.querySelector('[data-testid="wa-web-loading-screen"]');
+  if (loading) {
+    const progress = loading.querySelector('progress');
+    return { state: 'carregando', sig: `${progress ? progress.value : ''}|${(loading.textContent || '').replace(/\s+/g, ' ').slice(0, 60)}` };
+  }
+  if (document.getElementById('wa_web_initial_startup') && !document.getElementById('app')) return { state: 'nunca montou', sig: '' };
+  return { state: 'carregando', sig: document.readyState };
+}
+let lastBoot = '';
+function checkBoot() {
+  const { state, sig } = bootState();
+  const key = `${state}|${sig}`;
+  if (key === lastBoot) return;
+  lastBoot = key;
+  ipcRenderer.send('wa:boot', state, sig); // sig só serve para o main saber se a tela andou; não vai para o log
+}
+
+// O WhatsApp guarda no sessionStorage o motivo das recargas que ele mesmo faz; lido antes dos scripts dele (que
+// apagam o wa_crash_reload_reason). Só o motivo e a hora vão para o calls.log.
+if (!IS_TELEGRAM && !isPopup) {
+  for (const key of ['wa_web_last_reload', 'wa_crash_reload_reason']) {
+    try {
+      const raw = sessionStorage.getItem(key);
+      if (!raw) continue;
+      const data = JSON.parse(raw);
+      const reason = String((data && (data.reason || data.r)) || '?').slice(0, 40);
+      const ts = Number(data && (data.ts || data.t)) || 0;
+      ipcRenderer.send('wa:reload-reason', key, reason, ts);
+    } catch {}
+  }
+}
+
 window.addEventListener('DOMContentLoaded', () => {
   if (isPopup) return;
   setTimeout(checkLogin, 2500);
   setInterval(checkLogin, 5000);
+  checkBoot();
+  setInterval(checkBoot, 5000);
   setInterval(sendProfilePhoto, 10 * 60 * 1000);
 });

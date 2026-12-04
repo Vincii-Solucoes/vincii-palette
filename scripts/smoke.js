@@ -10,6 +10,6 @@ const out = path.join(root, 'smoke.nosync');
 const result = spawnSync(electron, ['.'], {
   cwd: root,
   stdio: 'inherit',
-  env: { ...process.env, PALETTE_SMOKE: out, PALETTE_USER_DATA: path.join(out, 'profile') },
+  env: { ...process.env, PALETTE_SMOKE: out, PALETTE_USER_DATA: path.join(out, 'profile'), PALETTE_STUCK_MS: '45000' },
 });
 process.exit(result.status ?? 1);

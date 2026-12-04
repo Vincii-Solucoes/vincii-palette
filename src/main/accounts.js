@@ -29,6 +29,16 @@ const isServiceUrl = (url, service) => {
   }
 };
 const isExternalUrl = (url) => /^(https?|mailto):/i.test(url);
+/** Só host e caminho para o calls.log (sem query nem hash: podem ter número de telefone ou conversa). */
+const describeUrl = (url) => {
+  if (/^data:/i.test(url || '')) return 'página-offline';
+  try {
+    const parsed = new URL(url);
+    return `${parsed.host}${parsed.pathname}`;
+  } catch {
+    return String(url || '?').slice(0, 30);
+  }
+};
 
 const offlineHtml = (detail, service) => {
   const { name, url } = SERVICES[service];
@@ -282,8 +292,8 @@ class AccountManager extends EventEmitter {
     });
     // Renderer caiu: recarrega com recuo crescente e desiste depois de 3 vezes seguidas (evita laço de crash)
     wc.on('render-process-gone', (_event, details) => {
-      if (details.reason === 'clean-exit') return;
       this.emit('diag', `página caiu conta="${account.name}" motivo=${details.reason} código=${details.exitCode}`);
+      if (details.reason === 'clean-exit') return;
       entry.crashes = (entry.crashes || 0) + 1;
       if (entry.crashes > 3) return console.error(`[contas] ${account.name}: renderer caiu ${entry.crashes}x (${details.reason}); use Recarregar`);
       setTimeout(() => !wc.isDestroyed() && wc.loadURL(homeUrl), 1500 * entry.crashes);
@@ -298,7 +308,22 @@ class AccountManager extends EventEmitter {
     if (this.interceptChooser) this.installFileChooser(wc, account);
     wc.on('dom-ready', () => this.pushBackground(account.id)); // página nova nasce sabendo se está em segundo plano
     wc.on('did-start-navigation', (details) => {
-      if (details.isMainFrame && !details.isSameDocument) this.clearRinging(account.id); // recarga no meio do toque
+      if (!details.isMainFrame || details.isSameDocument) return;
+      this.clearRinging(account.id); // recarga no meio do toque
+      // Diagnóstico (calls.log): cada carga da página, para saber se o serviço recarregou sozinho (ex.: de madrugada)
+      entry.navStartedAt = Date.now();
+      entry.booted = false; // ainda não mostrou nem as conversas nem a tela de entrada nesta carga
+      entry.bootState = 'carregando';
+      entry.bootSig = '';
+      entry.bootChangedAt = Date.now();
+      this.emit('diag', `carregando conta="${account.name}" destino=${describeUrl(details.url)}`);
+    });
+    wc.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
+      if (isMainFrame && code !== -3) this.emit('diag', `falhou conta="${account.name}" código=${code} (${description}) destino=${describeUrl(url)}`);
+    });
+    wc.on('did-finish-load', () => {
+      const secs = entry.navStartedAt ? ((Date.now() - entry.navStartedAt) / 1000).toFixed(1) : '?';
+      this.emit('diag', `carregou conta="${account.name}" em ${secs}s destino=${describeUrl(wc.getURL())}`);
     });
     wc.on('did-finish-load', () => this.pushBackground(account.id));
 
@@ -553,14 +578,96 @@ class AccountManager extends EventEmitter {
   recoverFrames(id) {
     const entry = this.entries.get(id);
     if (!entry || entry.view.webContents.isDestroyed()) return;
-    entry.view.webContents.invalidate();
     if (id !== this.activeId || this.modalOpen) return;
+    this.nudgeView(entry); // no macOS invalidate() só pede repintura da janela; bounds novos pedem quadro novo à view
     entry.view.setVisible(false);
     setTimeout(() => {
       if (this.entries.get(id) !== entry || entry.view.webContents.isDestroyed()) return;
       entry.view.setVisible(id === this.activeId && !this.modalOpen);
       this.focusActive();
     }, 50);
+  }
+
+  /**
+   * Empurrão de 1 px nos bounds e volta: gera uma superfície nova para a view (o reparo de "view sem repintar" do
+   * Electron), sem recarregar a página. Usado ao desbloquear/mostrar a janela e quando os quadros param.
+   */
+  nudgeView(entry = this.entries.get(this.activeId)) {
+    if (!entry || entry.view.webContents.isDestroyed() || !entry.view.getVisible()) return;
+    const bounds = entry.view.getBounds();
+    if (bounds.width < 2) return;
+    entry.view.setBounds({ ...bounds, width: bounds.width - 1 });
+    setTimeout(() => this.layout(), 30);
+  }
+
+  /** Estado da inicialização da página informado pelo preload (wa:boot): pronto, entrar, carregando, erro, nunca montou. */
+  setBootState(id, state, sig) {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    const changed = entry.bootState !== state || entry.bootSig !== sig;
+    if (entry.bootState !== state) {
+      const account = this.find(id);
+      if (state !== 'pronto' && state !== 'entrar') this.emit('diag', `inicialização conta="${account ? account.name : '?'}" ${state}`);
+    }
+    entry.bootState = state;
+    entry.bootSig = sig;
+    if (changed) entry.bootChangedAt = Date.now();
+    if (state === 'pronto' || state === 'entrar') {
+      entry.booted = true;
+      entry.stuckAttempts = 0;
+      entry.stuckNotified = false;
+    }
+  }
+
+  /**
+   * Vigia de carga presa (chamado a cada 15 s pelo main): conta cuja página não chegou às conversas nem à tela de entrada
+   * e cuja tela de carregamento não anda — 90 s em "nunca montou"/"erro", 3 min em "carregando" — é recarregada
+   * sozinha. Só com o sistema acordado e a rede de pé (o tempo dormindo ou offline não conta), nunca com ligação na conta,
+   * no máximo 2 vezes seguidas (a 2ª derruba as conexões da sessão antes); depois disso avisa uma vez (evento 'stuck').
+   */
+  checkStuck({ awake, online, quickMs = 90000, slowMs = 180000 }) {
+    const now = Date.now();
+    for (const account of this.accounts) {
+      const entry = this.entries.get(account.id);
+      if (!entry || entry.view.webContents.isDestroyed() || entry.booted || !entry.navStartedAt) continue;
+      if (!awake || !online || entry.ringing || this.hasCallWindow(account.id)) {
+        entry.bootChangedAt = now; // tempo dormindo, offline ou em ligação não conta
+        continue;
+      }
+      const limit = entry.bootState === 'carregando' ? slowMs : quickMs;
+      const idleFor = now - Math.max(entry.bootChangedAt || 0, entry.navStartedAt);
+      if (idleFor < limit) continue;
+      if ((entry.stuckAttempts || 0) >= 2) {
+        if (!entry.stuckNotified) {
+          entry.stuckNotified = true;
+          this.emit('diag', `conta presa carregando conta="${account.name}" estado=${entry.bootState}: desisti depois de 2 recargas`);
+          this.emit('stuck', account);
+        }
+        continue;
+      }
+      entry.stuckAttempts = (entry.stuckAttempts || 0) + 1;
+      this.emit('diag', `conta presa carregando conta="${account.name}" estado=${entry.bootState} há ${Math.round(idleFor / 1000)}s → recarregando (tentativa ${entry.stuckAttempts})`);
+      const reloadNow = () => this.autoReload(account.id);
+      if (entry.stuckAttempts === 2) session.fromPartition(partitionOf(account)).closeAllConnections().then(reloadNow, reloadNow);
+      else reloadNow();
+    }
+  }
+
+  /** Recarga feita pelo vigia: sem o diálogo de "algo pendente" (se a página bloquear a saída, fica como está). */
+  autoReload(id) {
+    const entry = this.entries.get(id);
+    if (!entry || entry.view.webContents.isDestroyed()) return;
+    const wc = entry.view.webContents;
+    this.cancelPendingLoad(entry);
+    entry.forceUnload = false;
+    entry.bootChangedAt = Date.now();
+    wc.loadURL(SERVICES[serviceOf(this.find(id))].url).catch(() => {});
+  }
+
+  /** A conta tem janela de chamada aberta (pop-out do WhatsApp). */
+  hasCallWindow(id) {
+    for (const [popupWc, owner] of this.popups) if (owner === id && !popupWc.isDestroyed()) return true;
+    return false;
   }
 
   /** Link whatsapp:// (já convertido em https://web.whatsapp.com/send/…): abre na conta ativa, ou na primeira de WhatsApp. */
@@ -651,9 +758,13 @@ class AccountManager extends EventEmitter {
   /** Página de login (QR) vs. app logado; avisa (evento 'logged-out') quando uma conta vinculada cai. */
   setLoginState(id, loggedIn) {
     const entry = this.entries.get(id);
-    if (!entry || entry.loggedIn === loggedIn) return;
+    if (!entry) return;
+    if (loggedIn !== null) entry.booted = true; // a página chegou às conversas ou à tela de entrada
+    if (entry.loggedIn === loggedIn) return;
     const wasLoggedIn = entry.loggedIn === true;
     entry.loggedIn = loggedIn;
+    const account = this.find(id);
+    this.emit('diag', `estado conta="${account ? account.name : '?'}" ${loggedIn === true ? 'logada' : loggedIn === false ? 'precisa entrar' : 'carregando'}`);
     this.emit('change', this.state());
     if (wasLoggedIn && loggedIn === false) this.emit('logged-out', this.find(id));
   }

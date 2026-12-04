@@ -5,7 +5,7 @@
 //   Dev:    npm start        (electron .)
 //   Smoke:  npm run smoke    (PALETTE_SMOKE=<pasta> PALETTE_USER_DATA=<perfil> electron . — cria uma
 //           conta de teste, tira screenshots, grava smoke.json e sai)
-const { app, BrowserWindow, ClipboardItem, Menu, Notification, clipboard, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, powerMonitor, screen, session, shell, systemPreferences } = require('electron');
+const { app, BrowserWindow, ClipboardItem, Menu, Notification, clipboard, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, net, powerMonitor, screen, session, shell, systemPreferences } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { Store } = require('./store');
@@ -62,6 +62,18 @@ const fileDialogMode = FILE_DIALOG_MODES.includes((store.get('settings') || {}).
 const useOwnPicker = isLinux && fileDialogMode === 'palette';
 if (isLinux && fileDialogMode === 'gtk') app.commandLine.appendSwitch('xdg-portal-required-version', '99');
 if (isLinux && fileDialogMode === 'portal') app.commandLine.appendSwitch('xdg-portal-required-version', '1');
+
+// Avisos e erros do Chromium (GPU, rede, páginas) em userData/chromium.log, para diagnosticar tela cinza/preta depois do
+// sono. Nível 1 = avisos e erros (o nível 0 poria o console do WhatsApp, com URLs). O arquivo só cresce: gira em 5 MB.
+if (!process.env.PALETTE_NO_CHROMIUM_LOG) {
+  try {
+    const chromiumLog = path.join(app.getPath('userData'), 'chromium.log');
+    if (fs.existsSync(chromiumLog) && fs.statSync(chromiumLog).size > 5 * 1024 * 1024) fs.renameSync(chromiumLog, `${chromiumLog}.1`);
+    app.commandLine.appendSwitch('enable-logging', 'file');
+    app.commandLine.appendSwitch('log-file', chromiumLog);
+    app.commandLine.appendSwitch('log-level', '1');
+  } catch {}
+}
 
 let win = null;
 let manager = null;
@@ -174,6 +186,31 @@ function createWindow() {
   });
   manager.on('popup', (id, url) => logCall(`pop-out aberto conta=${id} url=${url || '?'}`));
   manager.on('diag', (text) => logCall(text));
+  manager.on('stuck', (account) => {
+    if (!account) return;
+    notify(`${account.name} não carregou`, 'O Palette recarregou a conta duas vezes e ela continua presa carregando. Confira a internet ou use Conta › Recarregar.', () => {
+      manager.select(account.id);
+      showWindow();
+    });
+  });
+  // Vigia de carga presa: só conta tempo com o sistema acordado, a tela desbloqueada e alguém usando o computador — com a
+  // tela apagada ou bloqueada nenhuma página recebe quadro e o Telegram nem termina de montar —, e com a rede de pé. Os
+  // DarkWakes não geram evento, mas o relógio salta: o tique depois de um salto não vale. Nos testes, PALETTE_STUCK_MS
+  // encurta os limites e ignora a ociosidade (no contêiner ninguém mexe no mouse).
+  const stuckMs = Number(process.env.PALETTE_STUCK_MS) || 0;
+  const pagesCanProgress = () => {
+    if (systemSuspended) return false;
+    if (stuckMs) return true;
+    const idle = powerMonitor.getSystemIdleState(180);
+    return idle === 'active' || idle === 'unknown'; // 'unknown': sem como saber (ex.: Wayland), não trava o vigia
+  };
+  let lastStuckTick = Date.now();
+  setInterval(() => {
+    const now = Date.now();
+    const jumped = now - lastStuckTick > 60000; // o processo ficou parado (sono): este tique não vale
+    lastStuckTick = now;
+    manager.checkStuck({ awake: !jumped && pagesCanProgress(), online: net.isOnline(), ...(stuckMs ? { quickMs: stuckMs, slowMs: stuckMs } : {}) });
+  }, stuckMs ? 3000 : 15000);
   // Vigia de quadros: com a janela em foco, a conta na tela precisa estar desenhando (o envio de um print colado
   // depende disso). O preload só responde se a página parou de entregar quadros.
   // Tela bloqueada ou apagada não entrega quadro a nenhuma janela: só vale com o usuário em atividade.
@@ -197,6 +234,16 @@ function createWindow() {
   for (const event of ['resize', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen']) win.on(event, () => manager.layout());
   win.on('resize', saveBounds);
   win.on('move', saveBounds);
+  win.on('hide', () => {
+    hiddenAt = Date.now();
+  });
+  win.on('show', () => {
+    // Janela escondida por muito tempo (a noite toda): empurrão na conta da tela e exame de saúde
+    if (hiddenAt && Date.now() - hiddenAt > 10 * 60 * 1000) setTimeout(() => manager && manager.nudgeView(), 500);
+    hiddenAt = 0;
+    scheduleHealthReport('janela mostrada');
+  });
+  win.on('restore', () => scheduleHealthReport('janela restaurada'));
   win.on('focus', () => {
     win.flashFrame(false);
     manager.focusActive();
@@ -641,6 +688,21 @@ function registerIpc() {
     logCall(`quadros ${ok ? 'ok' : 'PARADOS'} (${String(reason).slice(0, 20)}) conta="${account ? account.name : '?'}" visibilidade=${String(visibility).slice(0, 10)} ativa=${manager.activeId === id} janelaVisível=${windowVisible()}`);
     if (!ok && id && windowVisible() && userActive()) manager.recoverFrames(id);
   });
+  // Inicialização da página (vigia de carga presa) e motivo das recargas que o próprio WhatsApp fez
+  ipcMain.on('wa:boot', (event, state, sig) => {
+    const id = manager.viewIdOf(event.sender);
+    if (id) manager.setBootState(id, String(state).slice(0, 20), String(sig).slice(0, 120));
+  });
+  const reloadReasonsLogged = new Set();
+  ipcMain.on('wa:reload-reason', (event, key, reason, ts) => {
+    const id = manager.viewIdOf(event.sender);
+    const account = id && manager.find(id);
+    const stamp = `${id}|${key}|${ts}`;
+    if (!account || reloadReasonsLogged.has(stamp)) return;
+    reloadReasonsLogged.add(stamp);
+    const when = Number(ts) > 0 ? new Date(Number(ts)).toISOString() : '?';
+    logCall(`o WhatsApp recarregou sozinho conta="${account.name}" motivo=${String(reason).slice(0, 40)} (${String(key).slice(0, 30)}) às ${when}`);
+  });
   // Clique numa notificação do WhatsApp: traz a janela e mostra a conta de origem
   ipcMain.on('wa:notification-click', (event) => {
     const id = manager.idOf(event.sender);
@@ -936,6 +998,15 @@ async function runSmoke(dir) {
     info.telegram.erro = e.message;
   });
   await step('telegram testado');
+  mark('carga presa');
+
+  // 7. Conta presa na tela de carregamento (arquivos do WhatsApp falhando, como na rede voltando do sono): o vigia
+  // recarrega sozinho quando a rede volta; saúde e empurrão na view
+  info.stuck = {};
+  await smokeStuck({ result: info.stuck, first: manager.viewIdOf(wc), delay }).catch((e) => {
+    info.stuck.erro = e.message;
+  });
+  await step('carga presa testada');
   mark('fim');
   info.url = wc.getURL();
   info.page = await probe(`(() => ({
@@ -1200,6 +1271,46 @@ async function smokeExtras({ result, dir, wc, shellJs, probe, delay }) {
   }
 }
 
+async function smokeStuck({ result, first, delay }) {
+  const logFile = path.join(app.getPath('userData'), 'calls.log');
+  const logFrom = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').length : 0;
+  const logSince = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').slice(logFrom) : '');
+  const waitFor = async (test, timeout) => {
+    const until = Date.now() + timeout;
+    while (Date.now() < until && !test()) await delay(300);
+    return test();
+  };
+  const acc = manager.add({ name: 'Presa', color: ACCOUNT_COLORS[4], service: 'whatsapp' });
+  const entry = manager.entries.get(acc.id);
+  const ses = entry.view.webContents.session;
+  let blocked = true;
+  ses.webRequest.onBeforeRequest({ urls: ['*://static.whatsapp.net/*'] }, (details, callback) => callback({ cancel: blocked && details.resourceType === 'script' }));
+  try {
+    result.stuckDetected = await waitFor(() => entry.bootState === 'nunca montou', 30000);
+    result.stateWhileBlocked = entry.bootState;
+    blocked = false; // a rede volta
+    result.recovered = await waitFor(() => entry.bootState === 'entrar' || entry.bootState === 'pronto', 90000);
+    result.stateAfter = entry.bootState;
+    const log = logSince();
+    result.logged = { neverMounted: /inicialização conta="Presa" nunca montou/.test(log), reloaded: /conta presa carregando conta="Presa".*tentativa 1/.test(log) };
+    // Saúde (com timeout no capturePage) e empurrão de 1 px na view da tela
+    await healthReport('smoke');
+    await delay(400); // o calls.log é gravado com appendFile assíncrono
+    const health = logSince().split('\n').find((line) => line.includes('saúde (smoke) conta="Presa"')) || '';
+    result.health = { logged: /ativa=true inicialização=(entrar|pronto)/.test(health), blank: (/emBranco=(.*)$/.exec(health) || [])[1] || null };
+    const before = entry.view.getBounds();
+    manager.nudgeView(entry);
+    const during = entry.view.getBounds();
+    await delay(200);
+    const after = entry.view.getBounds();
+    result.nudge = { shrank: during.width === before.width - 1, restored: after.width === before.width && after.height === before.height };
+  } finally {
+    ses.webRequest.onBeforeRequest(null);
+    await manager.remove(acc.id);
+    manager.select(first);
+  }
+}
+
 async function smokeTelegram({ result, first, shellJs, delay, shot }) {
   const tg = manager.add({ name: 'Telegram teste', color: ACCOUNT_COLORS[2], service: 'telegram' });
   const entry = manager.entries.get(tg.id);
@@ -1343,6 +1454,69 @@ function onIncomingCall(id, text, sender) {
   if (store.get('settings').switchOnCall !== false && manager.activeId !== id) manager.select(id);
   if (win && !win.isDestroyed() && win.isVisible() && !win.isFocused()) win.flashFrame(true);
   if (isMac && (!win || !win.isFocused())) app.dock.bounce('informational');
+}
+
+// ---------- saúde das contas (diagnóstico do "cinza ao acordar") ----------
+
+let systemSuspended = false;
+let hiddenAt = 0;
+function onPowerEvent(name) {
+  logCall(`sistema: ${{ suspend: 'dormiu', resume: 'acordou', 'lock-screen': 'tela bloqueada', 'unlock-screen': 'tela desbloqueada' }[name] || name}`);
+  if (name === 'suspend') systemSuspended = true;
+  if (name === 'resume') systemSuspended = false;
+  if (name === 'unlock-screen') {
+    // A tela volta: a conta na tela ganha uma superfície nova (caso tenha ficado sem repintar durante o sono)
+    setTimeout(() => manager && manager.nudgeView(), 1500);
+    scheduleHealthReport('desbloqueou');
+  } else if (name === 'resume') scheduleHealthReport('acordou');
+}
+
+let healthTimer = null;
+function scheduleHealthReport(reason) {
+  clearTimeout(healthTimer);
+  healthTimer = setTimeout(() => healthReport(reason).catch((e) => logCall(`saúde (${reason}): erro ${e.message}`)), 4000);
+}
+
+/** capturePage não tem timeout no Electron: com a view sem quadro ele fica pendurado — isso também é diagnóstico. */
+const withTimeout = (promise, ms) => Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve('TIMEOUT'), ms))]);
+
+/** Imagem praticamente de uma cor só = a view não está desenhando nada (o que o usuário vê é o fundo cinza). */
+function looksBlank(image) {
+  if (!image || image.isEmpty()) return true;
+  const small = image.resize({ width: 48 });
+  const bitmap = small.toBitmap();
+  if (!bitmap.length) return true;
+  let min = 255;
+  let max = 0;
+  for (let i = 0; i < bitmap.length; i += 4) {
+    const v = (bitmap[i] + bitmap[i + 1] + bitmap[i + 2]) / 3;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  return max - min < 6;
+}
+
+/** Uma linha por conta no calls.log: carregada, estado, carregando agora e, para a da tela, se ela está em branco. */
+async function healthReport(reason) {
+  if (!manager || !win || win.isDestroyed()) return;
+  const visible = windowVisible();
+  const [cw, ch] = win.getContentSize();
+  await Promise.all(
+    manager.accounts.map(async (account) => {
+      const entry = manager.entries.get(account.id);
+      if (!entry || entry.view.webContents.isDestroyed()) return;
+      const wc = entry.view.webContents;
+      const active = account.id === manager.activeId;
+      const b = entry.view.getBounds();
+      let blank = '-';
+      if (active && visible && !manager.modalOpen) {
+        const shot = await withTimeout(wc.capturePage().then((image) => (looksBlank(image) ? 'SIM' : 'não'), (e) => `erro ${e.message}`), 2500);
+        blank = shot === 'TIMEOUT' ? 'TIMEOUT (sem quadro)' : shot;
+      }
+      const since = entry.navStartedAt ? Math.round((Date.now() - entry.navStartedAt) / 1000) : '?';
+      logCall(`saúde (${reason}) conta="${account.name}" ativa=${active} inicialização=${entry.bootState || '?'} estado=${entry.loggedIn === true ? 'logada' : entry.loggedIn === false ? 'precisa entrar' : 'carregando'} carregada=${!!entry.loaded} carregandoAgora=${wc.isLoading()} desdeCarga=${since}s viewVisível=${entry.view.getVisible()} bounds=${b.width}x${b.height}/${cw}x${ch} modal=${manager.modalOpen} emBranco=${blank}`);
+    }),
+  );
 }
 
 // Diagnóstico de chamadas e notificações: userData/calls.log (só eventos e nomes de conta; sem conteúdo de mensagem)
@@ -1518,9 +1692,11 @@ function main() {
     if (store) store.flush();
   });
   app.on('activate', () => showWindow());
+  // Sono e tela bloqueada: deixa rastro no calls.log para cruzar com "o Palette amanheceu cinza"
+  for (const name of ['suspend', 'resume', 'lock-screen', 'unlock-screen']) powerMonitor.on(name, () => onPowerEvent(name));
   // GPU ou outro processo auxiliar caiu: deixa rastro (tela da conta congelada/preta costuma vir daí)
   app.on('child-process-gone', (_event, details) => {
-    if (details && details.reason !== 'clean-exit') logCall(`processo ${details.type} caiu motivo=${details.reason} código=${details.exitCode}`);
+    if (details) logCall(`processo ${details.type} ${details.reason === 'clean-exit' ? 'saiu' : 'caiu'} motivo=${details.reason} código=${details.exitCode}`);
   });
   app.on('window-all-closed', () => {
     if (!isMac) app.quit();
