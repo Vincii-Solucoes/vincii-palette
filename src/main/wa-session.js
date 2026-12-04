@@ -1,11 +1,11 @@
 'use strict';
-// Configura a sessão (partition) de cada conta do WhatsApp: user agent de Chrome, permissões de
+// Configura a sessão (partition) de cada conta (WhatsApp ou Telegram): user agent de Chrome, permissões de
 // microfone/câmera/notificações (chamadas de voz e vídeo), compartilhamento de tela, corretor
 // ortográfico e downloads direto na pasta Downloads.
 const { app, desktopCapturer, systemPreferences } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
-const { WA_ORIGIN } = require('./constants');
+const { SERVICES, isService: isServiceKey } = require('./constants');
 
 // O WhatsApp Web recusa "navegadores não suportados": o UA padrão do Electron traz o nome do app e
 // "Electron/x.y". Enviamos o mesmo UA do Chrome da versão de Chromium embutida (o Chrome também
@@ -17,7 +17,7 @@ const PLATFORM_UA = {
 };
 const USER_AGENT = `Mozilla/5.0 (${PLATFORM_UA[process.platform] || PLATFORM_UA.linux}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome} Safari/537.36`;
 
-// Só o que o WhatsApp Web precisa; o resto (geolocalização, MIDI, ...) é negado.
+// Só o que o WhatsApp Web e o Telegram Web precisam; o resto (geolocalização, MIDI, background-sync, ...) é negado.
 const ALLOWED_PERMISSIONS = new Set([
   'media',
   'notifications',
@@ -28,9 +28,10 @@ const ALLOWED_PERMISSIONS = new Set([
   'fileSystem', // anexar/salvar pela File System Access API (showOpenFilePicker/showSaveFilePicker): sempre mediado pelo diálogo do sistema
 ]);
 
-function isWhatsApp(url) {
+/** Página do próprio serviço da conta (a partition é de um serviço só). */
+function isServiceOrigin(url, origin) {
   try {
-    return new URL(url).origin === WA_ORIGIN;
+    return new URL(url).origin === origin;
   } catch {
     return false;
   }
@@ -69,18 +70,20 @@ function uniquePath(dir, name) {
 
 const configured = new WeakSet();
 
-function configureSession(ses, { spellLanguages, getSettings = () => ({}), pickSave = null } = {}) {
+function configureSession(ses, { service = 'whatsapp', spellLanguages, getSettings = () => ({}), pickSave = null } = {}) {
   if (configured.has(ses)) {
     applySpellLanguages(ses, spellLanguages);
     return;
   }
   configured.add(ses);
+  const origin = SERVICES[isServiceKey(service) ? service : 'whatsapp'].origin;
+  const isService = (url) => isServiceOrigin(url, origin);
 
   ses.setUserAgent(USER_AGENT);
 
   ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
     const url = (details && details.requestingUrl) || webContents.getURL();
-    if (!isWhatsApp(url) || !ALLOWED_PERMISSIONS.has(permission)) return callback(false);
+    if (!isService(url) || !ALLOWED_PERMISSIONS.has(permission)) return callback(false);
     if (permission !== 'media') return callback(true);
     const types = details && Array.isArray(details.mediaTypes) && details.mediaTypes.length ? details.mediaTypes : ['audio', 'video'];
     ensureMacMediaAccess(types).then(
@@ -88,7 +91,7 @@ function configureSession(ses, { spellLanguages, getSettings = () => ({}), pickS
       () => callback(false),
     );
   });
-  ses.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => ALLOWED_PERMISSIONS.has(permission) && isWhatsApp(requestingOrigin));
+  ses.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => ALLOWED_PERMISSIONS.has(permission) && isService(requestingOrigin));
 
   // Compartilhar tela numa chamada: no macOS 15+ o seletor nativo do sistema decide; nos demais
   // sistemas vai a tela principal (sem seletor de janela por enquanto).

@@ -1,7 +1,7 @@
 'use strict';
-// Processo principal do Palette — várias contas do WhatsApp num só app (macOS, Windows e Linux).
+// Processo principal do Palette — várias contas do WhatsApp e do Telegram num só app (macOS, Windows e Linux).
 // Uma janela: barra lateral de contas (renderer local em src/renderer) + um WebContentsView por
-// conta (src/main/accounts.js) carregando o WhatsApp Web numa partition isolada.
+// conta (src/main/accounts.js) carregando o WhatsApp Web ou o Telegram Web numa partition isolada.
 //   Dev:    npm start        (electron .)
 //   Smoke:  npm run smoke    (PALETTE_SMOKE=<pasta> PALETTE_USER_DATA=<perfil> electron . — cria uma
 //           conta de teste, tira screenshots, grava smoke.json e sai)
@@ -14,7 +14,7 @@ const { buildAppMenu } = require('./menu');
 const { createTray } = require('./tray');
 const { createPicker } = require('./picker');
 const { createCallPopup } = require('./callpopup');
-const { APP_NAME, APP_ID, BG, ACCOUNT_COLORS, DEFAULT_SPELL_LANGUAGES, SPELL_LANGUAGE_OPTIONS } = require('./constants');
+const { APP_NAME, APP_ID, BG, ACCOUNT_COLORS, DEFAULT_SPELL_LANGUAGES, SPELL_LANGUAGE_OPTIONS, SERVICES } = require('./constants');
 
 const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
@@ -187,7 +187,8 @@ function createWindow() {
   // Conta vinculada caiu para a página de QR code: avisa para o usuário vincular de novo
   manager.on('logged-out', (account) => {
     if (!account) return;
-    notify(`${account.name} foi desconectada`, 'O WhatsApp pediu para vincular o aparelho de novo. Abra a conta e escaneie o QR code.', () => {
+    const how = manager.serviceOf(account.id) === 'telegram' ? 'O Telegram pediu para entrar de novo. Abra a conta e entre pelo QR code ou pelo telefone.' : 'O WhatsApp pediu para vincular o aparelho de novo. Abra a conta e escaneie o QR code.';
+    notify(`${account.name} foi desconectada`, how, () => {
       manager.select(account.id);
       showWindow();
     });
@@ -351,7 +352,7 @@ function setLinuxAutostart(enabled) {
   }
   const exec = process.env.APPIMAGE || process.execPath;
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=${APP_NAME}\nComment=Várias contas do WhatsApp num só app\nExec="${exec}" --hidden\nIcon=palette\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`);
+  fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=${APP_NAME}\nComment=Várias contas do WhatsApp e do Telegram num só app\nExec="${exec}" --hidden\nIcon=palette\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`);
 }
 
 function setAutostart(enabled) {
@@ -450,8 +451,9 @@ function handleProtocolUrl(raw) {
     target.searchParams.set('type', 'phone_number');
     target.searchParams.set('app_absent', '0');
   }
-  manager.openInActive(target.toString());
+  const opened = manager.openWhatsAppLink(target.toString());
   showWindow();
+  if (!opened) sendCommand('new-account'); // nenhuma conta de WhatsApp: oferece criar uma (o formulário já vem em WhatsApp)
 }
 
 // ---------- contas (IPC da barra lateral) ----------
@@ -466,7 +468,10 @@ async function confirmRemove(id) {
     cancelId: 1,
     title: 'Remover conta',
     message: `Remover a conta "${account.name}"?`,
-    detail: 'A sessão do WhatsApp deste computador é apagada (o celular continua normal). Para usar de novo, vincule outra vez pelo QR code.',
+    detail:
+      manager.serviceOf(id) === 'telegram'
+        ? 'Os dados do Telegram deste computador são apagados. A sessão continua em Configurações › Dispositivos no celular até você encerrá-la lá. Para usar de novo, entre outra vez.'
+        : 'A sessão do WhatsApp deste computador é apagada (o celular continua normal). Para usar de novo, vincule outra vez pelo QR code.',
   });
   if (response !== 0) return false;
   await manager.remove(id);
@@ -522,7 +527,7 @@ function registerIpc() {
   shellHandle('shell:ready', () => fullState());
   shellOn('shell:select', (_event, id) => manager.select(String(id)));
   shellOn('shell:focus-active', () => manager.focusActive());
-  shellHandle('shell:add', (_event, data) => manager.add(sanitizeAccount(data || {})).id);
+  shellHandle('shell:add', (_event, data) => manager.add({ ...sanitizeAccount(data || {}), service: data && data.service }).id);
   shellHandle('shell:update', (_event, id, data) => {
     const ok = !!manager.update(String(id), sanitizeAccount(data || {}, manager.find(String(id)) || {}));
     if (ok) manager.pushBackground(String(id)); // nome novo vai para o título das notificações
@@ -611,6 +616,11 @@ function registerIpc() {
   ipcMain.on('wa:login-state', (event, loggedIn) => {
     const id = manager.viewIdOf(event.sender);
     if (id) manager.setLoginState(id, loggedIn === true ? true : loggedIn === false ? false : null);
+  });
+  // Não lidas informadas pela página (Telegram: navigator.setAppBadge interceptado no preload)
+  ipcMain.on('wa:badge', (event, count) => {
+    const id = manager.viewIdOf(event.sender);
+    if (id && manager.serviceOf(id) === 'telegram') manager.setBadge(id, count);
   });
   ipcMain.on('wa:profile-photo', (event, dataUrl) => {
     const id = manager.viewIdOf(event.sender);
@@ -918,6 +928,14 @@ async function runSmoke(dir) {
     info.extras.erro = e.message;
   });
   await step('colar testado');
+  mark('telegram');
+
+  // 6. Conta do Telegram (Web K): sessão própria, patch, não lidas pelo setAppBadge, login, ligação, remoção
+  info.telegram = {};
+  await smokeTelegram({ result: info.telegram, first: manager.viewIdOf(wc), shellJs, delay, shot }).catch((e) => {
+    info.telegram.erro = e.message;
+  });
+  await step('telegram testado');
   mark('fim');
   info.url = wc.getURL();
   info.page = await probe(`(() => ({
@@ -1182,6 +1200,90 @@ async function smokeExtras({ result, dir, wc, shellJs, probe, delay }) {
   }
 }
 
+async function smokeTelegram({ result, first, shellJs, delay, shot }) {
+  const tg = manager.add({ name: 'Telegram teste', color: ACCOUNT_COLORS[2], service: 'telegram' });
+  const entry = manager.entries.get(tg.id);
+  const tgWc = entry.view.webContents;
+  const tgJs = (code) => tgWc.executeJavaScript(code, true).catch((e) => `erro: ${e.message}`);
+  const railJs = (code) => shellJs(`(() => { const b = document.querySelector('.acc[data-id="${tg.id}"]'); return ${code}; })()`);
+  await new Promise((resolve) => {
+    if (entry.loaded) return resolve();
+    tgWc.once('did-finish-load', resolve);
+    setTimeout(resolve, 30000);
+  });
+  // Tela de entrada do Web K (QR); o checkLogin do preload roda aos 2,5 s e a cada 5 s
+  const until = Date.now() + 30000;
+  while (Date.now() < until && (await tgJs(`!!document.getElementById('auth-pages')`)) !== true) await delay(500);
+  await delay(6000);
+  // O QR é um canvas desenhado depois de falar com os servidores do Telegram: aparecer prova que dá para entrar
+  const qrUntil = Date.now() + 30000;
+  while (Date.now() < qrUntil && (await tgJs(`!!document.querySelector('#auth-pages canvas')`)) !== true) await delay(500);
+  result.qrShown = (await tgJs(`!!document.querySelector('#auth-pages canvas')`)) === true;
+  result.load = {
+    url: tgWc.getURL(),
+    ownPartition: tgWc.session === session.fromPartition(`persist:tg-${tg.id}`),
+    service: manager.serviceOf(tg.id),
+    railMark: await railJs(`!!b && !b.querySelector('.svc').hidden`),
+  };
+  result.page = await tgJs(`({ patched: !!window.__palettePatched, pushManager: 'PushManager' in window, notification: typeof Notification === 'function' ? Notification.name : null, permission: Notification.permission, authPages: !!document.getElementById('auth-pages'), title: document.title, badgeNative: /native code/.test(String(navigator.setAppBadge)) })`);
+  result.loginState = entry.loggedIn;
+  result.railWarn = await railJs(`!!b && b.classList.contains('warn-state')`);
+  await shot('telegram.png', tgWc);
+  await shot('telegram-rail.png', win.webContents);
+  // Não lidas: vêm do setAppBadge da página; o badge do app continua sendo o total do Palette, e o título não conta
+  await tgJs(`navigator.setAppBadge(4).then(() => true)`);
+  await delay(600);
+  result.badge = { unread: entry.unread, total: manager.totalUnread(), appBadge: isMac ? app.getBadgeCount() : null, rail: await railJs(`(b.querySelector('.badge') || {}).textContent || null`) };
+  await tgJs(`document.title = '(9) Telegram'; true`);
+  await delay(700);
+  result.titleIgnored = entry.unread === 4;
+  await tgJs(`navigator.setAppBadge(0).then(() => true)`);
+  await delay(400);
+  result.badgeCleared = entry.unread === 0;
+  // Notificação da página com o nome da conta (no Linux; no Mac o Electron de desenvolvimento pediria permissão)
+  if (process.platform === 'linux') {
+    const logFile = path.join(app.getPath('userData'), 'calls.log');
+    const before = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').length : 0;
+    result.notificationTitle = await tgJs(`(() => { const n = new Notification('Fulano', { body: 'oi', silent: true }); setTimeout(() => n.close(), 500); return n.title; })()`);
+    await delay(700);
+    result.notificationLogged = (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').slice(before) : '').includes('conta="Telegram teste"');
+  }
+  // window.open sem clique (mini app/jogo de terceiro) é bloqueado; com clique de verdade, "abrir em nova aba" do
+  // Telegram (mesma origem) carrega na própria view, sem segunda janela na mesma sessão
+  win.focus();
+  await delay(300);
+  const windowsBefore = BrowserWindow.getAllWindows().length;
+  await tgJs(`(window.open('https://web.telegram.org/k/#@durov', '_blank'), true)`);
+  await delay(800);
+  result.openWithoutGesture = { blocked: !tgWc.getURL().includes('#@durov'), url: tgWc.getURL() };
+  for (const type of ['mouseDown', 'mouseUp']) tgWc.sendInputEvent({ type, x: 8, y: 8, button: 'left', clickCount: 1 });
+  await delay(100);
+  await tgJs(`(window.open('https://web.telegram.org/k/#@telegram', '_blank'), true)`);
+  await delay(1500);
+  result.sameOriginOpen = { newWindows: BrowserWindow.getAllWindows().length - windowsBefore, url: tgWc.getURL() };
+  // Ligação recebida com a conta fora da tela, no popup do Web K (classes reais): anel, janelinha com "Telegram",
+  // Atender clica o botão verde e traz a conta; o toque não recomeça enquanto o popup some
+  manager.select(first);
+  await delay(300);
+  await tgJs(`(() => { const p = document.createElement('div'); p.id = 'palette-fake-tgcall'; p.className = 'popup popup-call no-overlay active'; p.innerHTML = '<div class="popup-container z-depth-1 call night two-button-rows" role="dialog"><div class="call-title" data-popup-title>Beltrano</div><div class="call-description" role="status">is calling you...</div><div class="call-button-container"><button class="call-button call-button-red">Decline</button></div><div class="call-button-container"><button class="call-button call-button-green">Accept</button></div></div>'; const box = p.firstChild; p.querySelector('.call-button-green').addEventListener('click', (e) => { window.__tgAccepted = (window.__tgAccepted || 0) + 1; const b = e.currentTarget; setTimeout(() => { box.classList.remove('two-button-rows'); b.disabled = true; }, 150); setTimeout(() => p.remove(), 2500); }); document.body.appendChild(p); return true; })()`);
+  await delay(1800);
+  result.call = { ringing: entry.ringing, popupVisible: callPopup.isVisible(), railRinging: await railJs(`b.classList.contains('ringing')`), markHiddenWhileRinging: await railJs(`b.querySelector('.svc').hidden`) };
+  const popupWc = callPopup.webContents();
+  result.call.popupText = popupWc ? await popupWc.executeJavaScript(`[document.getElementById('title').textContent, document.getElementById('who').textContent, document.getElementById('account').textContent].join(' | ')`).catch((e) => `erro: ${e.message}`) : null;
+  if (popupWc) await popupWc.executeJavaScript(`document.getElementById('accept').click(); true`).catch(() => {});
+  let rangAgain = false;
+  for (let t = 0; t < 3500; t += 500) {
+    await delay(500);
+    if (entry.ringing) rangAgain = true;
+  }
+  Object.assign(result.call, { accepted: (await tgJs('window.__tgAccepted')) === 1, switched: manager.activeId === tg.id, rangAgain, popupHidden: !callPopup.isVisible() });
+  // Remover apaga a conta e a sessão do Telegram
+  await manager.remove(tg.id);
+  await delay(300);
+  result.removed = !manager.find(tg.id) && !manager.entries.has(tg.id);
+  manager.select(first);
+}
+
 // ---------- atualização automática (GitHub Releases, como no Vincii Canvas) ----------
 // Windows e Linux (AppImage e .deb) baixam e aplicam sozinhos; no macOS sem assinatura Apple o Squirrel
 // não consegue trocar o app, então só avisamos e abrimos a página de download. Dormente em dev e nos
@@ -1235,7 +1337,7 @@ function onIncomingCall(id, text, sender) {
   const viewing = manager.activeId === id && !manager.modalOpen && !!win && !win.isDestroyed() && win.isVisible() && win.isFocused();
   if (!viewing) {
     const snap = manager.state().accounts.find((a) => a.id === id) || account;
-    callPopup.show({ id, name: account.name, color: account.color, image: snap.avatar === 'image' ? snap.image : snap.avatar === 'photo' ? snap.photo : null, text: detail });
+    callPopup.show({ id, service: SERVICES[manager.serviceOf(id)].name, name: account.name, color: account.color, image: snap.avatar === 'image' ? snap.image : snap.avatar === 'photo' ? snap.photo : null, text: detail });
   }
   if (already) return;
   if (store.get('settings').switchOnCall !== false && manager.activeId !== id) manager.select(id);
@@ -1430,7 +1532,7 @@ function main() {
       applicationName: APP_NAME,
       applicationVersion: app.getVersion(),
       copyright: '© Vincii',
-      credits: 'Várias contas do WhatsApp num só app, com chamadas de voz e vídeo.',
+      credits: 'Várias contas do WhatsApp e do Telegram num só app, com chamadas de voz e vídeo.',
       iconPath: ICON_PNG,
     });
     if (isMac && isDev && fs.existsSync(ICON_PNG)) app.dock.setIcon(ICON_PNG);
@@ -1467,7 +1569,7 @@ function main() {
     if (isMac && !SMOKE_DIR && !store.get('notifyIntroduced') && !process.env.PALETTE_TEST_NOTIFY && !process.env.PALETTE_TEST_NOTIFY_CLICK) {
       setTimeout(() => {
         store.set('notifyIntroduced', true);
-        notify('Notificações do Palette ativadas', 'As mensagens do WhatsApp vão aparecer aqui. Se o macOS perguntar, escolha Permitir.', () => showWindow());
+        notify('Notificações do Palette ativadas', 'As mensagens do WhatsApp e do Telegram vão aparecer aqui. Se o macOS perguntar, escolha Permitir.', () => showWindow());
       }, 5000);
     }
     if (store.get('settings').alwaysOnTop) win.setAlwaysOnTop(true);

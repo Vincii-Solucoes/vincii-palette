@@ -20,6 +20,7 @@
   --on-teal: #03120F;
   --red: #FF6B6B;
   --amber: #FFC24B;
+  --blue: #5EB0FF;
   --rail: 72px;
 }
 
@@ -179,6 +180,22 @@ body[data-platform='darwin'] #rail { padding-top: 48px; } /* espaço para os bot
   pointer-events: none;
 }
 .call svg { width: 11px; height: 11px; }
+/* Conta do Telegram: aviãozinho no canto superior esquerdo (o mesmo canto do telefone da ligação, que o esconde) */
+.acc > .svc {
+  position: absolute;
+  top: -3px;
+  left: -3px;
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--bg-elevated);
+  color: var(--blue);
+  border: 1.5px solid var(--border-strong);
+  pointer-events: none;
+}
+.acc > .svc svg { width: 10px; height: 10px; }
 .acc > .audible {
   position: absolute;
   bottom: 0;

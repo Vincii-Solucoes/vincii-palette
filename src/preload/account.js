@@ -1,5 +1,6 @@
 'use strict';
-// Preload das views do WhatsApp (mundo isolado; a página não enxerga nada daqui). Faz três coisas:
+// Preload das views das contas — WhatsApp Web e Telegram Web K (mundo isolado; a página não enxerga nada daqui). O
+// serviço vem de --palette-service (additionalArguments da view). Faz isto:
 // 1. Envolve window.Notification no mundo da página para (a) avisar o processo principal quando a
 //    notificação é clicada — a janela vem para frente já na conta certa — e (b) silenciar a conta:
 //    as notificações viram objetos inertes, sem o WhatsApp perceber (ele continua achando que tem
@@ -12,7 +13,15 @@
 // 4. Diagnóstico do colar e dos quadros: o WhatsApp só conclui o envio de um print colado depois de um quadro
 //    (requestAnimationFrame → ui_idle); sem quadros ele fica em "Rascunho". Cada colar com arquivo e cada Enter
 //    conferem se a página está desenhando (wa:frames) — o main registra em calls.log e recupera a view.
+// 5. Telegram (fatos lidos no código do Web K/A em 09/11/2026, ver AGENTS.md): não lidas pelo navigator.setAppBadge
+//    interceptado (o nativo do Electron mexe no badge do app inteiro), PushManager apagado (o Electron não tem serviço
+//    de push nem mostra notificação de service worker; sem ele o cliente usa new Notification da página), ligação pelo
+//    popup .popup-call do Web K, login por #auth-pages/#page-chats e foto pelo avatarUri do localStorage.
 const { ipcRenderer, webFrame } = require('electron');
+
+const argService = (process.argv || []).map((a) => /^--palette-service=(\w+)$/.exec(a)).find(Boolean);
+const SERVICE = argService ? argService[1] : location.hostname === 'web.telegram.org' ? 'telegram' : 'whatsapp';
+const IS_TELEGRAM = SERVICE === 'telegram';
 
 // pt-BR do WhatsApp Web: "Ligação de voz recebida (de X)" (título da aba, Notification e mini player); "chamada" fica por garantia
 const CALL_RE = /(liga[çc][ãa]o|chamada|llamada|videollamada)[^.]{0,40}?(recebida|entrante)|incoming[^.]{0,30}?call|is calling|est[áa] (te )?(ligando|chamando)/i;
@@ -24,6 +33,20 @@ const PATCH = `(() => {
   if (window.__palettePatched) return;
   window.__palettePatched = true;
   if (${STRIP_FSA}) for (const k of ['showOpenFilePicker', 'showSaveFilePicker', 'showDirectoryPicker']) { try { delete window[k]; if (k in window) Object.defineProperty(window, k, { value: undefined, configurable: true, writable: true }); } catch {} }
+  // O navigator.setAppBadge nativo do Electron troca o número do Dock/barra do app inteiro: cada conta passaria por
+  // cima do total do Palette. Vira um aviso para o preload (o número da conta); o nativo nunca é chamado.
+  const setBadge = function setAppBadge(count) {
+    document.documentElement.dataset.paletteBadge = String(Math.max(0, Math.floor(Number(count) || 0)));
+    document.dispatchEvent(new CustomEvent('palette:badge'));
+    return Promise.resolve();
+  };
+  const clearBadge = function clearAppBadge() { return setBadge(0); };
+  for (const [name, value] of [['setAppBadge', setBadge], ['clearAppBadge', clearBadge]]) {
+    if (name in Navigator.prototype) try { Object.defineProperty(Navigator.prototype, name, { configurable: true, writable: true, value }); } catch {}
+  }
+  // Telegram testa 'PushManager' in window para escolher o caminho da notificação: sem ele usa new Notification na
+  // página (o caminho do service worker não aparece no Electron) e não tenta assinar push (falha sem servidor de push)
+  if (${IS_TELEGRAM}) try { delete window.PushManager; } catch {}
   const Native = window.Notification;
   // Conta em segundo plano (não selecionada ou com diálogo aberto): a página se vê como aba em segundo plano — sem
   // foco e oculta — para o WhatsApp notificar e não marcar como lidas mensagens que ninguém viu. Conta na tela com a
@@ -61,7 +84,7 @@ const PATCH = `(() => {
   };
   function PaletteNotification(title, options) {
     const body = String((options && options.body) || '');
-    if (CALL_BODY_RE.test(body)) signalCall(title); // só o corpo no formato do WhatsApp conta; o título é o nome do contato
+    if (!${IS_TELEGRAM} && CALL_BODY_RE.test(body)) signalCall(title); // só o corpo no formato do WhatsApp conta; o título é o nome do contato
     if (window.__paletteMuted) return inert(title);
     const account = window.__paletteAccountName;
     const shownTitle = account && !String(title).endsWith(' · ' + account) ? String(title) + ' · ' + account : title;
@@ -101,6 +124,13 @@ const ACCEPT_SELECTOR = '[data-testid="voip-accept-call-button"]';
 const REJECT_SELECTOR = '[data-testid="voip-reject-call-button"]';
 const CALL_NAME_SELECTOR = '[data-testid="voip-call-header-name"]';
 const CALL_STATE_SELECTOR = '[data-testid="voip-call-participant-info-call-state-text"]';
+// Telegram Web K: ligação recebida é um popup na página com classes globais (call/index.tsx, call/button.tsx); enquanto
+// toca o container tem two-button-rows; Aceitar é .call-button-green (fica disabled e escondido depois), Recusar é
+// .call-button-red; os dois respondem a .click(). O toque é <audio name="incoming" loop> em #audio-asset-player.
+const TG_INCOMING = '.popup-call .popup-container.call.two-button-rows';
+const TG_ACCEPT = '.call-button-green:not([disabled])';
+const TG_DECLINE = '.call-button-red';
+const TG_RING = '#audio-asset-player audio[name="incoming"]';
 const ACCEPT_RE = /aceitar|atender|accept|answer|aceptar|contestar/i;
 const DECLINE_RE = /recusar|decline|reject|rechazar/i;
 let ringing = null; // { since, text }
@@ -118,7 +148,25 @@ let actedSeen = 0;
 
 const callKind = (text) => (/v[ií]deo/i.test(text || '') ? 'Ligação de vídeo recebida' : 'Ligação de voz recebida');
 
+function telegramCallSnapshot() {
+  const box = document.querySelector(TG_INCOMING);
+  const acceptEl = box && box.querySelector(TG_ACCEPT);
+  const accept = acceptEl && acceptEl.getClientRects().length ? acceptEl : null;
+  const ring = document.querySelector(TG_RING);
+  const now = Date.now();
+  if (ringing && ringing.sawButton && !accept) return null; // o popup deixou de tocar: atendida, recusada ou perdida
+  if (now < actedUntil) {
+    if (accept) actedSeen = now;
+    if (now - actedSeen < 4500) return null;
+    actedUntil = 0;
+  }
+  if (!accept && !(box && ring && !ring.paused)) return null;
+  const caller = ((box && box.querySelector('.call-title')) || {}).textContent || '';
+  return { text: caller.trim() ? `Ligação recebida · ${caller.trim()}` : 'Ligação recebida', button: !!accept };
+}
+
 function callSnapshot() {
+  if (IS_TELEGRAM) return telegramCallSnapshot();
   const acceptEl = document.querySelector(ACCEPT_SELECTOR);
   const accept = acceptEl && acceptEl.getClientRects().length ? acceptEl : null; // só conta se estiver na tela
   const title = document.title || '';
@@ -187,9 +235,15 @@ const clickable = (el) => (el && !el.matches('button, [role="button"]') ? el.que
 ipcRenderer.on('wa:call-action', (_event, action) => {
   const re = action === 'accept' ? ACCEPT_RE : DECLINE_RE;
   const label = (el) => `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''} ${el.textContent || ''}`;
-  const exact = clickable(document.querySelector(action === 'accept' ? ACCEPT_SELECTOR : REJECT_SELECTOR));
-  const fallback = () => Array.from(document.querySelectorAll('[data-testid^="voip-"] button, [data-testid^="voip-"][role="button"], button[data-testid^="voip-"]')).find((el) => re.test(label(el)));
-  const target = exact || fallback();
+  let target;
+  if (IS_TELEGRAM) {
+    const box = document.querySelector(TG_INCOMING);
+    target = box && box.querySelector(action === 'accept' ? TG_ACCEPT : TG_DECLINE);
+  } else {
+    const exact = clickable(document.querySelector(action === 'accept' ? ACCEPT_SELECTOR : REJECT_SELECTOR));
+    const fallback = () => Array.from(document.querySelectorAll('[data-testid^="voip-"] button, [data-testid^="voip-"][role="button"], button[data-testid^="voip-"]')).find((el) => re.test(label(el)));
+    target = exact || fallback();
+  }
   if (target) {
     target.click();
     actedUntil = Date.now() + 20000;
@@ -249,17 +303,53 @@ document.addEventListener(
 );
 ipcRenderer.on('wa:frame-probe', (_event, reason) => probeFrames(String(reason || 'vigia'), false));
 
+// ---------- não lidas do Telegram ----------
+document.addEventListener('palette:badge', () => {
+  if (IS_TELEGRAM && !isPopup) ipcRenderer.send('wa:badge', Number(document.documentElement.dataset.paletteBadge) || 0);
+});
+
 // ---------- estado de login (QR code x app logado) e foto do perfil ----------
+/** true = logado, false = precisa entrar (QR/telefone), null = carregando ou não dá para saber. */
+function telegramLoginState() {
+  // Web K: o esqueleto #page-chats vem no HTML com display:none e só aparece logado, quando o body perde has-auth-pages.
+  // #auth-pages é o fluxo de entrada; também abre por cima ao adicionar uma conta interna (aí o body já não tem a classe).
+  const body = document.body;
+  const chats = document.getElementById('page-chats');
+  if (body && chats && chats.style.display !== 'none' && !body.classList.contains('has-auth-pages')) return true;
+  if (body && document.getElementById('auth-pages') && body.classList.contains('has-auth-pages')) return false;
+  // Web A, se o usuário trocar de versão dentro do Telegram
+  if (document.querySelector('#Main .chat-list .ListItem')) return true;
+  if (document.querySelector('#auth-qr-form, #auth-phone-number-form, #auth-code-form, #auth-password-form')) return false;
+  return null;
+}
+
 let lastLogin;
 function checkLogin() {
-  const loggedIn = !!document.querySelector('#pane-side, #side');
-  const heading = document.querySelector('h1, h2');
-  const loggedOut = !loggedIn && (!!document.querySelector('div[data-ref]') || /escaneie|scan to log in|escanea para/i.test(heading ? heading.textContent : ''));
-  const state = loggedIn ? true : loggedOut ? false : null;
+  let state;
+  if (IS_TELEGRAM) state = telegramLoginState();
+  else {
+    const loggedIn = !!document.querySelector('#pane-side, #side');
+    const heading = document.querySelector('h1, h2');
+    const loggedOut = !loggedIn && (!!document.querySelector('div[data-ref]') || /escaneie|scan to log in|escanea para/i.test(heading ? heading.textContent : ''));
+    state = loggedIn ? true : loggedOut ? false : null;
+  }
   if (state === lastLogin) return;
   lastLogin = state;
   ipcRenderer.send('wa:login-state', state);
-  if (state === true && !lastPhotoHash) setTimeout(sendProfilePhoto, 8000); // depois disso, só a cada 10 min
+  if (state === true && !(IS_TELEGRAM ? lastTelegramPhoto : lastPhotoHash)) setTimeout(sendProfilePhoto, 8000); // depois disso, só a cada 10 min
+}
+
+/** Telegram (K e A): a foto pequena do próprio usuário fica em data: URL no localStorage, chave account<slot>. */
+let lastTelegramPhoto = null;
+function telegramPhoto() {
+  try {
+    const slot = Number(new URLSearchParams(location.search).get('account')) || 1;
+    const raw = localStorage.getItem(`account${slot}`);
+    const uri = raw && JSON.parse(raw).avatarUri;
+    return typeof uri === 'string' && /^data:image\/(png|jpeg);base64,/.test(uri) ? uri : null;
+  } catch {
+    return null; // com código de acesso local o Telegram cifra esses dados
+  }
 }
 
 /** Avatar do próprio usuário na navegação do WhatsApp (botão "Você"/"Perfil", imagem blob da mesma origem). */
@@ -298,6 +388,14 @@ const hamming = (a, b) => {
 
 let lastPhotoHash = null;
 function sendProfilePhoto() {
+  if (IS_TELEGRAM) {
+    const uri = telegramPhoto();
+    if (uri && uri !== lastTelegramPhoto) {
+      lastTelegramPhoto = uri;
+      ipcRenderer.send('wa:profile-photo', uri);
+    }
+    return;
+  }
   const img = findProfilePhoto();
   if (!img || !img.complete || !img.naturalWidth) return;
   try {

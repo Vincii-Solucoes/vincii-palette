@@ -1,37 +1,45 @@
 'use strict';
-// Gerencia as contas: cada uma é um WebContentsView com partition própria (persist:wa-<id>)
-// carregando o WhatsApp Web — sessões isoladas, como se cada conta estivesse em outro computador.
+// Gerencia as contas: cada uma é um WebContentsView com partition própria (persist:wa-<id> no WhatsApp,
+// persist:tg-<id> no Telegram) carregando o cliente web oficial — sessões isoladas, como se cada conta estivesse em
+// outro computador.
 // Todas as views ficam montadas (mensagens, notificações e chamadas seguem em segundo plano);
 // só a ativa fica visível, à direita da barra lateral.
 const { EventEmitter } = require('node:events');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const { Menu, WebContentsView, clipboard, dialog, session, shell } = require('electron');
-const { RAIL_WIDTH, FRAME_MARGIN, FRAME_RADIUS, WA_URL, WA_ORIGIN, ACCOUNT_COLORS, BG, MAX_NAME_LENGTH, AVATAR_KINDS, ACCOUNT_ICON_KEYS, MAX_IMAGE_DATA_URL } = require('./constants');
+const { RAIL_WIDTH, FRAME_MARGIN, FRAME_RADIUS, SERVICES, isService, ACCOUNT_COLORS, BG, MAX_NAME_LENGTH, AVATAR_KINDS, ACCOUNT_ICON_KEYS, MAX_IMAGE_DATA_URL } = require('./constants');
 
 // Título da aba durante uma chamada recebida (pt-BR usa "Ligação"; "chamada" por garantia)
 const CALL_TITLE_RE = /(liga[çc][ãa]o|chamada) de (voz|v[ií]deo) recebida|incoming (voice|video) call|llamada .*entrante/i;
 const { configureSession, applySpellLanguages, USER_AGENT } = require('./wa-session');
 
-const PRELOAD = path.join(__dirname, '..', 'preload', 'whatsapp.js');
-// Página do WhatsApp de verdade: prefixo deixaria passar https://web.whatsapp.com@outro.site e
+const PRELOAD = path.join(__dirname, '..', 'preload', 'account.js');
+// Valor ausente ou inválido no palette.json vira WhatsApp: as contas antigas continuam em persist:wa-<id>
+const serviceOf = (account) => (account && isService(account.service) ? account.service : 'whatsapp');
+const partitionOf = (account) => `persist:${SERVICES[serviceOf(account)].partition}-${account.id}`;
+// Página do serviço de verdade: prefixo deixaria passar https://web.whatsapp.com@outro.site e
 // https://web.whatsapp.com.outro.site; só `origin` deixaria passar blob:https://web.whatsapp.com/… (o que trocaria a página)
-const isWaUrl = (url) => {
+const isServiceUrl = (url, service) => {
   try {
     const parsed = new URL(url);
-    return parsed.protocol === 'https:' && parsed.origin === WA_ORIGIN;
+    return parsed.protocol === 'https:' && parsed.origin === SERVICES[service].origin;
   } catch {
     return false;
   }
 };
-const partitionOf = (id) => `persist:wa-${id}`;
+const isExternalUrl = (url) => /^(https?|mailto):/i.test(url);
 
-const offlineHtml = (detail) => `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>WhatsApp</title>
+const offlineHtml = (detail, service) => {
+  const { name, url } = SERVICES[service];
+  const host = new URL(url).host;
+  return `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>${name}</title>
 <style>body{margin:0;background:${BG};color:#E0E0E0;font-family:-apple-system,Inter,"Segoe UI",sans-serif;display:flex;align-items:center;justify-content:center;height:100vh}
 .box{max-width:420px;padding:32px;text-align:center}h1{color:#fff;font-size:20px;margin:0 0 8px}p{color:#9C9C9C;font-size:14px;line-height:1.5;margin:0 0 20px}
 button{background:#00C9B1;color:#03120F;border:0;border-radius:10px;padding:12px 20px;font-weight:700;letter-spacing:1px;cursor:pointer}</style></head>
-<body><div class="box"><h1>Sem conexão com o WhatsApp</h1><p>Não foi possível abrir web.whatsapp.com${detail ? ` (${detail})` : ''}. Verifique a rede; tentamos de novo em 15 segundos.</p>
-<button onclick="location.href='${WA_URL}'">TENTAR AGORA</button></div><script>setTimeout(function(){location.href='${WA_URL}'},15000)</script></body></html>`;
+<body><div class="box"><h1>Sem conexão com o ${name}</h1><p>Não foi possível abrir ${host}${detail ? ` (${detail})` : ''}. Verifique a rede; tentamos de novo em 15 segundos.</p>
+<button onclick="location.href='${url}'">TENTAR AGORA</button></div><script>setTimeout(function(){location.href='${url}'},15000)</script></body></html>`;
+};
 
 const IMAGE_DATA_URL = /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/;
 const validImage = (value) => typeof value === 'string' && value.length <= MAX_IMAGE_DATA_URL && IMAGE_DATA_URL.test(value);
@@ -80,6 +88,7 @@ class AccountManager extends EventEmitter {
       const entry = this.entries.get(a.id);
       return {
         id: a.id,
+        service: serviceOf(a),
         name: a.name,
         color: a.color,
         muted: !!a.muted,
@@ -117,12 +126,16 @@ class AccountManager extends EventEmitter {
   // ---------- views ----------
 
   mount(account, { delay = 0 } = {}) {
-    const partition = partitionOf(account.id);
-    configureSession(session.fromPartition(partition), { spellLanguages: this.settings.spellLanguages, getSettings: () => this.settings, pickSave: this.pickSave });
+    const service = serviceOf(account);
+    const { url: homeUrl } = SERVICES[service];
+    const isOwnUrl = (url) => isServiceUrl(url, service);
+    const partition = partitionOf(account);
+    configureSession(session.fromPartition(partition), { service, spellLanguages: this.settings.spellLanguages, getSettings: () => this.settings, pickSave: this.pickSave });
     const view = new WebContentsView({
       webPreferences: {
         partition,
         preload: PRELOAD,
+        additionalArguments: [`--palette-service=${service}`],
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
@@ -139,8 +152,31 @@ class AccountManager extends EventEmitter {
     wc.setUserAgent(USER_AGENT);
     // Popups do próprio WhatsApp Web viram janelas de verdade com a mesma sessão: é assim que a tela da chamada
     // (voz/vídeo) abre. Negar isso (ou mandar para o navegador do sistema) fazia a chamada não conectar.
+    // No Telegram nenhuma ligação usa popup; "abrir em nova aba" (e o clique na ligação de outra conta interna) abre a
+    // mesma origem, e uma segunda janela seria outra instância na mesma partition: carrega na própria view.
+    // No Telegram, mini apps, jogos e Instant View são iframes de terceiros com allow-popups, e o Electron não tem
+    // bloqueador de popup: só abre algo com um clique ou tecla de verdade nesta conta (um por gesto), na tela e em foco.
+    if (service === 'telegram') {
+      wc.on('before-mouse-event', (_event, mouse) => {
+        if (mouse.type === 'mouseDown') entry.gestureAt = Date.now();
+      });
+      wc.on('before-input-event', (_event, input) => {
+        if (input.type === 'keyDown') entry.gestureAt = Date.now();
+      });
+    }
     wc.setWindowOpenHandler(({ url }) => {
-      if (isWaUrl(url) || url === 'about:blank') {
+      if (service === 'telegram') {
+        const fresh = Date.now() - (entry.gestureAt || 0) < 2000 && this.activeId === account.id && !this.modalOpen && this.win.isFocused();
+        if (!fresh) {
+          this.emit('diag', `janela bloqueada (sem clique) conta="${account.name}" destino=${String(url).slice(0, 80)}`);
+          return { action: 'deny' };
+        }
+        entry.gestureAt = 0;
+        if (isOwnUrl(url)) setImmediate(() => this.loadTelegramUrl(account.id, url));
+        else if (isExternalUrl(url)) shell.openExternal(url);
+        return { action: 'deny' };
+      }
+      if (isOwnUrl(url) || url === 'about:blank') {
         return {
           action: 'allow',
           overrideBrowserWindowOptions: {
@@ -151,11 +187,11 @@ class AccountManager extends EventEmitter {
             title: `Ligação · ${account.name}`,
             backgroundColor: BG,
             autoHideMenuBar: true,
-            webPreferences: { partition, preload: PRELOAD, contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
+            webPreferences: { partition, preload: PRELOAD, additionalArguments: [`--palette-service=${service}`], contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
           },
         };
       }
-      if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+      if (isExternalUrl(url)) shell.openExternal(url);
       return { action: 'deny' };
     });
     wc.on('did-create-window', (child, details) => {
@@ -163,10 +199,10 @@ class AccountManager extends EventEmitter {
       this.popups.set(popupWc, account.id);
       this.emit('popup', account.id, details && details.url);
       popupWc.on('will-navigate', (event, url) => {
-        if (!isWaUrl(url) && url !== 'about:blank') event.preventDefault();
+        if (!isOwnUrl(url) && url !== 'about:blank') event.preventDefault();
       });
       popupWc.on('will-redirect', (event, url, _isInPlace, isMainFrame) => {
-        if (isMainFrame && !isWaUrl(url) && url !== 'about:blank') event.preventDefault();
+        if (isMainFrame && !isOwnUrl(url) && url !== 'about:blank') event.preventDefault();
       });
       child.on('page-title-updated', (event) => event.preventDefault()); // mantém "Ligação · conta"
       popupWc.once('destroyed', () => {
@@ -174,19 +210,23 @@ class AccountManager extends EventEmitter {
         if (entry.callSource === popupWc) entry.callSource = null;
       });
     });
-    // A view só navega dentro do WhatsApp Web; qualquer outro destino (clique ou redirecionamento do
-    // servidor) é bloqueado e, se for http(s), vai para o navegador do sistema.
+    // A view só navega dentro do próprio serviço (WhatsApp Web ou Telegram Web, com qualquer caminho, query e hash);
+    // qualquer outro destino (clique ou redirecionamento do servidor) é bloqueado e, se for http(s), vai para o
+    // navegador do sistema.
     wc.on('will-navigate', (event, url) => {
-      if (isWaUrl(url)) return;
+      if (isOwnUrl(url)) return;
       event.preventDefault();
-      if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+      if (isExternalUrl(url)) shell.openExternal(url);
     });
     wc.on('will-redirect', (event, url, _isInPlace, isMainFrame) => {
-      if (isMainFrame && !isWaUrl(url)) event.preventDefault();
+      if (isMainFrame && !isOwnUrl(url)) event.preventDefault();
     });
     // O WhatsApp Web põe as não lidas no título: "(3) WhatsApp"
-    // (ao chegar mensagem o título pisca; espera assentar para não redesenhar a barra a cada piscada)
+    // (ao chegar mensagem o título pisca; espera assentar para não redesenhar a barra a cada piscada).
+    // O Telegram não: o título dele é fixo ou pisca "N notifications" relativo; as não lidas vêm do
+    // navigator.setAppBadge interceptado pelo preload (wa:badge → setBadge).
     wc.on('page-title-updated', (_event, title) => {
+      if (service !== 'whatsapp') return;
       // Enquanto toca, o WhatsApp alterna o título com "Ligação de voz recebida de X" a cada 2 s: é sinal de chamada
       // (não mexe nas não lidas); o preload confirma começo e fim pelo poll da UI
       if (CALL_TITLE_RE.test(title)) {
@@ -220,7 +260,7 @@ class AccountManager extends EventEmitter {
     });
     wc.on('did-fail-load', (_event, code, description, _url, isMainFrame) => {
       if (!isMainFrame || code === -3) return; // -3 = navegação abortada (normal)
-      wc.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(offlineHtml(description)));
+      wc.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(offlineHtml(description, service)));
     });
     // Diagnóstico (userData/calls.log): travamentos e quedas da página deixam rastro
     wc.on('unresponsive', () => this.emit('diag', `página travada conta="${account.name}"`));
@@ -246,7 +286,7 @@ class AccountManager extends EventEmitter {
       this.emit('diag', `página caiu conta="${account.name}" motivo=${details.reason} código=${details.exitCode}`);
       entry.crashes = (entry.crashes || 0) + 1;
       if (entry.crashes > 3) return console.error(`[contas] ${account.name}: renderer caiu ${entry.crashes}x (${details.reason}); use Recarregar`);
-      setTimeout(() => !wc.isDestroyed() && wc.loadURL(WA_URL), 1500 * entry.crashes);
+      setTimeout(() => !wc.isDestroyed() && wc.loadURL(homeUrl), 1500 * entry.crashes);
     });
     // Som tocando na conta (toque de chamada, mensagem, áudio): pontinho no avatar quando ela não é a ativa
     wc.on('audio-state-changed', (event) => {
@@ -263,9 +303,42 @@ class AccountManager extends EventEmitter {
     wc.on('did-finish-load', () => this.pushBackground(account.id));
 
     this.win.contentView.addChildView(view);
-    if (delay) setTimeout(() => !wc.isDestroyed() && wc.loadURL(WA_URL), delay);
-    else wc.loadURL(WA_URL);
+    // Contas fora da tela carregam escalonadas; qualquer carga explícita antes disso cancela a adiada
+    if (delay) {
+      entry.loadTimer = setTimeout(() => {
+        entry.loadTimer = null;
+        if (!wc.isDestroyed()) wc.loadURL(homeUrl);
+      }, delay);
+    } else wc.loadURL(homeUrl);
     return entry;
+  }
+
+  cancelPendingLoad(entry) {
+    if (!entry || !entry.loadTimer) return;
+    clearTimeout(entry.loadTimer);
+    entry.loadTimer = null;
+  }
+
+  /**
+   * "Abrir em nova aba" do Telegram (mesma origem): uma segunda janela seria outra instância na mesma partition, então
+   * carrega na própria view. Só o hash mudando é navegação no mesmo documento; trocar de documento (outro ?account do
+   * próprio Telegram) pode esbarrar no beforeunload de uma ligação ou mídia tocando: aí o diálogo de recarga pergunta.
+   */
+  loadTelegramUrl(id, url) {
+    const entry = this.entries.get(id);
+    if (!entry || entry.view.webContents.isDestroyed()) return;
+    const wc = entry.view.webContents;
+    let sameDocument = false;
+    try {
+      const next = new URL(url);
+      const current = new URL(wc.getURL());
+      sameDocument = next.origin === current.origin && next.pathname === current.pathname && next.search === current.search;
+    } catch {}
+    this.cancelPendingLoad(entry);
+    if (!sameDocument) entry.forceUnload = true;
+    wc.loadURL(url).catch(() => {
+      if (!sameDocument && !wc.isDestroyed() && !wc.isLoading()) entry.forceUnload = false;
+    });
   }
 
   layout() {
@@ -385,7 +458,9 @@ class AccountManager extends EventEmitter {
     const used = new Set(this.accounts.map((a) => a.color));
     const freeColor = ACCOUNT_COLORS.find((c) => !used.has(c)) || ACCOUNT_COLORS[this.accounts.length % ACCOUNT_COLORS.length];
     const { name, color, avatar, icon, image } = sanitizeAccount(data, { color: freeColor });
-    const account = { id: crypto.randomUUID(), name: name || `Conta ${this.accounts.length + 1}`, color, avatar, icon, image, muted: false, createdAt: new Date().toISOString() };
+    // O serviço é escolhido só na criação: a sessão vive na partition dele
+    const service = isService(data && data.service) ? data.service : 'whatsapp';
+    const account = { id: crypto.randomUUID(), service, name: name || `Conta ${this.accounts.length + 1}`, color, avatar, icon, image, muted: false, createdAt: new Date().toISOString() };
     this.accounts.push(account);
     this.mount(account);
     this.layout();
@@ -414,6 +489,8 @@ class AccountManager extends EventEmitter {
     const index = this.accounts.findIndex((a) => a.id === id);
     if (index < 0) return;
     const entry = this.entries.get(id);
+    const partition = partitionOf(this.accounts[index]);
+    this.cancelPendingLoad(entry);
     this.accounts.splice(index, 1);
     this.entries.delete(id);
     if (entry) {
@@ -426,7 +503,7 @@ class AccountManager extends EventEmitter {
     this.applyVisibility();
     this.changed();
     // Apaga a sessão vinculada (o celular desvincula o aparelho sozinho quando ele some)
-    const ses = session.fromPartition(partitionOf(id));
+    const ses = session.fromPartition(partition);
     try {
       await ses.clearStorageData();
       await ses.clearCache();
@@ -448,6 +525,8 @@ class AccountManager extends EventEmitter {
     const entry = id ? this.entries.get(id) : null;
     if (!entry) return;
     const wc = entry.view.webContents;
+    const homeUrl = SERVICES[serviceOf(this.find(id))].url;
+    this.cancelPendingLoad(entry);
     entry.loaded = false;
     entry.forceUnload = true;
     this.emit('change', this.state());
@@ -459,7 +538,7 @@ class AccountManager extends EventEmitter {
       entry.forceUnload = false;
       this.emit('change', this.state());
     };
-    wc.loadURL(WA_URL).catch(() => {
+    wc.loadURL(homeUrl).catch(() => {
       if (wc.isDestroyed()) return;
       if (wc.isLoading()) wc.once('did-stop-loading', settle);
       else settle();
@@ -484,12 +563,31 @@ class AccountManager extends EventEmitter {
     }, 50);
   }
 
-  openInActive(url) {
-    const wc = this.activeWebContents();
-    if (!wc || !isWaUrl(url)) return;
-    const entry = this.entries.get(this.activeId);
-    if (entry) entry.forceUnload = true;
-    wc.loadURL(url).catch(() => {});
+  /** Link whatsapp:// (já convertido em https://web.whatsapp.com/send/…): abre na conta ativa, ou na primeira de WhatsApp. */
+  openWhatsAppLink(url) {
+    if (!isServiceUrl(url, 'whatsapp')) return false;
+    const active = this.find(this.activeId);
+    const target = active && serviceOf(active) === 'whatsapp' ? active : this.accounts.find((a) => serviceOf(a) === 'whatsapp');
+    const entry = target && this.entries.get(target.id);
+    if (!entry || entry.view.webContents.isDestroyed()) return false;
+    if (target.id !== this.activeId) this.select(target.id);
+    this.cancelPendingLoad(entry); // senão a carga adiada da abertura troca a conversa do link pela página inicial
+    entry.forceUnload = true;
+    entry.view.webContents.loadURL(url).catch(() => {});
+    return true;
+  }
+
+  /** Não lidas que a própria página informa (Telegram: navigator.setAppBadge, conversas não silenciadas). */
+  setBadge(id, count) {
+    const entry = this.entries.get(id);
+    const value = Math.max(0, Math.min(99999, Math.floor(Number(count) || 0)));
+    if (!entry || entry.unread === value) return;
+    entry.unread = value;
+    this.emit('change', this.state());
+  }
+
+  serviceOf(id) {
+    return serviceOf(this.find(id));
   }
 
   zoom(delta) {
@@ -603,7 +701,7 @@ class AccountManager extends EventEmitter {
   }
 
   applySpellLanguages(languages) {
-    for (const account of this.accounts) applySpellLanguages(session.fromPartition(partitionOf(account.id)), languages);
+    for (const account of this.accounts) applySpellLanguages(session.fromPartition(partitionOf(account)), languages);
   }
 
   /** Menu de contexto dentro do WhatsApp: correções ortográficas, links, imagens e edição. */
@@ -647,4 +745,4 @@ class AccountManager extends EventEmitter {
   }
 }
 
-module.exports = { AccountManager, sanitizeAccount };
+module.exports = { AccountManager, sanitizeAccount, serviceOf };

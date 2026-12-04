@@ -1,7 +1,7 @@
 'use strict';
 // Janelinha de chamada: janela pequena, sempre no topo, no canto inferior direito da tela, com quem está ligando,
 // em qual conta e os botões Recusar/Atender — independe da conta selecionada e aparece mesmo com o Palette
-// escondido. Atender/recusar pedem ao preload da conta que clique no botão do próprio WhatsApp.
+// escondido. Atender/recusar pedem ao preload da conta que clique no botão do próprio WhatsApp ou Telegram.
 const path = require('node:path');
 const { BrowserWindow, ipcMain, screen } = require('electron');
 const { BG } = require('./constants');
@@ -80,10 +80,10 @@ function createCallPopup({ onAction }) {
   });
 
   const api = {
-    show({ id, name, color, image, text }) {
+    show({ id, service, name, color, image, text }) {
       const prev = calls.get(id);
       if (prev) clearTimeout(prev.timer);
-      calls.set(id, { id, name, color, image: image || null, initials: initialsOf(name), text: String(text || ''), timer: setTimeout(() => api.hide(id), AUTO_HIDE) });
+      calls.set(id, { id, service: service || 'WhatsApp', name, color, image: image || null, initials: initialsOf(name), text: String(text || ''), timer: setTimeout(() => api.hide(id), AUTO_HIDE) });
       render();
     },
     hide(id) {

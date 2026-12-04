@@ -60,8 +60,8 @@ plutil -replace CFBundleVersion -string "$VERSION" "$PLIST"
 plutil -replace LSApplicationCategoryType -string "public.app-category.social-networking" "$PLIST"
 plutil -replace NSHumanReadableCopyright -string "© Vincii" "$PLIST"
 # Textos que o macOS mostra ao pedir câmera/microfone (chamadas) e áudio do sistema (compartilhar tela)
-plutil -replace NSCameraUsageDescription -string "O Palette usa a câmera nas chamadas de vídeo do WhatsApp." "$PLIST"
-plutil -replace NSMicrophoneUsageDescription -string "O Palette usa o microfone nas chamadas de voz e vídeo do WhatsApp." "$PLIST"
+plutil -replace NSCameraUsageDescription -string "O Palette usa a câmera nas chamadas de vídeo do WhatsApp e do Telegram." "$PLIST"
+plutil -replace NSMicrophoneUsageDescription -string "O Palette usa o microfone nas chamadas de voz e vídeo do WhatsApp e do Telegram." "$PLIST"
 plutil -replace NSAudioCaptureUsageDescription -string "O Palette captura o áudio do sistema ao compartilhar a tela numa chamada." "$PLIST"
 # Esquema whatsapp:// (links "clique para conversar"); virar padrão é opção em Configurações
 plutil -replace CFBundleURLTypes -json '[{"CFBundleURLName":"WhatsApp","CFBundleURLSchemes":["whatsapp"],"CFBundleTypeRole":"Viewer"}]' "$PLIST"

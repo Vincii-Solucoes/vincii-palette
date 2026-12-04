@@ -1,12 +1,14 @@
 # Palette
 
-**Várias contas do WhatsApp num só app, com chamadas de voz e vídeo** — para macOS, Windows e Linux. Código em [github.com/Vincii-Solucoes/vincii-palette](https://github.com/Vincii-Solucoes/vincii-palette); instaladores na página de [Releases](https://github.com/Vincii-Solucoes/vincii-palette/releases/latest).
+**Várias contas do WhatsApp e do Telegram num só app, com chamadas de voz e vídeo** — para macOS, Windows e Linux. Código em [github.com/Vincii-Solucoes/vincii-palette](https://github.com/Vincii-Solucoes/vincii-palette); instaladores na página de [Releases](https://github.com/Vincii-Solucoes/vincii-palette/releases/latest).
 
 O Palette é o "WhatsApp Desktop" da Vincii: uma janela com uma barra lateral de contas; cada conta é o
-**WhatsApp Web oficial** rodando numa sessão isolada (como se cada número estivesse em outro computador).
+**WhatsApp Web** ou o **Telegram Web** oficial rodando numa sessão isolada (como se cada número estivesse em outro
+computador).
 Mensagens, notificações e chamadas de todas as contas continuam chegando em segundo plano.
 
 - **Multiconta**: adicione quantos números quiser, cada um com nome, cor e avatar (iniciais, um ícone do conjunto, uma imagem sua ou a própria foto do perfil do WhatsApp); troque com um clique ou ⌘/Ctrl+1…9, reordene arrastando. Se uma conta cair para a tela de QR code, o avatar ganha um aviso e você recebe uma notificação.
+- **Telegram**: ao criar a conta, escolha Telegram (Telegram Web K, `web.telegram.org/k`) e entre pelo QR code (*Configurações › Dispositivos › Conectar dispositivo* no celular) ou pelo número. Não lidas, notificações com o nome da conta, silenciar, foto do perfil e a janelinha de ligação funcionam como no WhatsApp; a conta ganha um aviãozinho no avatar.
 - **Chamadas de voz e vídeo** direto na conta (o app libera câmera, microfone e compartilhamento de tela para o WhatsApp Web).
 - **Notificações do sistema** por conta (clique traz a janela já na conta certa), contador de não lidas no Dock/barra de tarefas, opção de silenciar conta.
 - **Chamada recebida**: o avatar da conta pisca com um telefone, o app troca para ela (opção) e avisa pelo sistema se a janela não estiver em foco; contas inativas com som tocando mostram um pontinho.

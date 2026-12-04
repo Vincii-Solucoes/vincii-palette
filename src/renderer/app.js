@@ -1,6 +1,6 @@
 'use strict';
 // Barra lateral do Palette: lista de contas (trocar, reordenar arrastando, menu de contexto),
-// boas-vindas sem conta, diálogo de nova conta/edição e configurações. O WhatsApp de cada conta
+// boas-vindas sem conta, diálogo de nova conta/edição e configurações. O WhatsApp ou o Telegram de cada conta
 // é uma view nativa desenhada por cima da área de conteúdo — enquanto um diálogo está aberto, o
 // processo principal esconde as views (api.setModal).
 const api = window.palette;
@@ -25,6 +25,7 @@ const ICONS = {
   phone: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M6.6 10.8a15.1 15.1 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25c1.1.37 2.3.57 3.6.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.57 3.57a1 1 0 0 1-.25 1L6.6 10.8z"/></svg>',
   folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
   file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M13 2v7h7"/></svg>',
+  telegram: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4z"/></svg>',
   mute: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13.7 21a2 2 0 0 1-3.4 0"/><path d="M18.6 13A17.9 17.9 0 0 1 18 8"/><path d="M6.3 6.3A6 6 0 0 0 6 8c0 7-3 9-3 9h14"/><path d="M18 8a6 6 0 0 0-9.3-5"/><path d="M1 1l22 22"/></svg>',
 };
 const SVG = (inner) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
@@ -47,7 +48,10 @@ const ACCOUNT_ICONS = {
   truck: ['Entregas', SVG('<rect x="1" y="3" width="15" height="13"/><path d="M16 8h4l3 3v5h-7V8z"/><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="18.5" r="2.5"/>')],
   shield: ['Segurança', SVG('<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>')],
 };
-const AVATAR_KINDS = [['initials', 'Iniciais'], ['icon', 'Ícone'], ['image', 'Imagem'], ['photo', 'Foto do WhatsApp']];
+const AVATAR_KINDS = [['initials', 'Iniciais'], ['icon', 'Ícone'], ['image', 'Imagem'], ['photo', 'Foto do perfil']];
+/** Serviço da conta (escolhido só ao criar: a sessão vive na partition dele). */
+const SERVICE_LABELS = { whatsapp: 'WhatsApp', telegram: 'Telegram' };
+const serviceLabel = (account) => SERVICE_LABELS[account && account.service] || 'WhatsApp';
 
 /** Preenche um .avatar conforme o tipo escolhido (sem refazer o DOM quando nada mudou). */
 function paintAvatar(node, account) {
@@ -156,6 +160,7 @@ function createAccountButton() {
     el('span', { class: 'warn', text: '!', hidden: true, title: 'Precisa vincular de novo (QR code)' }),
     el('span', { class: 'mute', html: ICONS.mute, hidden: true }),
     el('span', { class: 'call', html: ICONS.phone, hidden: true }),
+    el('span', { class: 'svc', html: ICONS.telegram, hidden: true, title: 'Telegram' }),
     el('span', { class: 'audible', hidden: true }),
   );
   button.addEventListener('click', () => {
@@ -210,7 +215,7 @@ function updateAccountButton(button, account, index) {
   const parts = [];
   if (account.ringing) parts.push('Ligação recebida');
   if (account.needsLink) parts.push('Precisa vincular de novo (QR code)');
-  parts.push(`${account.name}${index < 9 ? ` (${shortcut(index + 1)})` : ''}`);
+  parts.push(`${account.name}${account.service === 'telegram' ? ' · Telegram' : ''}${index < 9 ? ` (${shortcut(index + 1)})` : ''}`);
   button.title = `${parts.join(' · ')} · duplo clique ou botão direito: nome, cor, silenciar`;
   paintAvatar(button.querySelector('.avatar'), account);
   const badge = button.querySelector('.badge');
@@ -219,6 +224,7 @@ function updateAccountButton(button, account, index) {
   button.querySelector('.warn').hidden = !account.needsLink || !!account.unread;
   button.querySelector('.mute').hidden = !account.muted;
   button.querySelector('.call').hidden = !account.ringing;
+  button.querySelector('.svc').hidden = account.service !== 'telegram' || !!account.ringing; // o telefone da ligação ocupa o mesmo canto
   button.querySelector('.audible').hidden = !!account.ringing || !account.audible || active;
 }
 
@@ -401,10 +407,10 @@ function welcome() {
   return el('div', { class: 'panel welcome' }, [
     el('img', { class: 'welcome-logo', src: '../../assets/brand/vincii-v.png', alt: 'Vincii', draggable: false }),
     el('h1', { text: 'Palette' }),
-    el('p', { class: 'lead', text: 'Várias contas do WhatsApp num só lugar — mensagens, notificações e chamadas de voz e vídeo.' }),
+    el('p', { class: 'lead', text: 'Várias contas do WhatsApp e do Telegram num só lugar — mensagens, notificações e chamadas de voz e vídeo.' }),
     el('ol', { class: 'steps' }, [
-      el('li', { html: '<b>Adicione uma conta</b> e dê um nome e uma cor a ela (Suporte, Vendas, Pessoal…); dá para mudar depois.' }),
-      el('li', { html: 'No celular desse número: <b>WhatsApp › Dispositivos conectados › Conectar dispositivo</b> e escaneie o QR code.' }),
+      el('li', { html: '<b>Adicione uma conta</b> de WhatsApp ou de Telegram e dê um nome e uma cor a ela (Suporte, Vendas, Pessoal…); dá para mudar depois.' }),
+      el('li', { html: 'No celular desse número: <b>WhatsApp › Dispositivos conectados › Conectar dispositivo</b>, ou <b>Telegram › Configurações › Dispositivos › Conectar dispositivo</b>, e escaneie o QR code.' }),
       el('li', { html: 'Repita para cada número. Cada conta fica <b>isolada</b>, como se estivesse em outro computador.' }),
     ]),
     el('button', { type: 'button', class: 'btn primary', text: 'Adicionar conta', onclick: () => openModal({ type: 'account' }) }),
@@ -419,6 +425,7 @@ function accountForm(id) {
   let icon = (existing && existing.icon) || 'briefcase';
   let image = (existing && existing.image) || null;
   const photo = existing ? existing.photo : null;
+  let service = existing ? existing.service || 'whatsapp' : 'whatsapp';
   if (avatar === 'photo' && !photo) avatar = 'initials';
   if (avatar === 'image' && !image) avatar = 'initials';
 
@@ -427,9 +434,21 @@ function accountForm(id) {
   const preview = el('span', { class: 'avatar preview' });
   const kinds = el('div', { class: 'chips' });
   const detail = el('div', { class: 'avatar-detail' });
+  const services = el('div', { class: 'chips' });
+  const hint = el('p', { class: 'hint' });
+  const hintFor = () =>
+    existing
+      ? `Conta de ${serviceLabel(existing)}. Nome, cor e avatar aparecem só na barra lateral.`
+      : service === 'telegram'
+        ? 'Depois de criar, entre pelo QR code (Telegram no celular › Configurações › Dispositivos › Conectar dispositivo) ou pelo número de telefone.'
+        : 'Cada conta é um aparelho vinculado separado: depois de criar, escaneie o QR code com o celular desse número.';
 
   const current = () => ({ name: nameInput.value || (existing ? existing.name : 'Conta'), color, avatar, icon, image, photo });
   const refresh = () => {
+    hint.textContent = hintFor();
+    services.replaceChildren(
+      ...Object.entries(SERVICE_LABELS).map(([key, label]) => el('button', { type: 'button', class: `chip${service === key ? ' on' : ''}`, text: label, onclick: () => { service = key; refresh(); } })),
+    );
     preview.style.setProperty('--c', color);
     paintAvatar(preview, current());
     swatches.replaceChildren(
@@ -482,7 +501,7 @@ function accountForm(id) {
       event.preventDefault();
       const name = nameInput.value.trim();
       if (!name) return nameInput.focus();
-      const data = { name, color, avatar, icon, image };
+      const data = existing ? { name, color, avatar, icon, image } : { name, color, avatar, icon, image, service };
       // Fecha antes de esperar a resposta: um seletor que chegue nesse intervalo (download terminando) não pode
       // ser cancelado nem devolver o formulário de uma conta já criada
       dismiss();
@@ -491,7 +510,8 @@ function accountForm(id) {
     },
   }, [
     el('h2', { text: existing ? 'Editar conta' : 'Nova conta' }),
-    el('p', { class: 'hint', text: existing ? 'Nome, cor e avatar aparecem só na barra lateral.' : 'Cada conta é um aparelho vinculado separado: depois de criar, escaneie o QR code com o celular desse número.' }),
+    hint,
+    existing ? null : el('div', { class: 'field' }, [el('span', { text: 'Serviço' }), services]),
     el('div', { class: 'avatar-row' }, [preview, el('label', { class: 'field grow' }, [el('span', { text: 'Nome' }), nameInput])]),
     el('div', { class: 'field' }, [el('span', { text: 'Cor' }), swatches]),
     el('div', { class: 'field' }, [el('span', { text: 'Avatar' }), kinds, detail]),
@@ -518,7 +538,7 @@ function settingsPanel() {
 
   if (state.accounts.length) {
     items.push(el('h3', { text: 'Contas' }));
-    items.push(el('p', { class: 'hint small', text: 'Nome, cor e avatar (iniciais, ícone, imagem ou a foto do WhatsApp) podem ser mudados a qualquer momento — também com duplo clique ou botão direito na barra lateral.' }));
+    items.push(el('p', { class: 'hint small', text: 'Nome, cor e avatar (iniciais, ícone, imagem ou a foto do perfil) podem ser mudados a qualquer momento — também com duplo clique ou botão direito na barra lateral.' }));
     for (const account of state.accounts) {
       const avatar = el('span', { class: 'avatar mini' });
       avatar.style.setProperty('--c', account.color);
@@ -526,7 +546,8 @@ function settingsPanel() {
       items.push(
         el('div', { class: 'account-row' }, [
           avatar,
-          el('b', { text: account.name, title: account.name }),
+          el('b', { text: account.name, title: `${account.name} · ${serviceLabel(account)}` }),
+          el('span', { class: 'hint small', text: serviceLabel(account) }),
           el('button', { type: 'button', class: 'btn ghost small', text: 'Editar', onclick: () => openModal({ type: 'account', id: account.id, back: 'settings' }) }),
           el('button', { type: 'button', class: 'btn ghost small danger', text: 'Remover', onclick: () => api.remove(account.id) }),
         ]),
@@ -590,7 +611,7 @@ function settingsPanel() {
   items.push(
     toggle({
       label: 'Abrir links whatsapp:// no Palette',
-      hint: 'Links "clique para conversar" abrem na conta ativa.' + devHint,
+      hint: 'Links "clique para conversar" abrem na conta de WhatsApp ativa (ou na primeira conta de WhatsApp).' + devHint,
       checked: settings.protocolDefault,
       disabled: !state.isPackaged,
       onchange: (value) => api.setSetting('protocolDefault', value),
@@ -598,7 +619,7 @@ function settingsPanel() {
   );
 
   items.push(el('h3', { text: 'Aparência' }));
-  items.push(el('p', { class: 'hint small', text: 'O WhatsApp segue este tema; "Sistema" acompanha o modo claro/escuro do computador.' }));
+  items.push(el('p', { class: 'hint small', text: 'O WhatsApp e o Telegram seguem este tema (no Telegram, enquanto o tema dele estiver em "Sistema"); "Sistema" acompanha o modo claro/escuro do computador.' }));
   items.push(
     el('div', { class: 'chips' }, [['dark', 'Escuro'], ['light', 'Claro'], ['system', 'Sistema']].map(([value, label]) =>
       el('button', { type: 'button', class: `chip${(settings.theme || 'dark') === value ? ' on' : ''}`, text: label, onclick: () => api.setSetting('theme', value) }),
@@ -680,7 +701,7 @@ function settingsPanel() {
     }
     items.push(el('div', { class: 'actions' }, [el('button', { type: 'button', class: 'btn ghost small', text: 'Abrir ajustes de privacidade', onclick: () => api.openPrivacy() })]));
   } else {
-    items.push(el('p', { class: 'hint', text: 'O microfone e a câmera são pedidos pelo WhatsApp na primeira chamada; o sistema controla o acesso.' }));
+    items.push(el('p', { class: 'hint', text: 'O microfone e a câmera são pedidos pelo WhatsApp ou pelo Telegram na primeira chamada; o sistema controla o acesso.' }));
   }
 
   const update = state.update || { status: 'unsupported' };
@@ -706,7 +727,7 @@ function settingsPanel() {
     el('p', { class: 'hint small', text: `Palette ${state.version} · Vincii · Electron ${state.versions.electron || ''} · Chrome ${state.versions.chrome || ''}` }),
     el('div', { class: `status ${update.status === 'error' ? 'bad' : update.status === 'downloaded' || update.status === 'available' ? 'ok' : ''}` }, [el('b', { text: 'Atualizações' }), el('span', { class: 'update-label', text: UPDATE_LABELS[update.status] || '' })]),
     updateActions.length ? el('div', { class: 'actions' }, updateActions) : null,
-    el('p', { class: 'hint small', text: 'Cada conta usa o WhatsApp Web oficial numa sessão isolada; o Palette só organiza as janelas, notificações e permissões.' }),
+    el('p', { class: 'hint small', text: 'Cada conta usa o WhatsApp Web ou o Telegram Web oficial numa sessão isolada; o Palette só organiza as janelas, notificações e permissões.' }),
     el('div', { class: 'actions' }, [el('button', { type: 'button', class: 'btn primary', text: 'Fechar', onclick: closeModal })]),
   );
   return el('div', { class: 'panel' }, items);
