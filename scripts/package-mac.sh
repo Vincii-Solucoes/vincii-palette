@@ -63,8 +63,8 @@ plutil -replace NSHumanReadableCopyright -string "© Vincii" "$PLIST"
 plutil -replace NSCameraUsageDescription -string "O Palette usa a câmera nas chamadas de vídeo do WhatsApp e do Telegram." "$PLIST"
 plutil -replace NSMicrophoneUsageDescription -string "O Palette usa o microfone nas chamadas de voz e vídeo do WhatsApp e do Telegram." "$PLIST"
 plutil -replace NSAudioCaptureUsageDescription -string "O Palette captura o áudio do sistema ao compartilhar a tela numa chamada." "$PLIST"
-# Esquema whatsapp:// (links "clique para conversar"); virar padrão é opção em Configurações
-plutil -replace CFBundleURLTypes -json '[{"CFBundleURLName":"WhatsApp","CFBundleURLSchemes":["whatsapp"],"CFBundleTypeRole":"Viewer"}]' "$PLIST"
+# Esquemas whatsapp:// (links "clique para conversar") e tg:// (Telegram); virar padrão é opção em Configurações
+plutil -replace CFBundleURLTypes -json '[{"CFBundleURLName":"WhatsApp","CFBundleURLSchemes":["whatsapp"],"CFBundleTypeRole":"Viewer"},{"CFBundleURLName":"Telegram","CFBundleURLSchemes":["tg"],"CFBundleTypeRole":"Viewer"}]' "$PLIST"
 
 echo "→ Assinatura ad-hoc (necessária no Apple Silicon)"
 # Restos do Finder (._*, .DS_Store, xattrs) fazem o codesign falhar com "detritus not allowed"

@@ -28,7 +28,7 @@ function createTray({ iconPath, unreadIconPath, onToggle, onShow, onSelect, onQu
         { label: 'Abrir Palette', click: onShow },
         { type: 'separator' },
         ...state.accounts.map((a) => ({
-          label: a.unread ? `${a.name} (${a.unread})` : a.name,
+          label: a.unread ? `${a.name} (${a.unread})` : a.dot ? `${a.name} •` : a.name,
           type: 'radio',
           checked: a.id === state.activeId,
           click: () => onSelect(a.id),

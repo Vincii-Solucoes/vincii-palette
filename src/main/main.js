@@ -6,6 +6,7 @@
 //   Smoke:  npm run smoke    (PALETTE_SMOKE=<pasta> PALETTE_USER_DATA=<perfil> electron . — cria uma
 //           conta de teste, tira screenshots, grava smoke.json e sai)
 const { app, BrowserWindow, ClipboardItem, Menu, Notification, clipboard, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, net, powerMonitor, screen, session, shell, systemPreferences } = require('electron');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { Store } = require('./store');
@@ -14,7 +15,7 @@ const { buildAppMenu } = require('./menu');
 const { createTray } = require('./tray');
 const { createPicker } = require('./picker');
 const { createCallPopup } = require('./callpopup');
-const { APP_NAME, APP_ID, BG, ACCOUNT_COLORS, DEFAULT_SPELL_LANGUAGES, SPELL_LANGUAGE_OPTIONS, SERVICES } = require('./constants');
+const { APP_NAME, APP_ID, BG, ACCOUNT_COLORS, ACCOUNT_ICON_KEYS, DEFAULT_SPELL_LANGUAGES, SPELL_LANGUAGE_OPTIONS, SERVICES } = require('./constants');
 
 const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
@@ -32,6 +33,7 @@ const SHELL_PRELOAD = path.join(__dirname, '..', 'preload', 'shell.js');
 const RENDERER_HTML = path.join(__dirname, '..', 'renderer', 'index.html');
 const SMOKE_DIR = process.env.PALETTE_SMOKE ? path.resolve(process.env.PALETTE_SMOKE) : null;
 const PROTOCOL = 'whatsapp';
+const TG_PROTOCOL = 'tg'; // links do Telegram (tg://resolve?domain=…, tg://join?invite=…); desde a 1.4.0
 const RELEASES_URL = 'https://github.com/Vincii-Solucoes/vincii-palette/releases/latest';
 
 const DEFAULTS = {
@@ -39,6 +41,9 @@ const DEFAULTS = {
   activeId: null,
   bounds: null,
   settings: { startAtLogin: false, closeToTray: true, spellLanguages: DEFAULT_SPELL_LANGUAGES, theme: 'dark', switchOnCall: true, askWhereToSave: true, alwaysOnTop: false, globalShortcut: false, fileDialog: 'palette' },
+  // Pastas para separar as contas (trabalho, pessoal…): { id, name, icon }; activeFolder null = todas
+  folders: [],
+  activeFolder: null,
 };
 
 if (process.env.PALETTE_USER_DATA) app.setPath('userData', path.resolve(process.env.PALETTE_USER_DATA));
@@ -55,6 +60,11 @@ const store = new Store(path.join(app.getPath('userData'), 'palette.json'), DEFA
 const FILE_DIALOG_MODES = ['palette', 'gtk', 'portal', 'auto'];
 // 1.2.0 trouxe o seletor do Palette: no Linux, quem vinha das 1.1.x (GTK/portal gravados nas configurações) passa
 // para ele uma vez; a escolha feita depois disso em Configurações continua valendo.
+// 1.4.0: pastas Trabalho e Pessoal criadas uma vez (o usuário renomeia, apaga ou cria outras em Configurações)
+if (!store.get('foldersIntroduced')) {
+  if (!(store.get('folders') || []).length) store.set('folders', [{ id: 'trabalho', name: 'Trabalho', icon: 'briefcase' }, { id: 'pessoal', name: 'Pessoal', icon: 'home' }]);
+  store.set('foldersIntroduced', true);
+}
 if (isLinux && !(store.get('settings') || {}).pickerIntroduced) store.set('settings', { ...store.get('settings'), fileDialog: 'palette', pickerIntroduced: true });
 const fileDialogMode = FILE_DIALOG_MODES.includes((store.get('settings') || {}).fileDialog) ? store.get('settings').fileDialog : 'palette';
 // "palette" (padrão no Linux): o Palette desenha o próprio seletor e entrega o arquivo ao WhatsApp pelo protocolo do
@@ -186,11 +196,26 @@ function createWindow() {
   });
   manager.on('popup', (id, url) => logCall(`pop-out aberto conta=${id} url=${url || '?'}`));
   manager.on('diag', (text) => logCall(text));
+  // Outlook: e-mail novo só chega ao navegador por Web Push, que o Electron não tem; o setAppBadge() de cada e-mail novo
+  // vira a notificação do Palette (uma por conta a cada 5 s, respeitando o silenciar e sem avisar o que está na tela)
+  const mailNotifiedAt = new Map();
+  manager.on('badge-dot', (id) => {
+    const account = manager.find(id);
+    if (!account || account.muted || manager.serviceOf(id) !== 'outlook') return;
+    const viewing = manager.activeId === id && !manager.modalOpen && !!win && !win.isDestroyed() && win.isVisible() && win.isFocused();
+    if (viewing || Date.now() - (mailNotifiedAt.get(id) || 0) < 5000) return;
+    mailNotifiedAt.set(id, Date.now());
+    logCall(`e-mail novo conta="${account.name}"`);
+    notify(`Novo e-mail · ${account.name}`, 'Chegou e-mail novo no Outlook. Clique para abrir.', () => {
+      manager.select(id);
+      showAccount();
+    });
+  });
   manager.on('stuck', (account) => {
     if (!account) return;
     notify(`${account.name} não carregou`, 'O Palette recarregou a conta duas vezes e ela continua presa carregando. Confira a internet ou use Conta › Recarregar.', () => {
       manager.select(account.id);
-      showWindow();
+      showAccount();
     });
   });
   // Vigia de carga presa: só conta tempo com o sistema acordado, a tela desbloqueada e alguém usando o computador — com a
@@ -220,14 +245,19 @@ function createWindow() {
     if (wc && !wc.isLoading()) wc.send('wa:frame-probe', 'vigia');
   }, 20000);
   manager.on('call-cleared', (id) => callPopup.hide(id)); // vigia/título/remoção: a janelinha some junto com o toque
+  const restored = manager.find(manager.activeId);
+  lastActiveKey = restored ? `${restored.id}|${restored.folder || ''}` : '';
   manager.on('change', onAccountsChanged);
   // Conta vinculada caiu para a página de QR code: avisa para o usuário vincular de novo
   manager.on('logged-out', (account) => {
     if (!account) return;
-    const how = manager.serviceOf(account.id) === 'telegram' ? 'O Telegram pediu para entrar de novo. Abra a conta e entre pelo QR code ou pelo telefone.' : 'O WhatsApp pediu para vincular o aparelho de novo. Abra a conta e escaneie o QR code.';
+    const how = {
+      telegram: 'O Telegram pediu para entrar de novo. Abra a conta e entre pelo QR code ou pelo telefone.',
+      outlook: 'O Outlook pediu para entrar de novo. Abra a conta e entre com sua conta Microsoft.',
+    }[manager.serviceOf(account.id)] || 'O WhatsApp pediu para vincular o aparelho de novo. Abra a conta e escaneie o QR code.';
     notify(`${account.name} foi desconectada`, how, () => {
       manager.select(account.id);
-      showWindow();
+      showAccount();
     });
   });
 
@@ -281,15 +311,16 @@ function mediaStatus() {
 }
 
 // isDefaultProtocolClient consulta o sistema (no Linux roda xdg-settings): cache de 5 min, renovado ao mexer na opção
-let protocolDefaultCache = { value: false, at: 0 };
-function isProtocolDefault(force = false) {
+const protocolDefaultCache = {};
+function isProtocolDefault(force = false, scheme = PROTOCOL) {
   if (!app.isPackaged) return false;
-  if (!force && Date.now() - protocolDefaultCache.at < 5 * 60 * 1000) return protocolDefaultCache.value;
+  const cached = protocolDefaultCache[scheme];
+  if (!force && cached && Date.now() - cached.at < 5 * 60 * 1000) return cached.value;
   let value = false;
   try {
-    value = app.isDefaultProtocolClient(PROTOCOL);
+    value = app.isDefaultProtocolClient(scheme);
   } catch {}
-  protocolDefaultCache = { value, at: Date.now() };
+  protocolDefaultCache[scheme] = { value, at: Date.now() };
   return value;
 }
 
@@ -299,10 +330,62 @@ function spellOptions() {
   return SPELL_LANGUAGE_OPTIONS.filter((l) => available.has(l));
 }
 
+// ---------- pastas ----------
+
+const MAX_FOLDERS = 12;
+const folderList = () => (Array.isArray(store.get('folders')) ? store.get('folders') : []);
+const isFolder = (id) => typeof id === 'string' && folderList().some((f) => f.id === id);
+
+/** Lista vinda da barra: nome curto, ícone do conjunto, ids únicos (novos ganham id aleatório). */
+function sanitizeFolders(list) {
+  const seen = new Set();
+  const out = [];
+  for (const item of Array.isArray(list) ? list.slice(0, MAX_FOLDERS) : []) {
+    const name = String((item && item.name) || '').trim().slice(0, 24);
+    if (!name) continue;
+    let id = typeof (item && item.id) === 'string' && /^[\w-]{1,40}$/.test(item.id) ? item.id : crypto.randomUUID();
+    if (seen.has(id)) id = crypto.randomUUID();
+    seen.add(id);
+    out.push({ id, name, icon: ACCOUNT_ICON_KEYS.includes(item.icon) ? item.icon : 'users' });
+  }
+  return out;
+}
+
+function setFolders(list) {
+  const folders = sanitizeFolders(list);
+  store.set('folders', folders);
+  const ids = new Set(folders.map((f) => f.id));
+  manager.dropFolders(ids);
+  if (store.get('activeFolder') && !ids.has(store.get('activeFolder'))) store.set('activeFolder', null);
+  sendState();
+  return folders;
+}
+
+/** Mostra só as contas da pasta; se a conta na tela não é dela, abre a primeira conta da pasta. */
+function setActiveFolder(id) {
+  const folder = isFolder(id) ? id : null;
+  store.set('activeFolder', folder);
+  if (folder) {
+    const active = manager.find(manager.activeId);
+    if (!active || active.folder !== folder) {
+      const first = manager.accounts.find((a) => a.folder === folder);
+      if (first) manager.select(first.id);
+    }
+  }
+  // A pasta foi escolhida pelo usuário: a conta da tela de agora não a troca (uma pasta vazia continua aberta)
+  const active = manager.find(manager.activeId);
+  lastActiveKey = active ? `${active.id}|${active.folder || ''}` : '';
+  store.set('activeFolder', folder);
+  sendState();
+  manager.focusActive(); // o clique na pasta deixou o teclado na barra
+}
+
 function fullState() {
   return {
     ...manager.state(),
-    settings: { ...store.get('settings'), theme: currentTheme(), protocolDefault: isProtocolDefault() },
+    folders: folderList(),
+    activeFolder: isFolder(store.get('activeFolder')) ? store.get('activeFolder') : null,
+    settings: { ...store.get('settings'), theme: currentTheme(), protocolDefault: isProtocolDefault(), protocolDefaultTg: isProtocolDefault(false, TG_PROTOCOL) },
     platform: process.platform,
     isPackaged: app.isPackaged,
     version: app.getVersion(),
@@ -323,7 +406,9 @@ function sendState() {
 function sendCommand(command, arg) {
   if (!win || win.isDestroyed()) return;
   showWindow();
-  win.webContents.send('shell:command', command, arg);
+  const send = () => win && !win.isDestroyed() && win.webContents.send('shell:command', command, arg);
+  if (win.webContents.isLoading()) win.webContents.once('did-finish-load', () => setTimeout(send, 300));
+  else send();
 }
 
 function rebuildMenu(force = false) {
@@ -339,8 +424,8 @@ function rebuildMenu(force = false) {
       actions: {
         toggleAlwaysOnTop: (checked) => applySetting('alwaysOnTop', checked),
         select: (id) => manager.select(id),
-        next: () => manager.cycle(1),
-        prev: () => manager.cycle(-1),
+        next: () => manager.cycle(1, store.get('activeFolder')), // Ctrl+Tab percorre só a pasta aberta
+        prev: () => manager.cycle(-1, store.get('activeFolder')),
         reload: () => manager.reload(),
         zoom: (delta) => manager.zoom(delta),
         newAccount: () => sendCommand('new-account'),
@@ -358,7 +443,7 @@ function rebuildMenu(force = false) {
 }
 
 function updateBadges(state) {
-  const total = state.accounts.reduce((n, a) => n + (a.muted ? 0 : a.unread), 0);
+  const total = manager.totalUnread(); // número de não lidas + 1 por conta com ponto (Outlook)
   if (isMac || isLinux) app.setBadgeCount(total);
   if (tray) tray.update(state, total);
   if (!isMac && win && !win.isDestroyed() && total > lastUnreadTotal && !win.isFocused()) win.flashFrame(true);
@@ -367,7 +452,21 @@ function updateBadges(state) {
 
 // Mudanças em rajada (título piscando, som) viram um único envio para a barra
 let stateTimer = null;
+// A conta na tela mudou (notificação, ligação, Ctrl+Tab, ⌘/Ctrl+N, link, bandeja…) para uma conta de outra pasta: a
+// barra passa a mostrar a pasta dela (ou Todas), para a conta da tela ter sempre o botão visível
+let lastActiveKey = '';
+function followActiveFolder(state) {
+  const active = state.accounts.find((a) => a.id === state.activeId);
+  const key = active ? `${active.id}|${active.folder || ''}` : '';
+  if (key === lastActiveKey) return;
+  lastActiveKey = key;
+  const open = store.get('activeFolder');
+  if (!active || !open || active.folder === open) return;
+  store.set('activeFolder', isFolder(active.folder) ? active.folder : null);
+}
+
 function onAccountsChanged(state) {
+  followActiveFolder(state);
   updateBadges(state);
   rebuildMenu();
   clearTimeout(stateTimer);
@@ -399,7 +498,7 @@ function setLinuxAutostart(enabled) {
   }
   const exec = process.env.APPIMAGE || process.execPath;
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=${APP_NAME}\nComment=Várias contas do WhatsApp e do Telegram num só app\nExec="${exec}" --hidden\nIcon=palette\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`);
+  fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=${APP_NAME}\nComment=Várias contas do WhatsApp, do Telegram e do Outlook num só app\nExec="${exec}" --hidden\nIcon=palette\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`);
 }
 
 function setAutostart(enabled) {
@@ -446,12 +545,17 @@ function applySetting(key, value) {
       }
       break;
     case 'protocolDefault':
+    case 'protocolDefaultTg': {
+      const scheme = key === 'protocolDefaultTg' ? TG_PROTOCOL : PROTOCOL;
       if (app.isPackaged) {
-        if (value) app.setAsDefaultProtocolClient(PROTOCOL);
-        else app.removeAsDefaultProtocolClient(PROTOCOL);
-        isProtocolDefault(true);
+        // No Linux o Electron não sabe desfazer (removeAsDefaultProtocolClient não faz nada): fica a cargo do sistema
+        if (value) app.setAsDefaultProtocolClient(scheme);
+        else app.removeAsDefaultProtocolClient(scheme);
+        isProtocolDefault(true, scheme);
       }
-      break;
+      sendState();
+      return fullState();
+    }
     default:
       return fullState();
   }
@@ -476,7 +580,41 @@ function openPrivacySettings() {
 // ---------- links whatsapp:// ----------
 
 function protocolUrlFromArgv(argv) {
-  return (argv || []).find((arg) => typeof arg === 'string' && arg.startsWith(`${PROTOCOL}:`)) || null;
+  return (argv || []).find((arg) => typeof arg === 'string' && (arg.startsWith(`${PROTOCOL}:`) || arg.startsWith(`${TG_PROTOCOL}:`))) || null;
+}
+
+// Link tg:// que chegou sem conta de Telegram: abre na conta de Telegram criada pelo formulário aberto para ele, em até
+// 10 min (fechar o formulário sem criar, ou criar outra coisa, não o reaproveita depois)
+let pendingTelegramLink = null; // { link, token, at }
+
+/**
+ * tg://resolve?domain=fulano, tg://join?invite=… → a conta de Telegram ativa (ou a primeira) abre pelo próprio Web K.
+ * addstickers/addemoji só existem na forma t.me no K. Sem conta de Telegram, abre o formulário já em Telegram.
+ */
+function handleTelegramLink(raw) {
+  if (raw.length > 2048 || /[\u0000-\u001f]/.test(raw)) return;
+  let link = raw;
+  const url = new URL(raw);
+  const host = url.hostname || url.pathname.replace(/^\/+/, '').split(/[/?]/)[0];
+  const set = url.searchParams.get('set');
+  if ((host === 'addstickers' || host === 'addemoji') && set) link = `https://t.me/${host}/${encodeURIComponent(set)}`;
+  logCall(`link tg ${String(host).slice(0, 20)}`); // só o tipo: o link pode ter convite ou usuário
+  if (manager.openTelegramLink(link, store.get('activeFolder'))) {
+    showAccount();
+    return;
+  }
+  pendingTelegramLink = { link, token: crypto.randomUUID(), at: Date.now() };
+  showWindow();
+  sendCommand('new-account', { service: 'telegram', linkToken: pendingTelegramLink.token });
+}
+
+/**
+ * Traz a janela com a conta da tela à vista: link ou notificação vindos de fora fecham o diálogo aberto (Configurações,
+ * Editar…), senão a conversa abriria escondida atrás dele. O seletor de arquivos fica (fechar cancelaria um anexo).
+ */
+function showAccount() {
+  sendCommand('show-account');
+  showWindow();
 }
 
 /** whatsapp://send?phone=5511999999999&text=Oi → abre a conversa na conta ativa. */
@@ -491,6 +629,7 @@ function handleProtocolUrl(raw) {
   } catch {
     return;
   }
+  if (url.protocol === `${TG_PROTOCOL}:`) return handleTelegramLink(raw);
   if (url.protocol !== `${PROTOCOL}:`) return;
   const target = new URL('https://web.whatsapp.com/send/');
   for (const [key, value] of url.searchParams) target.searchParams.set(key, value);
@@ -498,9 +637,10 @@ function handleProtocolUrl(raw) {
     target.searchParams.set('type', 'phone_number');
     target.searchParams.set('app_absent', '0');
   }
-  const opened = manager.openWhatsAppLink(target.toString());
+  const opened = manager.openWhatsAppLink(target.toString(), store.get('activeFolder'));
+  if (opened) return showAccount();
   showWindow();
-  if (!opened) sendCommand('new-account'); // nenhuma conta de WhatsApp: oferece criar uma (o formulário já vem em WhatsApp)
+  sendCommand('new-account', { external: true }); // nenhuma conta de WhatsApp: oferece criar uma (o formulário já vem em WhatsApp)
 }
 
 // ---------- contas (IPC da barra lateral) ----------
@@ -516,12 +656,13 @@ async function confirmRemove(id) {
     title: 'Remover conta',
     message: `Remover a conta "${account.name}"?`,
     detail:
-      manager.serviceOf(id) === 'telegram'
-        ? 'Os dados do Telegram deste computador são apagados. A sessão continua em Configurações › Dispositivos no celular até você encerrá-la lá. Para usar de novo, entre outra vez.'
-        : 'A sessão do WhatsApp deste computador é apagada (o celular continua normal). Para usar de novo, vincule outra vez pelo QR code.',
+      {
+        telegram: 'Os dados do Telegram deste computador são apagados. A sessão continua em Configurações › Dispositivos no celular até você encerrá-la lá. Para usar de novo, entre outra vez.',
+        outlook: 'Os dados do Outlook deste computador são apagados (os e-mails continuam na sua conta Microsoft). Para usar de novo, entre outra vez.',
+      }[manager.serviceOf(id)] || 'A sessão do WhatsApp deste computador é apagada (o celular continua normal). Para usar de novo, vincule outra vez pelo QR code.',
   });
   if (response !== 0) return false;
-  await manager.remove(id);
+  await manager.remove(id, isFolder(store.get('activeFolder')) ? store.get('activeFolder') : null);
   return true;
 }
 
@@ -532,6 +673,13 @@ function showAccountMenu(id) {
     { label: 'Renomear ou mudar a cor…', click: () => sendCommand('edit-account', id) },
     { label: 'Recarregar', click: () => manager.reload(id) },
     { label: 'Silenciar notificações', type: 'checkbox', checked: !!account.muted, click: (item) => manager.update(id, { muted: item.checked }) },
+    {
+      label: 'Pasta',
+      submenu: [
+        { label: 'Nenhuma', type: 'radio', checked: !account.folder, click: () => manager.update(id, { folder: null }) },
+        ...folderList().map((f) => ({ label: f.name, type: 'radio', checked: account.folder === f.id, click: () => manager.update(id, { folder: f.id }) })),
+      ],
+    },
     { type: 'separator' },
     { label: 'Remover conta…', click: () => confirmRemove(id) },
     ...(isDev ? [{ type: 'separator' }, { label: 'Inspecionar conta', click: () => manager.devTools(id) }] : []),
@@ -552,7 +700,7 @@ function registerIpc() {
       logCall(`janelinha: ${action} conta=${id}`);
       if (action === 'open') {
         manager.select(id);
-        showWindow();
+        showAccount();
         return;
       }
       if (!manager.callAction(id, action)) callPopup.hide(id);
@@ -568,15 +716,26 @@ function registerIpc() {
     callPopup.hide(id);
     if (action === 'accept' || !found) {
       manager.select(id);
-      showWindow();
+      showAccount();
     }
   });
   shellHandle('shell:ready', () => fullState());
   shellOn('shell:select', (_event, id) => manager.select(String(id)));
   shellOn('shell:focus-active', () => manager.focusActive());
-  shellHandle('shell:add', (_event, data) => manager.add({ ...sanitizeAccount(data || {}), service: data && data.service }).id);
+  shellHandle('shell:set-folders', (_event, list) => setFolders(list));
+  shellOn('shell:set-active-folder', (_event, id) => setActiveFolder(id == null ? null : String(id)));
+  shellHandle('shell:add', (_event, data) => {
+    const account = manager.add({ ...sanitizeAccount(data || {}), service: data && data.service, folder: isFolder(data && data.folder) ? data.folder : null });
+    const pending = pendingTelegramLink;
+    if (pending && data && data.linkToken === pending.token) {
+      pendingTelegramLink = null;
+      if (account.service === 'telegram' && Date.now() - pending.at < 10 * 60 * 1000) manager.openTelegramLink(pending.link); // abre depois do QR
+    }
+    return account.id;
+  });
   shellHandle('shell:update', (_event, id, data) => {
-    const ok = !!manager.update(String(id), sanitizeAccount(data || {}, manager.find(String(id)) || {}));
+    const folder = data && data.folder !== undefined ? { folder: isFolder(data.folder) ? data.folder : null } : {};
+    const ok = !!manager.update(String(id), { ...sanitizeAccount(data || {}, manager.find(String(id)) || {}), ...folder });
     if (ok) manager.pushBackground(String(id)); // nome novo vai para o título das notificações
     return ok;
   });
@@ -665,9 +824,14 @@ function registerIpc() {
     if (id) manager.setLoginState(id, loggedIn === true ? true : loggedIn === false ? false : null);
   });
   // Não lidas informadas pela página (Telegram: navigator.setAppBadge interceptado no preload)
+  ipcMain.on('wa:open-tg-result', (event, ok) => {
+    const id = manager.viewIdOf(event.sender);
+    if (id) manager.telegramLinkResult(id, !!ok);
+  });
   ipcMain.on('wa:badge', (event, count) => {
     const id = manager.viewIdOf(event.sender);
-    if (id && manager.serviceOf(id) === 'telegram') manager.setBadge(id, count);
+    if (!id || !['telegram', 'outlook'].includes(manager.serviceOf(id))) return;
+    manager.setBadge(id, count === 'dot' ? 'dot' : Number(count) || 0);
   });
   ipcMain.on('wa:profile-photo', (event, dataUrl) => {
     const id = manager.viewIdOf(event.sender);
@@ -707,7 +871,7 @@ function registerIpc() {
   ipcMain.on('wa:notification-click', (event) => {
     const id = manager.idOf(event.sender);
     if (id) manager.select(id);
-    showWindow();
+    showAccount();
   });
 }
 
@@ -970,6 +1134,55 @@ async function runSmoke(dir) {
   await delay(300);
   info.manager.order = manager.accounts.map((a) => a.name).join(',');
   info.manager.railOrder = await shellJs(`[...document.querySelectorAll('.acc .avatar')].map((e) => e.textContent).join(',')`);
+  // Pastas: Trabalho e Pessoal criadas na primeira abertura; abrir uma pasta mostra só as contas dela e traz a conta
+  // da pasta para a tela; o pontinho de não lidas aparece em "Todas"; apagar a pasta deixa as contas sem pasta
+  const railIds = () => shellJs(`[...document.querySelectorAll('#accounts .acc')].map((b) => b.dataset.id)`);
+  info.folders = { initial: folderList().map((f) => f.name).join(',') };
+  manager.update(second.id, { folder: 'trabalho' });
+  setActiveFolder('trabalho');
+  await delay(400);
+  info.folders.railInWork = (await railIds()).join(',') === second.id;
+  info.folders.switchedToWork = manager.activeId === second.id;
+  manager.entries.get(first).unread = 3;
+  manager.emit('change', manager.state());
+  await delay(400);
+  info.folders.dotOnAll = await shellJs(`!document.querySelector('.fold[data-folder=""] .fold-dot').hidden`);
+  info.folders.noDotOnWork = await shellJs(`document.querySelector('.fold[data-folder="trabalho"] .fold-dot').hidden`);
+  manager.entries.get(first).unread = 0;
+  // Ctrl+Tab só percorre a pasta aberta (uma conta só: fica nela)
+  manager.cycle(1, store.get('activeFolder'));
+  await delay(200);
+  info.folders.cycleStays = manager.activeId === second.id;
+  // Pasta sem contas: a barra mostra "Pasta vazia" e a conta da tela continua
+  setActiveFolder('pessoal');
+  await delay(400);
+  info.folders.emptyHint = await shellJs(`document.getElementById('accounts').classList.contains('empty')`);
+  // Conta posta na pasta aberta pelo Editar (a da tela continua de fora): Ctrl+Tab entra na pasta
+  manager.select(first);
+  setActiveFolder('pessoal'); // vazia: a conta da tela (sem pasta) continua
+  await delay(300);
+  manager.update(second.id, { folder: 'pessoal' });
+  await delay(300);
+  info.folders.cycleBefore = { active: manager.activeId === first, open: store.get('activeFolder') };
+  manager.cycle(1, store.get('activeFolder'));
+  await delay(300);
+  info.folders.cycleEnters = manager.activeId === second.id && store.get('activeFolder') === 'pessoal';
+  manager.update(second.id, { folder: 'trabalho' });
+  setActiveFolder('pessoal');
+  await delay(300);
+  // Ir para uma conta de fora da pasta aberta (⌘/Ctrl+N, notificação…) faz a barra mostrar a pasta dela
+  manager.select(first);
+  await delay(400);
+  info.folders.followed = store.get('activeFolder') === null && (await railIds()).length === 2;
+  setActiveFolder(null);
+  await delay(400);
+  info.folders.railAll = (await railIds()).length === 2;
+  info.folders.serviceMark = await shellJs(`[...document.querySelectorAll('#accounts .acc > .svc')].every((s) => !s.hidden && s.classList.contains('svc-whatsapp'))`);
+  setFolders([{ id: 'pessoal', name: 'Casa', icon: 'home' }]);
+  await delay(300);
+  info.folders.afterDelete = { folders: folderList().map((f) => f.name).join(','), secondFolder: manager.find(second.id).folder, buttons: await shellJs(`document.querySelectorAll('.fold').length`) };
+  manager.select(first);
+  await delay(200);
   info.manager.visibleViews = [...manager.entries.values()].filter(({ view }) => view.getVisible()).length;
   info.manager.childrenBeforeRemove = win.contentView.children.length;
   mark('remover segunda conta');
@@ -998,6 +1211,12 @@ async function runSmoke(dir) {
     info.telegram.erro = e.message;
   });
   await step('telegram testado');
+  mark('outlook');
+  info.outlook = {};
+  await smokeOutlook({ result: info.outlook, first: manager.viewIdOf(wc), shellJs, delay, shot }).catch((e) => {
+    info.outlook.erro = e.message;
+  });
+  await step('outlook testado');
   mark('carga presa');
 
   // 7. Conta presa na tela de carregamento (arquivos do WhatsApp falhando, como na rede voltando do sono): o vigia
@@ -1176,6 +1395,38 @@ async function smokeExtras({ result, dir, wc, shellJs, probe, delay }) {
   result.queue.secondResolved = (await Promise.race([secondSave, delay(3000).then(() => 'timeout')])) === null;
   await waitFor(`modal === null`);
   await delay(300);
+  // Link de fora (whatsapp:// ou tg:// sem conta) com o "Salvar" aberto: o formulário espera o seletor (antes o cancelava e o
+  // download esperando era apagado); fechado o seletor, o formulário aparece
+  const waitingSave = picker.save({ suggestedName: 'tres.txt' });
+  await waitFor(`(document.querySelector('.panel.picker input.input') || {}).value === 'tres.txt'`);
+  win.webContents.send('shell:command', 'new-account', { external: true });
+  await delay(500);
+  result.linkDuringPicker = { pickerKept: await shellJs(`!!(modal && modal.type === 'picker' && picker)`) };
+  await esc();
+  result.linkDuringPicker.saveResolved = (await Promise.race([waitingSave, delay(3000).then(() => 'timeout')])) === null;
+  result.linkDuringPicker.formAfter = await waitFor(`!!(modal && modal.type === 'account')`);
+  await esc();
+  await waitFor(`modal === null`);
+  // Link ou notificação com um diálogo aberto: o diálogo fecha e a conta aparece
+  await shellJs(`(openModal({ type: 'settings' }), true)`);
+  await delay(300);
+  showAccount();
+  result.showAccount = { closed: await waitFor(`modal === null`), viewsBack: false };
+  await delay(200);
+  result.showAccount.viewsBack = !manager.modalOpen;
+  // ...e com o seletor aberto de dentro das Configurações: o seletor fica; ao terminar, a conta aparece (não as Configurações)
+  await shellJs(`(openModal({ type: 'settings' }), true)`);
+  await delay(300);
+  const pickFromSettings = picker.save({ suggestedName: 'quatro.txt' });
+  await waitFor(`(document.querySelector('.panel.picker input.input') || {}).value === 'quatro.txt'`);
+  showAccount();
+  await delay(400);
+  result.showAccount.pickerKept = await shellJs(`!!(modal && modal.type === 'picker' && picker)`);
+  await esc();
+  await Promise.race([pickFromSettings, delay(3000)]);
+  result.showAccount.accountAfterPicker = await waitFor(`modal === null`);
+  await delay(200);
+  result.showAccount.viewsBackAfterPicker = !manager.modalOpen;
   // Campo editável de teste na conta (a página de QR code não tem a caixa de mensagem)
   await probe(`(() => { const ed = document.createElement('div'); ed.id = 'palette-paste-test'; ed.contentEditable = 'true'; ed.style.cssText = 'position:fixed;left:20px;top:20px;width:240px;height:80px;z-index:2147483647;background:#fff;color:#000'; window.__pastes = []; ed.addEventListener('paste', (e) => { window.__pastes.push({ files: e.clipboardData.files.length, types: [...e.clipboardData.types], at: Date.now() }); e.preventDefault(); }); document.body.appendChild(ed); ed.focus(); return true; })()`);
   // Clique no avatar da conta que já está na tela: o teclado volta para o WhatsApp (antes ficava na barra)
@@ -1372,6 +1623,15 @@ async function smokeTelegram({ result, first, shellJs, delay, shot }) {
   await tgJs(`(window.open('https://web.telegram.org/k/#@telegram', '_blank'), true)`);
   await delay(1500);
   result.sameOriginOpen = { newWindows: BrowserWindow.getAllWindows().length - windowsBefore, url: tgWc.getURL() };
+  // Link tg:// do sistema: abre na conta de Telegram pela rota #?tgaddr= do Web K (sem login, o K guarda para depois)
+  manager.select(first);
+  await delay(200);
+  handleTelegramLink('tg://resolve?domain=telegram');
+  await delay(1500);
+  result.tgLink = { switched: manager.activeId === tg.id, url: tgWc.getURL().includes('#?tgaddr=tg%3A%2F%2Fresolve%3Fdomain%3Dtelegram') };
+  handleTelegramLink('tg://addstickers?set=Animals');
+  await delay(1200);
+  result.tgLink.stickersAsTme = tgWc.getURL().includes(encodeURIComponent('https://t.me/addstickers/Animals'));
   // Ligação recebida com a conta fora da tela, no popup do Web K (classes reais): anel, janelinha com "Telegram",
   // Atender clica o botão verde e traz a conta; o toque não recomeça enquanto o popup some
   manager.select(first);
@@ -1392,6 +1652,73 @@ async function smokeTelegram({ result, first, shellJs, delay, shot }) {
   await manager.remove(tg.id);
   await delay(300);
   result.removed = !manager.find(tg.id) && !manager.entries.has(tg.id);
+  manager.select(first);
+  // Sem conta de Telegram: o link abre o formulário de nova conta já em Telegram (e fica guardado para ela)
+  // (com o formulário de nova conta já aberto em WhatsApp: ele tem de trocar para Telegram e levar o token do link)
+  await shellJs(`openModal({ type: 'account' }); true`);
+  await delay(300);
+  handleTelegramLink('tg://resolve?domain=telegram');
+  await delay(600);
+  result.tgLinkNoAccount = await shellJs(`(() => ({ modal: modal && modal.type, telegramChosen: [...document.querySelectorAll('#content .chip.on')].some((c) => c.textContent === 'Telegram'), token: modal && modal.linkToken }))()`);
+  result.tgLinkNoAccount.pending = !!pendingTelegramLink;
+  result.tgLinkNoAccount.tokenOk = !!pendingTelegramLink && result.tgLinkNoAccount.token === pendingTelegramLink.token;
+  delete result.tgLinkNoAccount.token;
+  pendingTelegramLink = null;
+  await shellJs(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
+  await delay(300);
+}
+
+async function smokeOutlook({ result, first, shellJs, delay, shot }) {
+  const ol = manager.add({ name: 'Outlook teste', color: ACCOUNT_COLORS[1], service: 'outlook' });
+  const entry = manager.entries.get(ol.id);
+  const olWc = entry.view.webContents;
+  const olJs = (code) => olWc.executeJavaScript(code, true).catch((e) => `erro: ${e.message}`);
+  // Entrada única: outlook.office.com/mail/ → outlook.cloud.microsoft → login unificado da Microsoft (pessoal e trabalho)
+  const until = Date.now() + 40000;
+  while (Date.now() < until && !/login\.(microsoftonline|live)\.com/.test(olWc.getURL())) await delay(500);
+  await delay(5000);
+  result.load = { host: (() => { try { return new URL(olWc.getURL()).host; } catch { return olWc.getURL(); } })(), ownPartition: olWc.session === session.fromPartition(`persist:ol-${ol.id}`), service: manager.serviceOf(ol.id) };
+  result.page = await olJs(`({ patched: !!window.__palettePatched, pushManager: 'PushManager' in window, emailField: !!document.querySelector('input[type=email], input[name=loginfmt]'), title: document.title })`);
+  result.loginState = entry.loggedIn;
+  result.bootState = entry.bootState;
+  result.railMark = await shellJs(`(() => { const s = document.querySelector('.acc[data-id="${ol.id}"] > .svc'); return !!s && !s.hidden && s.classList.contains('svc-outlook'); })()`);
+  await shot('outlook.png', olWc);
+  // E-mail novo: setAppBadge() sem número vira o ponto na barra, conta 1 no total e gera o aviso do Palette (só no Linux:
+  // no Mac o Electron de desenvolvimento pediria permissão de notificação; lá o aviso fica calado pelo silenciar)
+  if (isMac) manager.update(ol.id, { muted: true });
+  else manager.select(first);
+  const logFile = path.join(app.getPath('userData'), 'calls.log');
+  const logFrom = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').length : 0;
+  await olJs(`navigator.setAppBadge().then(() => true)`);
+  await delay(800);
+  result.dot = {
+    entryDot: !!entry.dot,
+    total: manager.totalUnread(),
+    railDot: await shellJs(`(() => { const b = document.querySelector('.acc[data-id="${ol.id}"] .badge'); return !!b && !b.hidden && b.classList.contains('dot'); })()`),
+    notified: isMac ? null : (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').slice(logFrom) : '').includes('e-mail novo conta="Outlook teste"'),
+  };
+  if (isMac) manager.update(ol.id, { muted: false });
+  manager.select(ol.id);
+  await olJs(`navigator.clearAppBadge().then(() => true)`);
+  await delay(400);
+  result.dotCleared = !entry.dot && manager.totalUnread() === 0;
+  // Janela do próprio Outlook (escrever/ler em nova janela abre about:blank?…): vira janela do Palette na mesma sessão
+  // (sem clique real: bloqueada, como anúncio/suplemento; com clique: abre)
+  const before = BrowserWindow.getAllWindows().length;
+  await olJs(`(window.open('about:blank?unfiltered', '_blank', 'width=600,height=500'), true)`);
+  await delay(800);
+  result.popupWithoutGesture = { blocked: BrowserWindow.getAllWindows().length === before };
+  for (const type of ['mouseDown', 'mouseUp']) olWc.sendInputEvent({ type, x: 8, y: 8, button: 'left', clickCount: 1 });
+  await delay(100);
+  await olJs(`(window.open('about:blank?unfiltered', '_blank', 'width=600,height=500'), true)`);
+  await delay(1200);
+  const popups = BrowserWindow.getAllWindows().filter((w) => w !== win && w.webContents !== (callPopup.webContents() || {}));
+  result.popup = { opened: BrowserWindow.getAllWindows().length > before, title: popups[0] ? popups[0].getTitle() : null, sameSession: popups[0] ? popups[0].webContents.session === olWc.session : null };
+  for (const w of popups) w.close();
+  await delay(300);
+  await manager.remove(ol.id);
+  await delay(300);
+  result.removed = !manager.find(ol.id);
   manager.select(first);
 }
 
@@ -1725,7 +2052,7 @@ function main() {
           onShow: showWindow,
           onSelect: (id) => {
             manager.select(id);
-            showWindow();
+            showAccount();
           },
           onQuit: () => {
             quitting = true;

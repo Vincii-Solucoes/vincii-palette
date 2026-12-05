@@ -26,6 +26,9 @@ const ICONS = {
   folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
   file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M13 2v7h7"/></svg>',
   telegram: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4z"/></svg>',
+  whatsapp: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 20.5 4.9 16A8.6 8.6 0 1 1 8.1 19.1z"/><path d="M9.2 8.4c.2 1.9 2.2 4.2 4.3 4.9l.9-1 1.6.7-.2 1.4c-2.9.4-6.6-2.9-7-5.9l1.3-.4z" fill="currentColor" stroke-width="1"/></svg>',
+  mail: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m3.5 7 8.5 6 8.5-6"/></svg>',
+  grid: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/></svg>',
   mute: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13.7 21a2 2 0 0 1-3.4 0"/><path d="M18.6 13A17.9 17.9 0 0 1 18 8"/><path d="M6.3 6.3A6 6 0 0 0 6 8c0 7-3 9-3 9h14"/><path d="M18 8a6 6 0 0 0-9.3-5"/><path d="M1 1l22 22"/></svg>',
 };
 const SVG = (inner) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
@@ -49,8 +52,9 @@ const ACCOUNT_ICONS = {
   shield: ['Segurança', SVG('<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>')],
 };
 const AVATAR_KINDS = [['initials', 'Iniciais'], ['icon', 'Ícone'], ['image', 'Imagem'], ['photo', 'Foto do perfil']];
-/** Serviço da conta (escolhido só ao criar: a sessão vive na partition dele). */
-const SERVICE_LABELS = { whatsapp: 'WhatsApp', telegram: 'Telegram' };
+/** Serviço da conta (escolhido só ao criar: a sessão vive na partition dele) e o símbolo dele na barra. */
+const SERVICE_LABELS = { whatsapp: 'WhatsApp', telegram: 'Telegram', outlook: 'Outlook' };
+const SERVICE_ICONS = { whatsapp: 'whatsapp', telegram: 'telegram', gmail: 'mail', outlook: 'mail', imap: 'mail' };
 const serviceLabel = (account) => SERVICE_LABELS[account && account.service] || 'WhatsApp';
 
 /** Preenche um .avatar conforme o tipo escolhido (sem refazer o DOM quando nada mudou). */
@@ -92,6 +96,29 @@ let lastOverlay = -1;
 let fileDialogTest = null; // resultado do último "Testar seletor" (Linux)
 let notificationTest = null; // resultado do último "Enviar notificação de teste"
 let picker = null; // seletor de arquivos do Palette: { spec, dir, parent, entries, selected, error, els }
+const deferredCommands = []; // pedidos de fora que chegaram com o seletor aberto (ver onCommand)
+// Botão do mouse apertado (ver renderContent): a reconstrução das Configurações espera o clique terminar
+let pointerDown = false;
+let renderAfterPointer = false;
+const releasePointer = () => {
+  pointerDown = false;
+  if (renderAfterPointer) {
+    renderAfterPointer = false;
+    setTimeout(render, 0); // depois do click, que sai na mesma tarefa do mouseup
+  }
+};
+document.addEventListener('pointerdown', () => (pointerDown = true), true);
+document.addEventListener('pointerup', releasePointer, true);
+document.addEventListener('pointercancel', releasePointer, true);
+window.addEventListener('blur', releasePointer);
+/** Roda os pedidos adiados depois que o seletor fechou (o diálogo restaurado ou fechado já está na tela). */
+function flushDeferredCommands() {
+  if (!deferredCommands.length) return;
+  setTimeout(() => {
+    if (picker) return; // outro pedido de arquivo já entrou: espera ele
+    for (const [command, arg] of deferredCommands.splice(0)) onCommand(command, arg);
+  }, 0);
+}
 
 const initials = (name) => {
   const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
@@ -100,7 +127,9 @@ const initials = (name) => {
   return text.toUpperCase();
 };
 const shortcut = (n) => (state.platform === 'darwin' ? `⌘${n}` : `Ctrl+${n}`);
-const unreadTotal = () => state.accounts.reduce((sum, a) => sum + (a.muted ? 0 : a.unread), 0);
+/** Não lidas de uma conta; o ponto do Outlook (e-mail novo, sem número) conta 1, como no total do Dock. */
+const unreadOf = (a) => (a.muted ? 0 : a.unread || (a.dot ? 1 : 0));
+const unreadTotal = () => state.accounts.reduce((sum, a) => sum + unreadOf(a), 0);
 
 // ---------- diálogos ----------
 
@@ -113,25 +142,29 @@ const logModal = (action, next) => {
 
 function openModal(next) {
   logModal('open', next);
-  if (modal && modal.type === 'picker' && picker && next.type !== 'picker') {
+  const canceledPicker = modal && modal.type === 'picker' && picker && next.type !== 'picker';
+  if (canceledPicker) {
     picker = null;
     api.pickerResult(null);
   }
   modal = next;
   api.setModal(true);
   render();
+  if (canceledPicker) flushDeferredCommands();
 }
 
 function closeModal() {
   if (!modal) return;
   logModal('close', modal);
-  if (modal.type === 'picker' && picker) {
+  const canceledPicker = modal.type === 'picker' && picker;
+  if (canceledPicker) {
     picker = null;
     api.pickerResult(null);
   }
   modal = null;
   api.setModal(false);
   render();
+  if (canceledPicker) flushDeferredCommands();
 }
 
 /** Fecha o diálogo atual ou volta ao que o abriu (ex.: Editar conta aberto pelas configurações). */
@@ -160,7 +193,7 @@ function createAccountButton() {
     el('span', { class: 'warn', text: '!', hidden: true, title: 'Precisa vincular de novo (QR code)' }),
     el('span', { class: 'mute', html: ICONS.mute, hidden: true }),
     el('span', { class: 'call', html: ICONS.phone, hidden: true }),
-    el('span', { class: 'svc', html: ICONS.telegram, hidden: true, title: 'Telegram' }),
+    el('span', { class: 'svc', hidden: true }),
     el('span', { class: 'audible', hidden: true }),
   );
   button.addEventListener('click', () => {
@@ -214,25 +247,90 @@ function updateAccountButton(button, account, index) {
   button.style.setProperty('--c', account.color);
   const parts = [];
   if (account.ringing) parts.push('Ligação recebida');
-  if (account.needsLink) parts.push('Precisa vincular de novo (QR code)');
-  parts.push(`${account.name}${account.service === 'telegram' ? ' · Telegram' : ''}${index < 9 ? ` (${shortcut(index + 1)})` : ''}`);
+  const warnText = (account.service || 'whatsapp') === 'whatsapp' ? 'Precisa vincular de novo (QR code)' : 'Precisa entrar de novo';
+  if (account.needsLink) parts.push(warnText);
+  parts.push(`${account.name}${(account.service || 'whatsapp') !== 'whatsapp' ? ` · ${serviceLabel(account)}` : ''}${index < 9 ? ` (${shortcut(index + 1)})` : ''}`);
   button.title = `${parts.join(' · ')} · duplo clique ou botão direito: nome, cor, silenciar`;
   paintAvatar(button.querySelector('.avatar'), account);
   const badge = button.querySelector('.badge');
-  badge.hidden = !account.unread;
-  if (account.unread) badge.textContent = account.unread > 99 ? '99+' : String(account.unread);
-  button.querySelector('.warn').hidden = !account.needsLink || !!account.unread;
+  badge.hidden = !account.unread && !account.dot;
+  badge.classList.toggle('dot', !account.unread && !!account.dot); // Outlook: há e-mail novo, sem número
+  badge.textContent = account.unread ? (account.unread > 99 ? '99+' : String(account.unread)) : '';
+  const warn = button.querySelector('.warn');
+  warn.hidden = !account.needsLink || !!account.unread;
+  warn.title = warnText;
   button.querySelector('.mute').hidden = !account.muted;
   button.querySelector('.call').hidden = !account.ringing;
-  button.querySelector('.svc').hidden = account.service !== 'telegram' || !!account.ringing; // o telefone da ligação ocupa o mesmo canto
+  // Símbolo do serviço no canto superior esquerdo (o telefone da ligação ocupa o mesmo canto e o esconde)
+  const svc = button.querySelector('.svc');
+  const service = SERVICE_LABELS[account.service] ? account.service : 'whatsapp';
+  if (svc.dataset.service !== service) {
+    svc.dataset.service = service;
+    svc.className = `svc svc-${service}`;
+    svc.innerHTML = ICONS[SERVICE_ICONS[service] || 'mail'];
+    svc.title = serviceLabel(account);
+  }
+  svc.hidden = !!account.ringing;
   button.querySelector('.audible').hidden = !!account.ringing || !account.audible || active;
 }
 
 /** Atualiza a barra no lugar (sem recriar botões): um clique ou arrasto em andamento não se perde quando chega mensagem. */
+/** Contas da pasta escolhida (ou todas). O atalho ⌘/Ctrl+N segue a ordem geral, então o índice é o da lista inteira. */
+const inActiveFolder = (account) => !state.activeFolder || account.folder === state.activeFolder;
+const folderUnread = (folderId) => state.accounts.reduce((sum, a) => sum + (folderId == null || a.folder === folderId ? unreadOf(a) : 0), 0);
+const folderMail = (folderId) => state.accounts.filter((a) => !a.muted && !a.unread && a.dot && (folderId == null || a.folder === folderId)).length;
+
+/** Botões de pasta no topo da barra (Todas + as pastas), atualizados no lugar como os das contas. */
+function renderFolders() {
+  const box = $('#folders');
+  const folders = state.folders || [];
+  box.hidden = !folders.length;
+  if (!folders.length) return box.replaceChildren();
+  const items = [{ id: '', name: 'Todas as contas', icon: null }, ...folders];
+  const existing = new Map(Array.from(box.children, (node) => [node.dataset.folder, node]));
+  const ordered = items.map((folder) => {
+    let button = existing.get(folder.id);
+    existing.delete(folder.id);
+    if (!button) {
+      button = el('button', { type: 'button', class: 'fold' }, [el('span', { class: 'fold-icon' }), el('span', { class: 'fold-dot', hidden: true })]);
+      button.dataset.folder = folder.id;
+      button.addEventListener('click', () => {
+        if (modal) closeModal();
+        api.setActiveFolder(button.dataset.folder || null);
+      });
+    }
+    const iconKey = folder.icon && ACCOUNT_ICONS[folder.icon] ? folder.icon : null;
+    const icon = button.querySelector('.fold-icon');
+    const sig = iconKey || 'grid';
+    if (icon.dataset.sig !== sig) {
+      icon.dataset.sig = sig;
+      icon.innerHTML = iconKey ? ACCOUNT_ICONS[iconKey][1] : ICONS.grid;
+    }
+    const unread = folderUnread(folder.id || null);
+    button.classList.toggle('on', (state.activeFolder || '') === folder.id);
+    button.querySelector('.fold-dot').hidden = !unread || (state.activeFolder || '') === folder.id;
+    const mails = folderMail(folder.id || null);
+    const counted = unread - mails;
+    const what = [counted > 0 ? `${counted} não lida${counted === 1 ? '' : 's'}` : '', mails ? (mails > 1 ? `e-mail novo em ${mails} contas` : 'e-mail novo') : ''].filter(Boolean).join(', ');
+    button.title = `${folder.name}${what ? ` · ${what}` : ''}`;
+    return button;
+  });
+  for (const node of existing.values()) node.remove();
+  ordered.forEach((node, i) => {
+    if (box.children[i] !== node) box.insertBefore(node, box.children[i] || null);
+  });
+  // Com as pastas rolando (muitas numa janela baixa), a aberta fica à vista
+  const on = box.querySelector('.fold.on');
+  if (on && box.scrollHeight > box.clientHeight && on.dataset.folder !== box.dataset.shown) on.scrollIntoView({ block: 'nearest' });
+  box.dataset.shown = on ? on.dataset.folder : '';
+}
+
 function renderRail() {
+  renderFolders();
   const list = $('#accounts');
   const existing = new Map(Array.from(list.children, (node) => [node.dataset.id, node]));
-  const ordered = state.accounts.map((account, index) => {
+  const ordered = state.accounts.filter(inActiveFolder).map((account) => {
+    const index = state.accounts.indexOf(account);
     const button = existing.get(account.id) || createAccountButton();
     existing.delete(account.id);
     updateAccountButton(button, account, index);
@@ -242,6 +340,7 @@ function renderRail() {
   ordered.forEach((node, i) => {
     if (list.children[i] !== node) list.insertBefore(node, list.children[i] || null);
   });
+  list.classList.toggle('empty', !ordered.length && !!state.accounts.length);
 }
 
 function renderContent() {
@@ -249,11 +348,34 @@ function renderContent() {
   // Não reconstrói o formulário a cada atualização (perderia o que está sendo digitado); as configurações
   // só são reconstruídas quando algo que elas mostram muda (não a cada som ou mensagem), mantendo a rolagem.
   const isSettings = key === 'settings:';
-  const nextSettingsKey = isSettings ? JSON.stringify([state.settings, { ...state.update, percent: 0, since: 0 }, state.media, state.spellOptions, state.accounts.map((a) => [a.id, a.name, a.color, a.avatar, a.icon, (a.image || '').length, (a.photo || '').length, a.needsLink]), fileDialogTest, notificationTest]) : '';
+  const nextSettingsKey = isSettings ? JSON.stringify([(state.folders || []).map((f) => [f.id, f.icon, f.name]), state.accounts.map((a) => a.folder), state.settings, { ...state.update, percent: 0, since: 0 }, state.media, state.spellOptions, state.accounts.map((a) => [a.id, a.name, a.color, a.avatar, a.icon, (a.image || '').length, (a.photo || '').length, a.needsLink]), fileDialogTest, notificationTest]) : '';
   if (key === contentKey && (!isSettings || nextSettingsKey === settingsKey)) {
     // Progresso do download muda só o texto: reconstruir o painel a cada evento perdia cliques e foco nas configurações
     const label = isSettings && state.update && state.update.status === 'downloading' ? $('.update-label') : null;
     if (label) label.textContent = `Baixando a versão ${state.update.version}… ${state.update.percent || 0}%`;
+    return;
+  }
+  // Botão do mouse apertado: reconstruir agora tiraria do lugar o nó do mousedown e o clique se perderia (ex.: clicar em
+  // "Nova pasta" logo depois de renomear — o nome gravado no blur devolve um estado novo antes do mouseup)
+  if (isSettings && key === contentKey && pointerDown) {
+    renderAfterPointer = true;
+    return;
+  }
+  // Nome de pasta sendo digitado: reconstruir agora tiraria o campo do lugar (verificação de atualização, foto chegando…).
+  // Reconstrói quando ele perder o foco — o change grava o nome antes.
+  const editing = isSettings && key === contentKey ? document.activeElement : null;
+  if (editing && editing.matches('#content .folder-row input')) {
+    if (!editing.dataset.deferred) {
+      editing.dataset.deferred = '1';
+      editing.addEventListener(
+        'blur',
+        () => {
+          delete editing.dataset.deferred; // janela perdendo o foco também dá blur: o próximo render decide de novo
+          setTimeout(render, 0);
+        },
+        { once: true },
+      );
+    }
     return;
   }
   contentKey = key;
@@ -327,11 +449,12 @@ async function loadDir(dir) {
 
 function finishPicker(result) {
   if (!picker) return;
-  const { saved } = picker;
+  const { saved, showAccount } = picker;
   picker = null;
   api.pickerResult(result);
-  if (saved) restoreModal(saved);
+  if (saved && !showAccount) restoreModal(saved);
   else closeModal();
+  flushDeferredCommands();
 }
 
 function submitPicker() {
@@ -407,9 +530,9 @@ function welcome() {
   return el('div', { class: 'panel welcome' }, [
     el('img', { class: 'welcome-logo', src: '../../assets/brand/vincii-v.png', alt: 'Vincii', draggable: false }),
     el('h1', { text: 'Palette' }),
-    el('p', { class: 'lead', text: 'Várias contas do WhatsApp e do Telegram num só lugar — mensagens, notificações e chamadas de voz e vídeo.' }),
+    el('p', { class: 'lead', text: 'Várias contas do WhatsApp, do Telegram e do Outlook num só lugar — mensagens, e-mails, notificações e chamadas de voz e vídeo.' }),
     el('ol', { class: 'steps' }, [
-      el('li', { html: '<b>Adicione uma conta</b> de WhatsApp ou de Telegram e dê um nome e uma cor a ela (Suporte, Vendas, Pessoal…); dá para mudar depois.' }),
+      el('li', { html: '<b>Adicione uma conta</b> de WhatsApp, Telegram ou Outlook e dê um nome e uma cor a ela (Suporte, Vendas, Pessoal…); dá para mudar depois.' }),
       el('li', { html: 'No celular desse número: <b>WhatsApp › Dispositivos conectados › Conectar dispositivo</b>, ou <b>Telegram › Configurações › Dispositivos › Conectar dispositivo</b>, e escaneie o QR code.' }),
       el('li', { html: 'Repita para cada número. Cada conta fica <b>isolada</b>, como se estivesse em outro computador.' }),
     ]),
@@ -425,7 +548,9 @@ function accountForm(id) {
   let icon = (existing && existing.icon) || 'briefcase';
   let image = (existing && existing.image) || null;
   const photo = existing ? existing.photo : null;
-  let service = existing ? existing.service || 'whatsapp' : 'whatsapp';
+  let service = existing ? existing.service || 'whatsapp' : (modal && SERVICE_LABELS[modal.service] ? modal.service : 'whatsapp');
+  let folder = existing ? existing.folder || null : state.activeFolder || null; // conta nova entra na pasta aberta
+  const linkToken = !existing && modal ? modal.linkToken || null : null;
   if (avatar === 'photo' && !photo) avatar = 'initials';
   if (avatar === 'image' && !image) avatar = 'initials';
 
@@ -435,17 +560,23 @@ function accountForm(id) {
   const kinds = el('div', { class: 'chips' });
   const detail = el('div', { class: 'avatar-detail' });
   const services = el('div', { class: 'chips' });
+  const folderChips = el('div', { class: 'chips' });
   const hint = el('p', { class: 'hint' });
   const hintFor = () =>
     existing
       ? `Conta de ${serviceLabel(existing)}. Nome, cor e avatar aparecem só na barra lateral.`
       : service === 'telegram'
         ? 'Depois de criar, entre pelo QR code (Telegram no celular › Configurações › Dispositivos › Conectar dispositivo) ou pelo número de telefone.'
-        : 'Cada conta é um aparelho vinculado separado: depois de criar, escaneie o QR code com o celular desse número.';
+        : service === 'outlook'
+          ? 'Depois de criar, entre com sua conta Microsoft (pessoal ou do trabalho). O Palette avisa quando chega e-mail novo.'
+          : 'Cada conta é um aparelho vinculado separado: depois de criar, escaneie o QR code com o celular desse número.';
 
   const current = () => ({ name: nameInput.value || (existing ? existing.name : 'Conta'), color, avatar, icon, image, photo });
   const refresh = () => {
     hint.textContent = hintFor();
+    folderChips.replaceChildren(
+      ...[{ id: null, name: 'Nenhuma' }, ...(state.folders || [])].map((f) => el('button', { type: 'button', class: `chip${folder === f.id ? ' on' : ''}`, text: f.name, onclick: () => { folder = f.id; refresh(); } })),
+    );
     services.replaceChildren(
       ...Object.entries(SERVICE_LABELS).map(([key, label]) => el('button', { type: 'button', class: `chip${service === key ? ' on' : ''}`, text: label, onclick: () => { service = key; refresh(); } })),
     );
@@ -501,7 +632,7 @@ function accountForm(id) {
       event.preventDefault();
       const name = nameInput.value.trim();
       if (!name) return nameInput.focus();
-      const data = existing ? { name, color, avatar, icon, image } : { name, color, avatar, icon, image, service };
+      const data = existing ? { name, color, avatar, icon, image, folder } : { name, color, avatar, icon, image, service, folder, linkToken: service === 'telegram' ? linkToken : null };
       // Fecha antes de esperar a resposta: um seletor que chegue nesse intervalo (download terminando) não pode
       // ser cancelado nem devolver o formulário de uma conta já criada
       dismiss();
@@ -513,6 +644,7 @@ function accountForm(id) {
     hint,
     existing ? null : el('div', { class: 'field' }, [el('span', { text: 'Serviço' }), services]),
     el('div', { class: 'avatar-row' }, [preview, el('label', { class: 'field grow' }, [el('span', { text: 'Nome' }), nameInput])]),
+    (state.folders || []).length ? el('div', { class: 'field' }, [el('span', { text: 'Pasta' }), folderChips]) : null,
     el('div', { class: 'field' }, [el('span', { text: 'Cor' }), swatches]),
     el('div', { class: 'field' }, [el('span', { text: 'Avatar' }), kinds, detail]),
     el('div', { class: 'actions' }, [
@@ -547,12 +679,58 @@ function settingsPanel() {
         el('div', { class: 'account-row' }, [
           avatar,
           el('b', { text: account.name, title: `${account.name} · ${serviceLabel(account)}` }),
-          el('span', { class: 'hint small', text: serviceLabel(account) }),
+          el('span', { class: 'hint small' }, [
+            serviceLabel(account),
+            (() => {
+              const folder = (state.folders || []).find((f) => f.id === account.folder);
+              return folder ? el('span', { class: 'folder-name', 'data-folder': folder.id, text: ` · ${folder.name}` }) : null;
+            })(),
+          ]),
           el('button', { type: 'button', class: 'btn ghost small', text: 'Editar', onclick: () => openModal({ type: 'account', id: account.id, back: 'settings' }) }),
           el('button', { type: 'button', class: 'btn ghost small danger', text: 'Remover', onclick: () => api.remove(account.id) }),
         ]),
       );
     }
+  }
+
+  // Pastas: separam as contas (trabalho, pessoal…) na barra; cada conta vai para uma pasta em Editar ou no botão direito
+  items.push(el('h3', { text: 'Pastas' }));
+  items.push(el('p', { class: 'hint small', text: 'No topo da barra, escolha uma pasta para ver só as contas dela. Para pôr uma conta numa pasta: Editar, ou botão direito no avatar › Pasta.' }));
+  const folders = (state.folders || []).map((f) => ({ ...f }));
+  const saveFolders = () => api.setFolders(folders);
+  const FOLDER_ICONS = ['briefcase', 'home', 'users', 'heart', 'star', 'building', 'cart', 'headset', 'globe', 'bolt', 'phone', 'coffee'];
+  folders.forEach((folder, i) => {
+    const iconBtn = el('button', { type: 'button', class: 'icon-btn small', title: 'Trocar ícone', html: (ACCOUNT_ICONS[folder.icon] || ACCOUNT_ICONS.users)[1], onclick: () => { folder.icon = FOLDER_ICONS[(FOLDER_ICONS.indexOf(folder.icon) + 1) % FOLDER_ICONS.length]; saveFolders(); } });
+    const nameInput = el('input', { class: 'input', type: 'text', maxlength: 24, value: folder.name, spellcheck: 'false' });
+    nameInput.addEventListener('change', () => {
+      folder.name = nameInput.value.trim() || folder.name;
+      nameInput.value = folder.name;
+      saveFolders();
+      for (const span of document.querySelectorAll('.folder-name')) if (span.dataset.folder === folder.id) span.textContent = ` · ${folder.name}`;
+    });
+    const count = state.accounts.filter((a) => a.folder === folder.id).length;
+    items.push(
+      el('div', { class: 'account-row folder-row' }, [
+        iconBtn,
+        nameInput,
+        el('span', { class: 'hint small', text: count === 1 ? '1 conta' : `${count} contas` }),
+        el('button', { type: 'button', class: 'btn ghost small danger', text: 'Apagar', title: 'As contas da pasta continuam, só ficam sem pasta', onclick: (e) => {
+          // Duplo clique apagava também a pasta seguinte (a lista só se reconstrói com a resposta do main)
+          if (e.detail > 1) return;
+          const idx = folders.indexOf(folder);
+          if (idx < 0) return;
+          folders.splice(idx, 1);
+          saveFolders();
+        } }),
+      ]),
+    );
+  });
+  if (folders.length < 12) {
+    items.push(
+      el('div', { class: 'actions start' }, [
+        el('button', { type: 'button', class: 'btn ghost small', text: 'Nova pasta', onclick: () => { folders.push({ name: `Pasta ${folders.length + 1}`, icon: FOLDER_ICONS[folders.length % FOLDER_ICONS.length] }); saveFolders(); } }),
+      ]),
+    );
   }
 
   items.push(el('h3', { text: 'Geral' }));
@@ -615,6 +793,17 @@ function settingsPanel() {
       checked: settings.protocolDefault,
       disabled: !state.isPackaged,
       onchange: (value) => api.setSetting('protocolDefault', value),
+    }),
+    toggle({
+      label: 'Abrir links do Telegram (tg://) no Palette',
+      hint:
+        'Links de grupos, canais e contatos do Telegram (inclusive os t.me que o navegador repassa) abrem na conta de Telegram ativa.' +
+        (settings.protocolDefaultTg ? '' : ' Se o Telegram Desktop estiver instalado, ele retoma esses links quando atualiza: ligue de novo aqui.') +
+        (state.platform === 'linux' ? ' No Linux, desligar não devolve os links a outro app: escolha o app padrão nas configurações do sistema.' : '') +
+        devHint,
+      checked: settings.protocolDefaultTg,
+      disabled: !state.isPackaged,
+      onchange: (value) => api.setSetting('protocolDefaultTg', value),
     }),
   );
 
@@ -727,7 +916,7 @@ function settingsPanel() {
     el('p', { class: 'hint small', text: `Palette ${state.version} · Vincii · Electron ${state.versions.electron || ''} · Chrome ${state.versions.chrome || ''}` }),
     el('div', { class: `status ${update.status === 'error' ? 'bad' : update.status === 'downloaded' || update.status === 'available' ? 'ok' : ''}` }, [el('b', { text: 'Atualizações' }), el('span', { class: 'update-label', text: UPDATE_LABELS[update.status] || '' })]),
     updateActions.length ? el('div', { class: 'actions' }, updateActions) : null,
-    el('p', { class: 'hint small', text: 'Cada conta usa o WhatsApp Web ou o Telegram Web oficial numa sessão isolada; o Palette só organiza as janelas, notificações e permissões.' }),
+    el('p', { class: 'hint small', text: 'Cada conta usa o WhatsApp Web, o Telegram Web ou o Outlook oficial numa sessão isolada; o Palette só organiza as janelas, notificações e permissões.' }),
     el('div', { class: 'actions' }, [el('button', { type: 'button', class: 'btn primary', text: 'Fechar', onclick: closeModal })]),
   );
   return el('div', { class: 'panel' }, items);
@@ -786,12 +975,32 @@ document.addEventListener('click', (event) => {
   api.openExternal(link.href);
 });
 
-api.onCommand((command, arg) => {
-  if (command === 'new-account') openModal({ type: 'account' });
-  else if (command === 'edit-account') openModal({ type: 'account', id: arg });
+function onCommand(command, arg) {
+  // Seletor de arquivos aberto (anexo, ou "Salvar" com o download esperando): o formulário pedido por um link de fora espera
+  // ele terminar — abrir outro diálogo agora cancelaria o seletor (e o download seria apagado)
+  if (picker && modal && modal.type === 'picker' && command === 'new-account' && arg && (arg.external || arg.linkToken)) {
+    deferredCommands.push([command, arg]);
+    return;
+  }
+  if (command === 'new-account') {
+    // link tg:// sem conta: já em Telegram, com o token que liga o link guardado no main à conta criada
+    if (modal && modal.type === 'account' && !modal.id) {
+      // formulário de nova conta já aberto: só um link tg:// novo o refaz (em Telegram, com o token dele); ⌘⇧N ou um
+      // whatsapp:// deixam o que foi digitado e o token como estão
+      if (!(arg && arg.linkToken) || arg.linkToken === modal.linkToken) return;
+      contentKey = '';
+    }
+    openModal({ type: 'account', service: arg && arg.service, linkToken: arg && arg.linkToken });
+  } else if (command === 'show-account') {
+    // link ou notificação de fora: a conversa aparece. O seletor fica (fechar cancelaria um anexo); quando ele terminar, a
+    // conta aparece no lugar do diálogo de onde ele foi aberto
+    if (modal && modal.type === 'picker' && picker) picker.showAccount = true;
+    else if (modal) closeModal();
+  } else if (command === 'edit-account') openModal({ type: 'account', id: arg });
   else if (command === 'settings') (modal && modal.type === 'settings' ? closeModal() : openModal({ type: 'settings' }));
   else if (command === 'picker' && arg) openPicker(arg);
-});
+}
+api.onCommand(onCommand);
 api.onState((next) => {
   state = next;
   render();

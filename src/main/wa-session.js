@@ -28,10 +28,10 @@ const ALLOWED_PERMISSIONS = new Set([
   'fileSystem', // anexar/salvar pela File System Access API (showOpenFilePicker/showSaveFilePicker): sempre mediado pelo diálogo do sistema
 ]);
 
-/** Página do próprio serviço da conta (a partition é de um serviço só). */
-function isServiceOrigin(url, origin) {
+/** Página do próprio serviço da conta (a partition é de um serviço só; o Outlook tem mais de uma origem). */
+function isServiceOrigin(url, origins) {
   try {
-    return new URL(url).origin === origin;
+    return origins.includes(new URL(url).origin);
   } catch {
     return false;
   }
@@ -76,8 +76,8 @@ function configureSession(ses, { service = 'whatsapp', spellLanguages, getSettin
     return;
   }
   configured.add(ses);
-  const origin = SERVICES[isServiceKey(service) ? service : 'whatsapp'].origin;
-  const isService = (url) => isServiceOrigin(url, origin);
+  const { origins } = SERVICES[isServiceKey(service) ? service : 'whatsapp'];
+  const isService = (url) => isServiceOrigin(url, origins);
 
   ses.setUserAgent(USER_AGENT);
 

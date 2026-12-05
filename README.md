@@ -1,14 +1,18 @@
 # Palette
 
-**Várias contas do WhatsApp e do Telegram num só app, com chamadas de voz e vídeo** — para macOS, Windows e Linux. Código em [github.com/Vincii-Solucoes/vincii-palette](https://github.com/Vincii-Solucoes/vincii-palette); instaladores na página de [Releases](https://github.com/Vincii-Solucoes/vincii-palette/releases/latest).
+**Várias contas do WhatsApp, do Telegram e do Outlook num só app, com chamadas de voz e vídeo** — para macOS, Windows e Linux. Código em [github.com/Vincii-Solucoes/vincii-palette](https://github.com/Vincii-Solucoes/vincii-palette); instaladores na página de [Releases](https://github.com/Vincii-Solucoes/vincii-palette/releases/latest).
 
 O Palette é o "WhatsApp Desktop" da Vincii: uma janela com uma barra lateral de contas; cada conta é o
-**WhatsApp Web** ou o **Telegram Web** oficial rodando numa sessão isolada (como se cada número estivesse em outro
+**WhatsApp Web**, o **Telegram Web** ou o **Outlook** oficial rodando numa sessão isolada (como se cada número estivesse em outro
 computador).
 Mensagens, notificações e chamadas de todas as contas continuam chegando em segundo plano.
 
 - **Multiconta**: adicione quantos números quiser, cada um com nome, cor e avatar (iniciais, um ícone do conjunto, uma imagem sua ou a própria foto do perfil do WhatsApp); troque com um clique ou ⌘/Ctrl+1…9, reordene arrastando. Se uma conta cair para a tela de QR code, o avatar ganha um aviso e você recebe uma notificação.
 - **Telegram**: ao criar a conta, escolha Telegram (Telegram Web K, `web.telegram.org/k`) e entre pelo QR code (*Configurações › Dispositivos › Conectar dispositivo* no celular) ou pelo número. Não lidas, notificações com o nome da conta, silenciar, foto do perfil e a janelinha de ligação funcionam como no WhatsApp; a conta ganha um aviãozinho no avatar.
+- **Outlook**: escolha Outlook ao criar a conta e entre com sua conta Microsoft (pessoal ou do trabalho). O Palette mostra um ponto na conta e avisa "Novo e-mail" quando chega mensagem (o Outlook no navegador só avisaria por um canal que o Electron não tem).
+- **Pastas**: no topo da barra, "Todas" e as pastas (Trabalho e Pessoal já vêm criadas); escolha uma para ver só as contas dela. Cada conta vai para uma pasta em Editar ou no botão direito › Pasta; renomeie, troque o ícone, apague ou crie pastas em Configurações.
+- **Links do Telegram**: em Configurações, "Abrir links do Telegram (tg://) no Palette" faz os links de grupos, canais e contatos abrirem na sua conta de Telegram.
+- **Gmail**: o Google não deixa entrar no Gmail dentro de apps como o Palette; ele vai chegar pelo cliente de e-mail próprio (IMAP/SMTP, com senha de app).
 - **Chamadas de voz e vídeo** direto na conta (o app libera câmera, microfone e compartilhamento de tela para o WhatsApp Web).
 - **Notificações do sistema** por conta (clique traz a janela já na conta certa), contador de não lidas no Dock/barra de tarefas, opção de silenciar conta.
 - **Chamada recebida**: o avatar da conta pisca com um telefone, o app troca para ela (opção) e avisa pelo sistema se a janela não estiver em foco; contas inativas com som tocando mostram um pontinho.

@@ -20,8 +20,13 @@
 const { ipcRenderer, webFrame } = require('electron');
 
 const argService = (process.argv || []).map((a) => /^--palette-service=(\w+)$/.exec(a)).find(Boolean);
-const SERVICE = argService ? argService[1] : location.hostname === 'web.telegram.org' ? 'telegram' : 'whatsapp';
+const OUTLOOK_HOSTS = /(^|\.)(outlook\.office\.com|outlook\.cloud\.microsoft|outlook\.live\.com|outlook\.office365\.com)$/;
+const SERVICE = argService ? argService[1] : location.hostname === 'web.telegram.org' ? 'telegram' : OUTLOOK_HOSTS.test(location.hostname) ? 'outlook' : 'whatsapp';
 const IS_TELEGRAM = SERVICE === 'telegram';
+const IS_OUTLOOK = SERVICE === 'outlook';
+const IS_WHATSAPP = SERVICE === 'whatsapp';
+// Serviços que informam as não lidas pelo navigator.setAppBadge (o WhatsApp põe no título)
+const BADGE_FROM_PAGE = IS_TELEGRAM || IS_OUTLOOK;
 
 // pt-BR do WhatsApp Web: "Ligação de voz recebida (de X)" (título da aba, Notification e mini player); "chamada" fica por garantia
 const CALL_RE = /(liga[çc][ãa]o|chamada|llamada|videollamada)[^.]{0,40}?(recebida|entrante)|incoming[^.]{0,30}?call|is calling|est[áa] (te )?(ligando|chamando)/i;
@@ -35,8 +40,9 @@ const PATCH = `(() => {
   if (${STRIP_FSA}) for (const k of ['showOpenFilePicker', 'showSaveFilePicker', 'showDirectoryPicker']) { try { delete window[k]; if (k in window) Object.defineProperty(window, k, { value: undefined, configurable: true, writable: true }); } catch {} }
   // O navigator.setAppBadge nativo do Electron troca o número do Dock/barra do app inteiro: cada conta passaria por
   // cima do total do Palette. Vira um aviso para o preload (o número da conta); o nativo nunca é chamado.
+  // Sem número (o Outlook chama setAppBadge() a cada e-mail novo) vira "dot": há novidade, sem contagem
   const setBadge = function setAppBadge(count) {
-    document.documentElement.dataset.paletteBadge = String(Math.max(0, Math.floor(Number(count) || 0)));
+    document.documentElement.dataset.paletteBadge = count === undefined ? 'dot' : String(Math.max(0, Math.floor(Number(count) || 0)));
     document.dispatchEvent(new CustomEvent('palette:badge'));
     return Promise.resolve();
   };
@@ -46,7 +52,9 @@ const PATCH = `(() => {
   }
   // Telegram testa 'PushManager' in window para escolher o caminho da notificação: sem ele usa new Notification na
   // página (o caminho do service worker não aparece no Electron) e não tenta assinar push (falha sem servidor de push)
-  if (${IS_TELEGRAM}) try { delete window.PushManager; } catch {}
+  // Outlook: o e-mail novo só vira notificação por Web Push, que o Electron não tem; sem PushManager ele não insiste em
+  // assinar (o aviso de e-mail novo vem do Palette, pelo setAppBadge)
+  if (${IS_TELEGRAM || IS_OUTLOOK}) try { delete window.PushManager; } catch {}
   const Native = window.Notification;
   // Conta em segundo plano (não selecionada ou com diálogo aberto): a página se vê como aba em segundo plano — sem
   // foco e oculta — para o WhatsApp notificar e não marcar como lidas mensagens que ninguém viu. Conta na tela com a
@@ -84,7 +92,7 @@ const PATCH = `(() => {
   };
   function PaletteNotification(title, options) {
     const body = String((options && options.body) || '');
-    if (!${IS_TELEGRAM} && CALL_BODY_RE.test(body)) signalCall(title); // só o corpo no formato do WhatsApp conta; o título é o nome do contato
+    if (${IS_WHATSAPP} && CALL_BODY_RE.test(body)) signalCall(title); // só o corpo no formato do WhatsApp conta; o título é o nome do contato
     if (window.__paletteMuted) return inert(title);
     const account = window.__paletteAccountName;
     const shownTitle = account && !String(title).endsWith(' · ' + account) ? String(title) + ' · ' + account : title;
@@ -167,6 +175,7 @@ function telegramCallSnapshot() {
 
 function callSnapshot() {
   if (IS_TELEGRAM) return telegramCallSnapshot();
+  if (!IS_WHATSAPP) return null; // Outlook: sem ligação
   const acceptEl = document.querySelector(ACCEPT_SELECTOR);
   const accept = acceptEl && acceptEl.getClientRects().length ? acceptEl : null; // só conta se estiver na tela
   const title = document.title || '';
@@ -303,10 +312,44 @@ document.addEventListener(
 );
 ipcRenderer.on('wa:frame-probe', (_event, reason) => probeFrames(String(reason || 'vigia'), false));
 
+// ---------- link do Telegram com a conta já aberta ----------
+// O K deixa o appImManager no window (MOUNT_CLASS_TO = window) e a rota #?tgaddr usa appImManager.openUrl: chama o
+// mesmo método no mundo da página. Sem ele (versão nova do K), o main recarrega com o hash.
+ipcRenderer.on('wa:open-tg', (_event, link) => {
+  if (!IS_TELEGRAM) return;
+  webFrame
+    .executeJavaScript(`(() => { try { const m = window.appImManager; if (m && typeof m.openUrl === 'function') { m.openUrl(${JSON.stringify(String(link))}); return true; } } catch {} return false; })()`)
+    .then(
+      (ok) => ipcRenderer.send('wa:open-tg-result', ok === true),
+      () => ipcRenderer.send('wa:open-tg-result', false),
+    );
+});
+
 // ---------- não lidas do Telegram ----------
 document.addEventListener('palette:badge', () => {
-  if (IS_TELEGRAM && !isPopup) ipcRenderer.send('wa:badge', Number(document.documentElement.dataset.paletteBadge) || 0);
+  if (!BADGE_FROM_PAGE || isPopup) return;
+  const value = document.documentElement.dataset.paletteBadge;
+  ipcRenderer.send('wa:badge', value === 'dot' ? 'dot' : Number(value) || 0);
 });
+
+/**
+ * Outlook: o título é "{pasta} - {nome} - Outlook" com a conta aberta, "Outlook" no carregamento e "Microsoft
+ * Authentication" enquanto o login volta; nas páginas de login da Microsoft (ou do servidor da empresa) precisa entrar.
+ */
+function outlookWaitsForUser() {
+  for (const node of document.querySelectorAll('select, input:not([type=hidden]), button[type=submit]')) if (node.getClientRects().length) return true;
+  return false;
+}
+
+let outlookSeenLoggedIn = false;
+function outlookLoginState() {
+  if (location.protocol !== 'https:') return null; // página offline do Palette, about:blank
+  if (!OUTLOOK_HOSTS.test(location.hostname)) return false;
+  // pt-BR usa travessão em alguns módulos ("Calendário – Nome – Outlook"); uma vez logado nesta página, títulos
+  // intermediários ("Outlook" ao trocar de módulo) não voltam a "carregando".
+  if (/ [-–—] .+ [-–—] Outlook$/.test(document.title)) outlookSeenLoggedIn = true;
+  return outlookSeenLoggedIn ? true : null;
+}
 
 // ---------- estado de login (QR code x app logado) e foto do perfil ----------
 /** true = logado, false = precisa entrar (QR/telefone), null = carregando ou não dá para saber. */
@@ -327,6 +370,7 @@ let lastLogin;
 function checkLogin() {
   let state;
   if (IS_TELEGRAM) state = telegramLoginState();
+  else if (IS_OUTLOOK) state = outlookLoginState();
   else {
     const loggedIn = !!document.querySelector('#pane-side, #side');
     const heading = document.querySelector('h1, h2');
@@ -336,7 +380,7 @@ function checkLogin() {
   if (state === lastLogin) return;
   lastLogin = state;
   ipcRenderer.send('wa:login-state', state);
-  if (state === true && !(IS_TELEGRAM ? lastTelegramPhoto : lastPhotoHash)) setTimeout(sendProfilePhoto, 8000); // depois disso, só a cada 10 min
+  if (state === true && !IS_OUTLOOK && !(IS_TELEGRAM ? lastTelegramPhoto : lastPhotoHash)) setTimeout(sendProfilePhoto, 8000); // depois disso, só a cada 10 min
 }
 
 /** Telegram (K e A): a foto pequena do próprio usuário fica em data: URL no localStorage, chave account<slot>. */
@@ -388,6 +432,7 @@ const hamming = (a, b) => {
 
 let lastPhotoHash = null;
 function sendProfilePhoto() {
+  if (IS_OUTLOOK) return; // sem foto do perfil por enquanto
   if (IS_TELEGRAM) {
     const uri = telegramPhoto();
     if (uri && uri !== lastTelegramPhoto) {
@@ -419,9 +464,12 @@ const isPopup = !!window.opener || location.pathname.startsWith('/call');
 // recuperação própria (Bootloader sem nova tentativa). O main recarrega a conta se o estado não andar (wa:boot).
 // Sinais do DOM lidos no código do WhatsApp Web em 04/12/2026 (ver AGENTS.md).
 function bootState() {
-  if (IS_TELEGRAM) {
-    const s = telegramLoginState();
-    return s === null ? { state: 'carregando', sig: document.readyState } : { state: s ? 'pronto' : 'entrar', sig: '' };
+  if (IS_TELEGRAM || IS_OUTLOOK) {
+    const s = IS_TELEGRAM ? telegramLoginState() : outlookLoginState();
+    // Outlook: tela do próprio Outlook esperando uma escolha (idioma e fuso na primeira entrada, verificação da conta) não
+    // está presa — a tela de carregamento dele não tem campos. Só para o vigia: a barra não ganha o "!".
+    if (s === null && IS_OUTLOOK && document.readyState === 'complete' && outlookWaitsForUser()) return { state: 'entrar', sig: '' };
+    return s === null ? { state: 'carregando', sig: `${document.readyState}|${document.title}` } : { state: s ? 'pronto' : 'entrar', sig: '' };
   }
   if (document.querySelector('#pane-side')) return { state: 'pronto', sig: '' };
   if (document.querySelector('div[data-ref]')) return { state: 'entrar', sig: '' };
@@ -446,7 +494,7 @@ function checkBoot() {
 
 // O WhatsApp guarda no sessionStorage o motivo das recargas que ele mesmo faz; lido antes dos scripts dele (que
 // apagam o wa_crash_reload_reason). Só o motivo e a hora vão para o calls.log.
-if (!IS_TELEGRAM && !isPopup) {
+if (IS_WHATSAPP && !isPopup) {
   for (const key of ['wa_web_last_reload', 'wa_crash_reload_reason']) {
     try {
       const raw = sessionStorage.getItem(key);

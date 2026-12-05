@@ -55,6 +55,7 @@ body[data-platform='darwin'] #rail { padding-top: 48px; } /* espaço para os bot
 
 .rail-list {
   flex: 1;
+  min-height: 52px;
   width: 100%;
   display: flex;
   flex-direction: column;
@@ -140,6 +141,7 @@ body[data-platform='darwin'] #rail { padding-top: 48px; } /* espaço para os bot
   pointer-events: none;
 }
 .acc.muted .badge { background: var(--faint); }
+.badge.dot { min-width: 13px; width: 13px; height: 13px; padding: 0; top: 1px; right: -1px; }
 .mute {
   position: absolute;
   right: -2px;
@@ -180,7 +182,7 @@ body[data-platform='darwin'] #rail { padding-top: 48px; } /* espaço para os bot
   pointer-events: none;
 }
 .call svg { width: 11px; height: 11px; }
-/* Conta do Telegram: aviãozinho no canto superior esquerdo (o mesmo canto do telefone da ligação, que o esconde) */
+/* Símbolo do serviço da conta no canto superior esquerdo (o mesmo canto do telefone da ligação, que o esconde) */
 .acc > .svc {
   position: absolute;
   top: -3px;
@@ -196,6 +198,29 @@ body[data-platform='darwin'] #rail { padding-top: 48px; } /* espaço para os bot
   pointer-events: none;
 }
 .acc > .svc svg { width: 10px; height: 10px; }
+.acc > .svc-whatsapp { color: var(--teal); }
+.acc > .svc-telegram { color: var(--blue); }
+.acc > .svc-gmail { color: var(--red); }
+.acc > .svc-outlook { color: var(--blue); }
+.acc > .svc-imap { color: var(--muted); }
+
+/* Pastas no topo da barra: Todas + as pastas; pontinho vermelho quando há não lidas fora da pasta aberta */
+/* Com muitas pastas numa janela baixa, as pastas rolam sozinhas (até 40% da barra) e a lista de contas fica com no mínimo
+   um avatar à vista: sem isso a lista encolhia a zero e as contas sumiam. */
+.rail-folders { flex: 0 1 auto; min-height: 0; max-height: 40%; width: 100%; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 0 0 10px; overflow-y: auto; overflow-x: hidden; scrollbar-width: none; }
+.rail-folders::-webkit-scrollbar { display: none; }
+.rail-folders::after { content: ''; flex: none; width: 36px; height: 1px; margin-top: 6px; background: var(--border-strong); }
+.fold { flex: none; }
+.rail-list.empty::after { content: 'Pasta vazia'; width: 56px; padding-top: 6px; text-align: center; font-size: 10px; line-height: 1.3; color: var(--faint); }
+.fold { -webkit-app-region: no-drag; appearance: none; position: relative; width: 36px; height: 32px; padding: 0; border: 0; border-radius: 10px; display: grid; place-items: center; background: none; color: var(--faint); cursor: pointer; transition: background 0.15s, color 0.15s; }
+.fold:hover { background: var(--card-press); color: var(--text); }
+.fold.on { background: var(--teal-dim); color: var(--teal); }
+.fold-icon { display: grid; place-items: center; }
+.fold-icon svg { width: 17px; height: 17px; }
+.fold > .fold-dot { position: absolute; top: 3px; right: 4px; width: 8px; height: 8px; border-radius: 50%; background: var(--red); border: 1.5px solid var(--bg-elevated); pointer-events: none; }
+.folder-row .input { flex: 1; min-width: 0; }
+.icon-btn.small { width: 32px; height: 32px; }
+.icon-btn.small svg { width: 16px; height: 16px; }
 .acc > .audible {
   position: absolute;
   bottom: 0;
@@ -233,14 +258,14 @@ body[data-platform='darwin'] #rail { padding-top: 48px; } /* espaço para os bot
 }
 .acc.warn-state .avatar { filter: saturate(0.5); opacity: 0.8; }
 
-.rail-bottom { display: flex; flex-direction: column; align-items: center; gap: 6px; padding-top: 8px; }
+.rail-bottom { flex: none; display: flex; flex-direction: column; align-items: center; gap: 6px; padding-top: 8px; }
 .rail-btn { width: 40px; height: 40px; border-radius: 14px; color: var(--muted); transition: background 0.15s, color 0.15s; }
 .rail-btn svg { width: 20px; height: 20px; }
 .rail-btn:hover { background: var(--card-press); color: var(--heading); }
 #add { color: var(--teal); background: var(--teal-dim); }
 #add:hover { background: rgba(0, 201, 177, 0.28); color: var(--teal); }
 /* Marca Vincii no topo da barra: cor plena, brilho teal e um traço separando das contas */
-.rail-brand { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 4px 0 12px; }
+.rail-brand { flex: none; width: 100%; display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 4px 0 12px; }
 .rail-brand::after { content: ''; width: 36px; height: 1px; background: var(--border-strong); }
 .brand { width: 38px; filter: drop-shadow(0 0 12px rgba(0, 201, 177, 0.55)); }
 

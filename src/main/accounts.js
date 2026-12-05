@@ -7,7 +7,7 @@
 const { EventEmitter } = require('node:events');
 const crypto = require('node:crypto');
 const path = require('node:path');
-const { Menu, WebContentsView, clipboard, dialog, session, shell } = require('electron');
+const { BrowserWindow, Menu, WebContentsView, clipboard, dialog, session, shell } = require('electron');
 const { RAIL_WIDTH, FRAME_MARGIN, FRAME_RADIUS, SERVICES, isService, ACCOUNT_COLORS, BG, MAX_NAME_LENGTH, AVATAR_KINDS, ACCOUNT_ICON_KEYS, MAX_IMAGE_DATA_URL } = require('./constants');
 
 // Título da aba durante uma chamada recebida (pt-BR usa "Ligação"; "chamada" por garantia)
@@ -23,7 +23,18 @@ const partitionOf = (account) => `persist:${SERVICES[serviceOf(account)].partiti
 const isServiceUrl = (url, service) => {
   try {
     const parsed = new URL(url);
-    return parsed.protocol === 'https:' && parsed.origin === SERVICES[service].origin;
+    return parsed.protocol === 'https:' && SERVICES[service].origins.includes(parsed.origin);
+  } catch {
+    return false;
+  }
+};
+/** Servidor de login do serviço (Outlook: login da Microsoft), onde a view pode navegar para entrar. */
+const isAuthUrl = (url, service) => {
+  const hosts = SERVICES[service].authHosts;
+  if (!hosts) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && hosts.includes(parsed.hostname);
   } catch {
     return false;
   }
@@ -99,6 +110,7 @@ class AccountManager extends EventEmitter {
       return {
         id: a.id,
         service: serviceOf(a),
+        folder: a.folder || null,
         name: a.name,
         color: a.color,
         muted: !!a.muted,
@@ -107,6 +119,7 @@ class AccountManager extends EventEmitter {
         image: a.image || null,
         photo: a.photo || null,
         unread: entry?.unread ?? 0,
+        dot: !!entry?.dot && !entry?.unread, // Outlook: há e-mail novo, sem número
         loaded: !!entry?.loaded,
         ringing: entry?.ringing || null,
         audible: !!entry?.audible,
@@ -120,7 +133,7 @@ class AccountManager extends EventEmitter {
   }
 
   totalUnread() {
-    return this.list().reduce((n, a) => n + (a.muted ? 0 : a.unread), 0);
+    return this.list().reduce((n, a) => n + (a.muted ? 0 : a.unread || (a.dot ? 1 : 0)), 0);
   }
 
   persist() {
@@ -139,6 +152,91 @@ class AccountManager extends EventEmitter {
     const service = serviceOf(account);
     const { url: homeUrl } = SERVICES[service];
     const isOwnUrl = (url) => isServiceUrl(url, service);
+    const { loginFlow, loginCoreHosts = [] } = SERVICES[service];
+    const hostOf = (url) => {
+      try {
+        return new URL(url).hostname;
+      } catch {
+        return '';
+      }
+    };
+    // Pode navegar o frame principal: o próprio serviço e o login dele. Com loginFlow (Outlook), também o servidor de
+    // login da empresa (ADFS/Okta/Duo…): qualquer https, mas só numa cadeia que começou no login da Microsoft
+    // (st.idpChain: liga quando uma página de login da Microsoft assenta ou quando um redirecionamento sai dela; desliga
+    // quando o Outlook assenta, numa página de sair, nas páginas de conta/marketing da Microsoft e 15 min depois do último
+    // passo) ou num redirecionamento cujo salto anterior é o login da Microsoft (reautenticação federada só com 302).
+    // Vale igual para a view da conta e para as janelas filhas, cada uma com o próprio estado { idpChain, navHop }.
+    const isLogoutUrl = (url) => {
+      try {
+        return /(logout|logoff|signout)/i.test(new URL(url).pathname);
+      } catch {
+        return false;
+      }
+    };
+    const chainOn = (st) => !!st.idpChain && Date.now() - (st.idpChainAt || 0) < 15 * 60 * 1000;
+    const mayNavigate = (st, url, fromHop) =>
+      isOwnUrl(url) || isAuthUrl(url, service) || (!!loginFlow && /^https:/i.test(url) && (chainOn(st) || loginCoreHosts.includes(hostOf(fromHop))));
+    const guardNavigation = (target, st, { mayAlso = () => false, onBlocked = () => {} } = {}) => {
+      const may = (url, fromHop) => mayAlso(url) || mayNavigate(st, url, fromHop);
+      // Clique ou formulário para fora: vai para o navegador do sistema
+      target.on('will-navigate', (event, url) => {
+        const from = target.getURL();
+        if (may(url, from)) {
+          st.pageNavAt = Date.now(); // clique/location/formulário da página (nunca loadURL/reload)
+          // O login da Microsoft leva ao servidor da empresa por JavaScript (FederationRedirectUrl), não só por 302
+          if (loginFlow && !isOwnUrl(url) && !isAuthUrl(url, service) && loginCoreHosts.includes(hostOf(from)) && !isLogoutUrl(from)) {
+            st.idpChain = true;
+            st.idpChainAt = Date.now();
+          }
+          return;
+        }
+        event.preventDefault();
+        if (loginFlow) this.emit('diag', `navegação para fora conta="${account.name}" destino=${describeUrl(url)}`);
+        if (isExternalUrl(url)) shell.openExternal(url);
+        onBlocked(url);
+      });
+      target.on('did-start-navigation', (details) => {
+        if (details.isMainFrame && !details.isSameDocument) st.navHop = details.url;
+      });
+      // Redirecionamento do servidor: o próximo salto é julgado por este
+      target.on('will-redirect', (event, url, _isInPlace, isMainFrame) => {
+        if (!isMainFrame) return;
+        if (!may(url, st.navHop)) {
+          event.preventDefault();
+          this.emit('diag', `redirecionamento bloqueado conta="${account.name}" destino=${describeUrl(url)}`);
+          // Link de página da Microsoft (fwlink em go./www.microsoft.com) que redireciona para fora: vai ao navegador, como
+          // o clique direto; redirect do próprio serviço ou de carga programática (abertura, recarga) só é bloqueado
+          if (loginFlow && isExternalUrl(url) && !isOwnUrl(st.navHop) && Date.now() - (st.pageNavAt || 0) < 15000) {
+            st.pageNavAt = 0;
+            shell.openExternal(url);
+            onBlocked(url); // janela ainda em branco fecha
+          }
+          return;
+        }
+        // Login federado só com 302 (domain_hint): a página da Microsoft nunca assenta, a cadeia liga no próprio salto
+        if (loginFlow && !isOwnUrl(url) && !isLogoutUrl(url) && !isLogoutUrl(st.navHop) && (loginCoreHosts.includes(hostOf(url)) || loginCoreHosts.includes(hostOf(st.navHop)))) {
+          st.idpChain = true;
+          st.idpChainAt = Date.now();
+        }
+        st.navHop = url;
+      });
+      if (loginFlow) {
+        // Usuário digitando/clicando na página do servidor da empresa: o prazo da cadeia conta do último gesto
+        const renew = () => {
+          if (st.idpChain && !isOwnUrl(target.getURL())) st.idpChainAt = Date.now();
+        };
+        target.on('before-input-event', (_event, input) => input.type === 'keyDown' && renew());
+        target.on('before-mouse-event', (_event, mouse) => mouse.type === 'mouseDown' && renew());
+        target.on('did-navigate', (_event, url) => {
+          if (isOwnUrl(url)) st.idpChain = false;
+          else if (loginCoreHosts.includes(hostOf(url))) {
+            st.idpChain = !isLogoutUrl(url); // sair não é entrar
+            st.idpChainAt = Date.now();
+          } else if (isAuthUrl(url, service)) st.idpChain = false; // conta, cadastro, marketing: não levam ao servidor da empresa
+          else if (chainOn(st)) st.idpChainAt = Date.now(); // página do servidor da empresa: o prazo conta do último passo
+        });
+      }
+    };
     const partition = partitionOf(account);
     configureSession(session.fromPartition(partition), { service, spellLanguages: this.settings.spellLanguages, getSettings: () => this.settings, pickSave: this.pickSave });
     const view = new WebContentsView({
@@ -164,37 +262,53 @@ class AccountManager extends EventEmitter {
     // (voz/vídeo) abre. Negar isso (ou mandar para o navegador do sistema) fazia a chamada não conectar.
     // No Telegram nenhuma ligação usa popup; "abrir em nova aba" (e o clique na ligação de outra conta interna) abre a
     // mesma origem, e uma segunda janela seria outra instância na mesma partition: carrega na própria view.
-    // No Telegram, mini apps, jogos e Instant View são iframes de terceiros com allow-popups, e o Electron não tem
-    // bloqueador de popup: só abre algo com um clique ou tecla de verdade nesta conta (um por gesto), na tela e em foco.
-    if (service === 'telegram') {
+    // No Telegram, mini apps, jogos e Instant View são iframes de terceiros com allow-popups; no Outlook, anúncios e
+    // suplementos também — e o Electron não tem bloqueador de popup: só abre algo com um clique ou tecla de verdade nesta
+    // conta (um por gesto), na tela e em foco.
+    const gestureGate = service === 'telegram' || service === 'outlook';
+    const freshGesture = () => Date.now() - (entry.gestureAt || 0) < 2000 && this.activeId === account.id && !this.modalOpen && this.win.isFocused();
+    // O usuário mexendo na página conta como progresso para o vigia de carga (tela do Outlook esperando uma escolha)
+    const touched = () => {
+      entry.gestureAt = Date.now();
+      if (!entry.booted) entry.bootChangedAt = entry.gestureAt;
+    };
+    if (gestureGate) {
       wc.on('before-mouse-event', (_event, mouse) => {
-        if (mouse.type === 'mouseDown') entry.gestureAt = Date.now();
+        if (mouse.type === 'mouseDown') touched();
       });
       wc.on('before-input-event', (_event, input) => {
-        if (input.type === 'keyDown') entry.gestureAt = Date.now();
+        if (input.type === 'keyDown') touched();
+      });
+      // Toque na tela não passa pelo before-mouse-event (o Chromium monta o clique no renderer)
+      wc.on('input-event', (_event, input) => {
+        if (input && (input.type === 'gestureTap' || input.type === 'touchEnd')) touched();
       });
     }
     wc.setWindowOpenHandler(({ url }) => {
-      if (service === 'telegram') {
-        const fresh = Date.now() - (entry.gestureAt || 0) < 2000 && this.activeId === account.id && !this.modalOpen && this.win.isFocused();
-        if (!fresh) {
+      if (gestureGate) {
+        if (!freshGesture()) {
           this.emit('diag', `janela bloqueada (sem clique) conta="${account.name}" destino=${String(url).slice(0, 80)}`);
           return { action: 'deny' };
         }
         entry.gestureAt = 0;
+      }
+      if (service === 'telegram') {
         if (isOwnUrl(url)) setImmediate(() => this.loadTelegramUrl(account.id, url));
         else if (isExternalUrl(url)) shell.openExternal(url);
         return { action: 'deny' };
       }
-      if (isOwnUrl(url) || url === 'about:blank') {
+      // Outlook: escrever/ler em nova janela abre about:blank (às vezes com ?unfiltered) e depois troca o endereço
+      const loginPopup = !!loginFlow && /^https:/i.test(url) && loginCoreHosts.includes(hostOf(url)); // MSAL, consentimento
+      if (isOwnUrl(url) || url === 'about:blank' || (service === 'outlook' && /^about:blank\?/.test(url)) || loginPopup) {
+        const isCall = service === 'whatsapp';
         return {
           action: 'allow',
           overrideBrowserWindowOptions: {
-            width: 420,
-            height: 640,
+            width: isCall ? 420 : 960,
+            height: isCall ? 640 : 760,
             minWidth: 320,
             minHeight: 400,
-            title: `Ligação · ${account.name}`,
+            title: isCall ? `Ligação · ${account.name}` : `${SERVICES[service].name} · ${account.name}`,
             backgroundColor: BG,
             autoHideMenuBar: true,
             webPreferences: { partition, preload: PRELOAD, additionalArguments: [`--palette-service=${service}`], contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
@@ -208,29 +322,27 @@ class AccountManager extends EventEmitter {
       const popupWc = child.webContents; // dentro de 'closed' a janela já está destruída: guardar a referência antes
       this.popups.set(popupWc, account.id);
       this.emit('popup', account.id, details && details.url);
-      popupWc.on('will-navigate', (event, url) => {
-        if (!isOwnUrl(url) && url !== 'about:blank') event.preventDefault();
+      // Na janela filha valem as mesmas regras da conta (inclusive o login federado, com estado próprio); destino de fora
+      // vai para o navegador (e a janela que só abriu um link externo, ainda em branco, fecha)
+      guardNavigation(popupWc, { idpChain: false, navHop: null }, {
+        mayAlso: (url) => /^about:blank(\?|$)/.test(url),
+        onBlocked: () => {
+          if (!popupWc.isDestroyed() && /^about:blank/.test(popupWc.getURL() || 'about:blank') && !child.isDestroyed()) child.close();
+        },
       });
-      popupWc.on('will-redirect', (event, url, _isInPlace, isMainFrame) => {
-        if (isMainFrame && !isOwnUrl(url) && url !== 'about:blank') event.preventDefault();
-      });
-      child.on('page-title-updated', (event) => event.preventDefault()); // mantém "Ligação · conta"
+      // Janela de escrever do Outlook: corretor e Colar no botão direito; no Linux, o seletor de arquivos do Palette
+      popupWc.on('context-menu', (_event, params) => this.showPageContextMenu(popupWc, params));
+      if (this.interceptChooser && service !== 'whatsapp') this.installFileChooser(popupWc, account); // a janela da ligação não anexa nada
+      if (service === 'whatsapp') child.on('page-title-updated', (event) => event.preventDefault()); // mantém "Ligação · conta"
       popupWc.once('destroyed', () => {
         this.popups.delete(popupWc);
         if (entry.callSource === popupWc) entry.callSource = null;
       });
     });
-    // A view só navega dentro do próprio serviço (WhatsApp Web ou Telegram Web, com qualquer caminho, query e hash);
-    // qualquer outro destino (clique ou redirecionamento do servidor) é bloqueado e, se for http(s), vai para o
-    // navegador do sistema.
-    wc.on('will-navigate', (event, url) => {
-      if (isOwnUrl(url)) return;
-      event.preventDefault();
-      if (isExternalUrl(url)) shell.openExternal(url);
-    });
-    wc.on('will-redirect', (event, url, _isInPlace, isMainFrame) => {
-      if (isMainFrame && !isOwnUrl(url)) event.preventDefault();
-    });
+    // A view só navega dentro do próprio serviço (WhatsApp Web, Telegram Web ou Outlook, com qualquer caminho, query e
+    // hash) e do login dele; qualquer outro destino (clique ou redirecionamento do servidor) é bloqueado e, se for
+    // http(s), vai para o navegador do sistema.
+    guardNavigation(wc, entry);
     // O WhatsApp Web põe as não lidas no título: "(3) WhatsApp"
     // (ao chegar mensagem o título pisca; espera assentar para não redesenhar a barra a cada piscada).
     // O Telegram não: o título dele é fixo ou pisca "N notifications" relativo; as não lidas vêm do
@@ -432,6 +544,11 @@ class AccountManager extends EventEmitter {
   }
 
   focusActive() {
+    const back = this.focusReturn;
+    if (back) {
+      this.focusReturn = null;
+      if (Date.now() < back.until && !back.win.isDestroyed()) return back.win.focus();
+    }
     if (this.modalOpen) return;
     const wc = this.activeWebContents();
     if (wc && this.win.isFocused()) wc.focus();
@@ -473,10 +590,15 @@ class AccountManager extends EventEmitter {
     if (account) this.select(account.id);
   }
 
-  cycle(delta) {
-    if (this.accounts.length < 2) return;
-    const current = Math.max(0, this.accounts.findIndex((a) => a.id === this.activeId));
-    this.selectIndex((current + delta + this.accounts.length) % this.accounts.length);
+  /** Ctrl+Tab: próxima conta; com uma pasta aberta (e conta nela), só as contas da pasta. */
+  cycle(delta, folder = null) {
+    const inFolder = folder ? this.accounts.filter((a) => a.folder === folder) : [];
+    const list = inFolder.length ? inFolder : this.accounts;
+    if (!list.length) return;
+    const current = list.findIndex((a) => a.id === this.activeId);
+    if (current < 0) return this.select(list[delta > 0 ? 0 : list.length - 1].id); // conta da tela fora da pasta: entra nela
+    if (list.length < 2) return;
+    this.select(list[(current + delta + list.length) % list.length].id);
   }
 
   add(data) {
@@ -485,7 +607,8 @@ class AccountManager extends EventEmitter {
     const { name, color, avatar, icon, image } = sanitizeAccount(data, { color: freeColor });
     // O serviço é escolhido só na criação: a sessão vive na partition dele
     const service = isService(data && data.service) ? data.service : 'whatsapp';
-    const account = { id: crypto.randomUUID(), service, name: name || `Conta ${this.accounts.length + 1}`, color, avatar, icon, image, muted: false, createdAt: new Date().toISOString() };
+    const folder = typeof (data && data.folder) === 'string' ? data.folder : null; // validada no main
+    const account = { id: crypto.randomUUID(), service, folder, name: name || `Conta ${this.accounts.length + 1}`, color, avatar, icon, image, muted: false, createdAt: new Date().toISOString() };
     this.accounts.push(account);
     this.mount(account);
     this.layout();
@@ -506,11 +629,24 @@ class AccountManager extends EventEmitter {
       account.muted = !!patch.muted;
       this.pushMuted(id);
     }
+    if (patch.folder !== undefined) account.folder = patch.folder || null; // validada no main
     this.changed();
     return account;
   }
 
-  async remove(id) {
+  /** Pastas apagadas: as contas delas ficam sem pasta. */
+  dropFolders(validIds) {
+    let touched = false;
+    for (const account of this.accounts) {
+      if (account.folder && !validIds.has(account.folder)) {
+        account.folder = null;
+        touched = true;
+      }
+    }
+    if (touched) this.changed();
+  }
+
+  async remove(id, folder = null) {
     const index = this.accounts.findIndex((a) => a.id === id);
     if (index < 0) return;
     const entry = this.entries.get(id);
@@ -524,7 +660,13 @@ class AccountManager extends EventEmitter {
         entry.view.webContents.close();
       } catch {}
     }
-    if (this.activeId === id) this.activeId = this.accounts[Math.min(index, this.accounts.length - 1)]?.id ?? null;
+    if (this.activeId === id) {
+      // Com uma pasta aberta, a vizinha dentro dela (a barra não pula de pasta); pasta vazia: a vizinha geral
+      const pool = folder ? this.accounts.filter((a) => a.folder === folder) : [];
+      const list = pool.length ? pool : this.accounts;
+      const next = list.find((a) => this.accounts.indexOf(a) >= index) || list[list.length - 1];
+      this.activeId = next ? next.id : null;
+    }
     this.applyVisibility();
     this.changed();
     // Apaga a sessão vinculada (o celular desvincula o aparelho sozinho quando ele some)
@@ -630,7 +772,7 @@ class AccountManager extends EventEmitter {
     for (const account of this.accounts) {
       const entry = this.entries.get(account.id);
       if (!entry || entry.view.webContents.isDestroyed() || entry.booted || !entry.navStartedAt) continue;
-      if (!awake || !online || entry.ringing || this.hasCallWindow(account.id)) {
+      if (!awake || !online || entry.ringing || (serviceOf(account) === 'whatsapp' && this.hasCallWindow(account.id))) {
         entry.bootChangedAt = now; // tempo dormindo, offline ou em ligação não conta
         continue;
       }
@@ -670,11 +812,12 @@ class AccountManager extends EventEmitter {
     return false;
   }
 
-  /** Link whatsapp:// (já convertido em https://web.whatsapp.com/send/…): abre na conta ativa, ou na primeira de WhatsApp. */
-  openWhatsAppLink(url) {
+  /** Link whatsapp:// (já convertido em https://web.whatsapp.com/send/…): abre na conta ativa, senão na de WhatsApp da pasta aberta, senão na primeira. */
+  openWhatsAppLink(url, folder = null) {
     if (!isServiceUrl(url, 'whatsapp')) return false;
     const active = this.find(this.activeId);
-    const target = active && serviceOf(active) === 'whatsapp' ? active : this.accounts.find((a) => serviceOf(a) === 'whatsapp');
+    const whatsapp = this.accounts.filter((a) => serviceOf(a) === 'whatsapp');
+    const target = active && serviceOf(active) === 'whatsapp' ? active : (folder && whatsapp.find((a) => a.folder === folder)) || whatsapp[0];
     const entry = target && this.entries.get(target.id);
     if (!entry || entry.view.webContents.isDestroyed()) return false;
     if (target.id !== this.activeId) this.select(target.id);
@@ -684,12 +827,86 @@ class AccountManager extends EventEmitter {
     return true;
   }
 
+  /**
+   * Link do Telegram (tg://… ou t.me): abre na conta de Telegram ativa, ou na primeira. O Web K abre o endereço
+   * '#?tgaddr=<link>' depois de entrar (também guardado na tela de QR). Com ele já aberto e logado, trocar só o hash não
+   * abre nada (o K lê o hash antes de ele mudar): o preload chama o openUrl do próprio K; sem resposta em 2 s, hash e
+   * recarga da página.
+   */
+  openTelegramLink(link, folder = null) {
+    // Alvo: a conta ativa se for de Telegram; senão uma de Telegram da pasta aberta; senão qualquer uma — logada primeiro
+    const active = this.find(this.activeId);
+    const telegram = this.accounts.filter((a) => serviceOf(a) === 'telegram');
+    const logged = (list) => list.find((a) => this.entries.get(a.id)?.loggedIn === true) || list[0];
+    const target = active && serviceOf(active) === 'telegram' ? active : logged(telegram.filter((a) => folder && a.folder === folder)) || logged(telegram);
+    const entry = target && this.entries.get(target.id);
+    if (!entry || entry.view.webContents.isDestroyed()) return false;
+    if (target.id !== this.activeId) this.select(target.id);
+    const wc = entry.view.webContents;
+    const hashUrl = this.telegramLinkUrl(wc, link);
+    if (entry.loggedIn === true && entry.loaded && !wc.isLoading()) {
+      clearTimeout(entry.tgLinkTimer);
+      entry.tgLinkPending = link;
+      entry.tgLinkTimer = setTimeout(() => this.telegramLinkResult(target.id, false), 2000);
+      wc.send('wa:open-tg', link);
+    } else {
+      this.cancelPendingLoad(entry);
+      wc.loadURL(hashUrl).catch(() => {});
+    }
+    return true;
+  }
+
+  /** Endereço do Web K com o link em #?tgaddr=, mantendo a conta interna do K (?account=N) se a view estiver nela. */
+  telegramLinkUrl(wc, link) {
+    let base = SERVICES.telegram.url;
+    try {
+      const current = new URL(wc.getURL());
+      if (current.origin === 'https://web.telegram.org' && current.pathname.startsWith('/k/')) {
+        current.hash = '';
+        base = current.toString();
+      }
+    } catch {}
+    return `${base}#?tgaddr=${encodeURIComponent(link)}`;
+  }
+
+  telegramLinkResult(id, ok) {
+    const entry = this.entries.get(id);
+    if (!entry || !entry.tgLinkPending) return;
+    clearTimeout(entry.tgLinkTimer);
+    const link = entry.tgLinkPending;
+    entry.tgLinkPending = null;
+    if (ok || entry.view.webContents.isDestroyed()) return;
+    const wc = entry.view.webContents;
+    const hashUrl = this.telegramLinkUrl(wc, link);
+    let sameDocument = false;
+    try {
+      const next = new URL(hashUrl);
+      const current = new URL(wc.getURL());
+      sameDocument = next.origin === current.origin && next.pathname === current.pathname && next.search === current.search;
+    } catch {}
+    entry.forceUnload = true; // ligação em andamento: o diálogo de "algo pendente" pergunta antes de recarregar
+    const loading = wc.loadURL(hashUrl);
+    // Só o hash mudou: o K não relê, precisa recarregar. Documento novo (ex.: a view estava no Web A): ele já lê ao iniciar
+    if (sameDocument) loading.then(() => !wc.isDestroyed() && wc.reload(), () => {});
+    else loading.catch(() => {});
+  }
+
   /** Não lidas que a própria página informa (Telegram: navigator.setAppBadge, conversas não silenciadas). */
   setBadge(id, count) {
     const entry = this.entries.get(id);
+    if (!entry) return;
+    // Outlook chama setAppBadge() sem número a cada e-mail novo: vira um ponto (há novidade, sem contagem)
+    if (count === 'dot') {
+      this.emit('badge-dot', id);
+      if (entry.dot && !entry.unread) return;
+      entry.dot = true;
+      this.emit('change', this.state());
+      return;
+    }
     const value = Math.max(0, Math.min(99999, Math.floor(Number(count) || 0)));
-    if (!entry || entry.unread === value) return;
+    if (entry.unread === value && !entry.dot) return;
     entry.unread = value;
+    entry.dot = false;
     this.emit('change', this.state());
   }
 
@@ -732,6 +949,7 @@ class AccountManager extends EventEmitter {
       }
     };
     wc.on('did-finish-load', enable);
+    if (this.popups.has(wc)) enable(); // janela do Outlook em about:blank escrita pela página: pode não haver did-finish-load
   }
 
   async onFileChooser(wc, params) {
@@ -746,7 +964,13 @@ class AccountManager extends EventEmitter {
     this.win.webContents.focus();
     const files = await this.pickFiles({ accept, multiple: mode === 'selectMultiple' });
     if (wc.isDestroyed()) return;
-    this.focusActive();
+    const owner = this.popups.has(wc) ? BrowserWindow.fromWebContents(wc) : null;
+    if (owner && !owner.isDestroyed()) {
+      // Pedido de uma janela do Outlook: o foco volta para ela — também quando o fechamento do seletor (shell:modal)
+      // chamar focusActive logo em seguida (no X11 a ativação é assíncrona e a janela principal ainda se acha em foco)
+      this.focusReturn = { win: owner, until: Date.now() + 1500 };
+      owner.focus();
+    } else this.focusActive();
     if (!files || !files.length) return; // cancelar = o WhatsApp fica como estava
     try {
       await wc.debugger.sendCommand('DOM.setFileInputFiles', { files, backendNodeId });
@@ -852,7 +1076,7 @@ class AccountManager extends EventEmitter {
     if (this.isDev) items.push({ type: 'separator' }, { label: 'Inspecionar', click: () => wc.inspectElement(params.x, params.y) });
     while (items.length && items[items.length - 1].type === 'separator') items.pop();
     if (!items.length) return;
-    Menu.buildFromTemplate(items).popup({ window: this.win });
+    Menu.buildFromTemplate(items).popup({ window: BrowserWindow.fromWebContents(wc) || this.win });
   }
 }
 

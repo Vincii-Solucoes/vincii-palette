@@ -18,8 +18,22 @@ module.exports = {
    * o Electron não mostra (ver AGENTS.md).
    */
   SERVICES: {
-    whatsapp: { name: 'WhatsApp', url: 'https://web.whatsapp.com/', origin: 'https://web.whatsapp.com', partition: 'wa' },
-    telegram: { name: 'Telegram', url: 'https://web.telegram.org/k/', origin: 'https://web.telegram.org', partition: 'tg' },
+    whatsapp: { name: 'WhatsApp', url: 'https://web.whatsapp.com/', origins: ['https://web.whatsapp.com'], partition: 'wa' },
+    telegram: { name: 'Telegram', url: 'https://web.telegram.org/k/', origins: ['https://web.telegram.org'], partition: 'tg' },
+    // Outlook (desde a 1.4.0): outlook.office.com/mail/ serve conta pessoal e de trabalho (redireciona para
+    // outlook.cloud.microsoft e o login unificado; conta pessoal pode assentar em outlook.live.com). authHosts = login
+    // da Microsoft; com loginFlow, enquanto a página está fora do Outlook (entrando), o frame principal pode ir ao
+    // servidor de login da empresa (ADFS, Okta…). O prefixo "ol" também nunca muda.
+    outlook: {
+      name: 'Outlook',
+      url: 'https://outlook.office.com/mail/',
+      origins: ['https://outlook.office.com', 'https://outlook.cloud.microsoft', 'https://outlook.live.com', 'https://outlook.office365.com'],
+      authHosts: ['login.microsoftonline.com', 'login.live.com', 'login.microsoft.com', 'account.live.com', 'account.microsoft.com', 'signup.live.com', 'go.microsoft.com', 'www.microsoft.com', 'device.login.microsoftonline.com', 'autologon.microsoftazuread-sso.com'],
+      // Só destes (o login de verdade) começa um salto para o servidor de login da empresa (ADFS/Okta/Duo…)
+      loginCoreHosts: ['login.microsoftonline.com', 'login.live.com', 'login.microsoft.com', 'device.login.microsoftonline.com', 'autologon.microsoftazuread-sso.com'],
+      loginFlow: true,
+      partition: 'ol',
+    },
   },
   /** Chave de serviço válida (própria do objeto: 'constructor', '__proto__'… não contam). */
   isService: (key) => typeof key === 'string' && Object.hasOwn(module.exports.SERVICES, key),

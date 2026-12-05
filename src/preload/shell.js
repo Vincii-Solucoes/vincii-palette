@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld('palette', {
   ready: () => ipcRenderer.invoke('shell:ready'),
   select: (id) => ipcRenderer.send('shell:select', id),
   focusActive: () => ipcRenderer.send('shell:focus-active'),
+  setFolders: (folders) => ipcRenderer.invoke('shell:set-folders', folders),
+  setActiveFolder: (id) => ipcRenderer.send('shell:set-active-folder', id),
   add: (data) => ipcRenderer.invoke('shell:add', data),
   update: (id, data) => ipcRenderer.invoke('shell:update', id, data),
   remove: (id) => ipcRenderer.invoke('shell:remove', id),
