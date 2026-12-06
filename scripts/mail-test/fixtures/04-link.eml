@@ -1,0 +1,21 @@
+From: "Banco Exemplo" <avisos@banco.exemplo.com.br>
+To: ana@palette.test
+Subject: =?UTF-8?Q?Confirme_seus_dados_banc=C3=A1rios?=
+Date: Mon, 01 Dec 2026 11:00:00 -0300
+Message-ID: <link.fixture@palette.test>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+<!DOCTYPE html>
+<html><head><meta charset=3D"utf-8"></head><body style=3D"margin:0;padding:=
+0"><a href=3D"https://golpe.exemplo.net/x" style=3D"display:block;height:14=
+0px;line-height:140px;margin:0;padding:0 16px;font:20px Arial,sans-serif;te=
+xt-decoration:underline;background:#ffe9e9;color:#0645ad">https://banco.exe=
+mplo.com.br</a><a href=3D"https://www.exemplo.com.br/ok" style=3D"display:b=
+lock;height:140px;line-height:140px;margin:0;padding:0 16px;font:20px Arial=
+,sans-serif;text-decoration:underline;background:#e9f7ef;color:#0645ad">www=
+.exemplo.com.br/ok</a>
+<p style=3D"font:14px Arial,sans-serif;padding:16px">Prezado cliente, confi=
+rme seus dados no link acima para evitar o bloqueio da conta.</p>
+</body></html>

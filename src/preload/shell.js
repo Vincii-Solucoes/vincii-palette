@@ -27,6 +27,9 @@ contextBridge.exposeInMainWorld('palette', {
   pickerResult: (result) => ipcRenderer.send('shell:picker-result', result),
   installUpdate: () => ipcRenderer.send('shell:install-update'),
   openExternal: (url) => ipcRenderer.send('shell:open-external', url),
+  // Conta de e-mail (IMAP/SMTP): descobrir os servidores pelo endereço e testar a conexão antes de criar ou salvar
+  mailDiscover: (email) => ipcRenderer.invoke('shell:mail-discover', String(email || '')),
+  mailTest: (data) => ipcRenderer.invoke('shell:mail-test', data),
   setOverlay: (dataUrl, count) => ipcRenderer.send('shell:overlay', dataUrl, count),
   onState: (handler) => {
     const listener = (_event, state) => handler(state);

@@ -1,7 +1,8 @@
 #!/bin/bash
 # Empacota o Palette para macOS só com ferramentas nativas (sem electron-builder): monta
 # release.nosync/Palette.app a partir do Electron do node_modules, gera o .icns, ajusta o Info.plist
-# (nome, ícone, textos de uso de câmera/microfone, esquema whatsapp://), assina ad-hoc e cria o .dmg.
+# (nome, ícone, textos de uso de câmera/microfone, esquema whatsapp://), copia as dependências de produção (motor de
+# e-mail: imapflow, mailparser, nodemailer; electron-updater), assina ad-hoc e cria o .dmg.
 # Uso: scripts/package-mac.sh [--install]   (--install copia para /Applications)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -26,13 +27,72 @@ echo "→ Copiando Electron.app"
 COPY="ditto --norsrc --noextattr --noqtn"
 $COPY "$SRC_APP" "$APP"
 
-echo "→ Injetando o app (src/, assets/, package.json + electron-updater) e os recursos (ícone, bandeja)"
+echo "→ Injetando o app (src/, assets/, package.json) e os recursos (ícone, bandeja)"
 RES="$APP/Contents/Resources"
 rm -f "$RES/default_app.asar"
 mkdir -p "$RES/app" "$RES/build" "$RES/assets"
 $COPY src "$RES/app/src"
 $COPY assets "$RES/app/assets"
 $COPY package.json "$RES/app/package.json"
+
+echo "→ Copiando as dependências de produção (sem as de desenvolvimento)"
+# Fecho das "dependencies" do package.json seguindo a resolução do Node (node_modules aninhado primeiro, depois os
+# pais), no mesmo layout de node_modules/. Cada pacote é copiado sem o node_modules dele: os aninhados que fazem parte
+# do fecho entram por conta própria. O motor de e-mail (src/mail/worker.js) faz require('imapflow') etc. daqui.
+node - "$RES/app/node_modules" <<'NODE'
+const fs = require('fs');
+const path = require('path');
+const dest = process.argv[2];
+const root = process.cwd();
+const modules = path.join(root, 'node_modules');
+const readPkg = (dir) => JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+// Onde o Node acharia "name" a partir do pacote em dir (caminhos lógicos: node_modules é link para node_modules.nosync)
+const resolveFrom = (name, dir) => {
+  for (let at = dir; ; at = path.dirname(at)) {
+    if (path.basename(at) !== 'node_modules') {
+      const candidate = path.join(at, 'node_modules', name);
+      if (fs.existsSync(path.join(candidate, 'package.json'))) return candidate;
+    }
+    if (at === root || path.dirname(at) === at) return null;
+  }
+};
+const needed = new Set();
+const queue = [root];
+while (queue.length) {
+  const dir = queue.shift();
+  const pkg = readPkg(dir);
+  const optional = new Set([...Object.keys(pkg.optionalDependencies || {}), ...Object.keys(pkg.peerDependencies || {})]);
+  const names = new Set([...Object.keys(pkg.dependencies || {}), ...optional]);
+  for (const name of names) {
+    const found = resolveFrom(name, dir);
+    if (!found) {
+      if (optional.has(name)) continue; // opcional de outra plataforma ou peer não instalado
+      console.error(`dependência não instalada: ${name} (pedida por ${path.relative(root, dir) || 'package.json'}) — rode npm install`);
+      process.exit(1);
+    }
+    if (needed.has(found)) continue;
+    needed.add(found);
+    queue.push(found);
+  }
+}
+let files = 0;
+for (const dir of needed) {
+  const rel = path.relative(modules, dir);
+  if (rel.startsWith('..')) throw new Error(`pacote fora de node_modules: ${dir}`);
+  const source = fs.realpathSync(dir);
+  fs.cpSync(source, path.join(dest, rel), {
+    recursive: true,
+    dereference: true,
+    filter: (file) => {
+      const inner = path.relative(source, file).split(path.sep);
+      if (inner[0] === 'node_modules' || inner.includes('.DS_Store')) return false;
+      if (fs.statSync(file).isFile()) files++;
+      return true;
+    },
+  });
+}
+console.log(`  ${needed.size} pacotes, ${files} arquivos`);
+NODE
 # Ícone (painel Sobre) e bandeja ficam em Contents/Resources, como o electron-builder faz (extraResources)
 $COPY build/icon.png "$RES/build/icon.png"
 $COPY assets/tray "$RES/assets/tray"

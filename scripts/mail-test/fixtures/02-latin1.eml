@@ -1,0 +1,11 @@
+From: "Jose da Silva" <jose@exemplo.com.br>
+To: ana@palette.test
+Subject: Texto antigo sem charset
+Date: Mon, 01 Dec 2026 09:30:00 -0300
+Message-ID: <latin1.fixture@palette.test>
+MIME-Version: 1.0
+Content-Type: text/plain
+Content-Transfer-Encoding: 8bit
+
+Ação, não, coração.
+Mensagem de um sistema antigo, em ISO-8859-1 e sem charset no cabeçalho.

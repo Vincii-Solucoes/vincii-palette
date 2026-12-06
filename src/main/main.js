@@ -1,7 +1,8 @@
 'use strict';
-// Processo principal do Palette — várias contas do WhatsApp e do Telegram num só app (macOS, Windows e Linux).
-// Uma janela: barra lateral de contas (renderer local em src/renderer) + um WebContentsView por
-// conta (src/main/accounts.js) carregando o WhatsApp Web ou o Telegram Web numa partition isolada.
+// Processo principal do Palette — várias contas do WhatsApp, do Telegram, do Outlook e de e-mail num só app (macOS,
+// Windows e Linux). Uma janela: barra lateral de contas (renderer local em src/renderer) + um WebContentsView por
+// conta (src/main/accounts.js) carregando o WhatsApp Web, o Telegram Web ou o Outlook numa partition isolada, ou a
+// tela de e-mail do Palette (cliente IMAP/SMTP próprio: src/main/mail/service.js + motor em src/mail/worker.js).
 //   Dev:    npm start        (electron .)
 //   Smoke:  npm run smoke    (PALETTE_SMOKE=<pasta> PALETTE_USER_DATA=<perfil> electron . — cria uma
 //           conta de teste, tira screenshots, grava smoke.json e sai)
@@ -15,7 +16,8 @@ const { buildAppMenu } = require('./menu');
 const { createTray } = require('./tray');
 const { createPicker } = require('./picker');
 const { createCallPopup } = require('./callpopup');
-const { APP_NAME, APP_ID, BG, ACCOUNT_COLORS, ACCOUNT_ICON_KEYS, DEFAULT_SPELL_LANGUAGES, SPELL_LANGUAGE_OPTIONS, SERVICES } = require('./constants');
+const { createMailService, sanitizeMailConfig, connectionChanged, hasSeparateSmtp } = require('./mail/service');
+const { APP_NAME, APP_ID, BG, ACCOUNT_COLORS, ACCOUNT_ICON_KEYS, DEFAULT_SPELL_LANGUAGES, SPELL_LANGUAGE_OPTIONS, SERVICES, MAX_NAME_LENGTH } = require('./constants');
 
 const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
@@ -40,7 +42,7 @@ const DEFAULTS = {
   accounts: [],
   activeId: null,
   bounds: null,
-  settings: { startAtLogin: false, closeToTray: true, spellLanguages: DEFAULT_SPELL_LANGUAGES, theme: 'dark', switchOnCall: true, askWhereToSave: true, alwaysOnTop: false, globalShortcut: false, fileDialog: 'palette' },
+  settings: { startAtLogin: false, closeToTray: true, spellLanguages: DEFAULT_SPELL_LANGUAGES, theme: 'dark', switchOnCall: true, askWhereToSave: true, alwaysOnTop: false, globalShortcut: false, fileDialog: 'palette', mailShowSubject: true },
   // Pastas para separar as contas (trabalho, pessoal…): { id, name, icon }; activeFolder null = todas
   folders: [],
   activeFolder: null,
@@ -90,7 +92,10 @@ let manager = null;
 let tray = null;
 let picker = null;
 let callPopup = null; // janelinha de chamada no canto da tela
+let mail = null; // cliente de e-mail (src/main/mail/service.js): motor, senhas, notificações e canais mail:*
 let quitting = false;
+let systemShutdown = false; // o sistema está desligando/reiniciando/saindo da sessão: a saída do app não adia nada
+let mailQuitChained = false; // o app.quit() depois da saída do e-mail já está encadeado (um só, por mais will-quit que venham)
 let pendingProtocolUrl = null;
 let lastUnreadTotal = 0;
 let menuKey = '';
@@ -185,6 +190,21 @@ function createWindow() {
     pickSave: useOwnPicker || SMOKE_DIR ? (spec) => picker.save(spec) : null,
     interceptChooser: useOwnPicker || !!SMOKE_DIR, // no smoke, testa a entrega do arquivo mesmo no macOS
   });
+  // E-mail: o motor sobe com a primeira conta de e-mail; anexar e salvar usam o seletor do Palette onde ele vale
+  mail = createMailService({
+    app,
+    store,
+    manager,
+    notify,
+    showAccount,
+    logCall,
+    pickFiles: useOwnPicker || SMOKE_DIR ? (spec) => picker.open(spec) : null,
+    pickSave: useOwnPicker || SMOKE_DIR ? (spec) => picker.save(spec) : null,
+    getWin: () => win,
+    isSmoke: !!SMOKE_DIR,
+  });
+  mail.registerIpc(shellHandle);
+  mail.start();
   // Janela ganha/perde foco: a conta na tela passa a se ver focada/desfocada (o foco real pode estar na barra)
   win.on('focus', () => manager.pushAllBackground());
   win.on('blur', () => manager.pushAllBackground());
@@ -230,11 +250,16 @@ function createWindow() {
     return idle === 'active' || idle === 'unknown'; // 'unknown': sem como saber (ex.: Wayland), não trava o vigia
   };
   let lastStuckTick = Date.now();
+  let wasOnline = net.isOnline();
   setInterval(() => {
     const now = Date.now();
     const jumped = now - lastStuckTick > 60000; // o processo ficou parado (sono): este tique não vale
     lastStuckTick = now;
-    manager.checkStuck({ awake: !jumped && pagesCanProgress(), online: net.isOnline(), ...(stuckMs ? { quickMs: stuckMs, slowMs: stuckMs } : {}) });
+    const online = net.isOnline();
+    // A rede voltou: o e-mail reconecta já (a conexão velha só morreria no socketTimeout, minutos depois)
+    if (online && !wasOnline && mail) mail.reconnectAll('rede voltou');
+    wasOnline = online;
+    manager.checkStuck({ awake: !jumped && pagesCanProgress(), online, ...(stuckMs ? { quickMs: stuckMs, slowMs: stuckMs } : {}) });
   }, stuckMs ? 3000 : 15000);
   // Vigia de quadros: com a janela em foco, a conta na tela precisa estar desenhando (o envio de um print colado
   // depende disso). O preload só responde se a página parou de entregar quadros.
@@ -254,6 +279,7 @@ function createWindow() {
     const how = {
       telegram: 'O Telegram pediu para entrar de novo. Abra a conta e entre pelo QR code ou pelo telefone.',
       outlook: 'O Outlook pediu para entrar de novo. Abra a conta e entre com sua conta Microsoft.',
+      mail: 'O servidor recusou a senha. Abra a conta e digite a senha de novo.',
     }[manager.serviceOf(account.id)] || 'O WhatsApp pediu para vincular o aparelho de novo. Abra a conta e escaneie o QR code.';
     notify(`${account.name} foi desconectada`, how, () => {
       manager.select(account.id);
@@ -396,6 +422,8 @@ function fullState() {
     update: { ...updateState },
     releasesUrl: RELEASES_URL,
     linux: isLinux ? { desktop: process.env.XDG_CURRENT_DESKTOP || '', session: process.env.XDG_SESSION_TYPE || '', fileDialogActive: fileDialogMode } : null,
+    // Senhas de e-mail: no chaveiro do sistema ou só nesta sessão (Linux sem chaveiro)
+    mailStorage: mail ? mail.secureStorage() : { secure: false, backend: 'unknown', memoryOnly: false },
   };
 }
 
@@ -498,7 +526,7 @@ function setLinuxAutostart(enabled) {
   }
   const exec = process.env.APPIMAGE || process.execPath;
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=${APP_NAME}\nComment=Várias contas do WhatsApp, do Telegram e do Outlook num só app\nExec="${exec}" --hidden\nIcon=palette\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`);
+  fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=${APP_NAME}\nComment=Várias contas do WhatsApp, do Telegram, do Outlook e de e-mail num só app\nExec="${exec}" --hidden\nIcon=palette\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`);
 }
 
 function setAutostart(enabled) {
@@ -529,6 +557,9 @@ function applySetting(key, value) {
       break;
     case 'askWhereToSave':
       settings.askWhereToSave = !!value;
+      break;
+    case 'mailShowSubject':
+      settings.mailShowSubject = !!value;
       break;
     case 'alwaysOnTop':
       settings.alwaysOnTop = !!value;
@@ -659,6 +690,7 @@ async function confirmRemove(id) {
       {
         telegram: 'Os dados do Telegram deste computador são apagados. A sessão continua em Configurações › Dispositivos no celular até você encerrá-la lá. Para usar de novo, entre outra vez.',
         outlook: 'Os dados do Outlook deste computador são apagados (os e-mails continuam na sua conta Microsoft). Para usar de novo, entre outra vez.',
+        mail: 'A senha e os dados deste computador são apagados (os e-mails continuam no servidor).',
       }[manager.serviceOf(id)] || 'A sessão do WhatsApp deste computador é apagada (o celular continua normal). Para usar de novo, vincule outra vez pelo QR code.',
   });
   if (response !== 0) return false;
@@ -686,14 +718,100 @@ function showAccountMenu(id) {
   ]).popup({ window: win, callback: () => setTimeout(() => manager.focusActive(), 0) });
 }
 
+// Canais shell:* só valem vindos da barra lateral (a janela principal); as views das contas não têm
+// ipcRenderer exposto, mas a checagem do remetente fecha a porta de vez. No nível do módulo porque o serviço de
+// e-mail (criado com a janela) registra os canais shell:mail-* com a mesma checagem.
+const fromShell = (event) => !!win && !win.isDestroyed() && event.sender === win.webContents;
+const shellHandle = (channel, handler) => ipcMain.handle(channel, (event, ...args) => (fromShell(event) ? handler(event, ...args) : null));
+const shellOn = (channel, handler) => ipcMain.on(channel, (event, ...args) => {
+  if (fromShell(event)) handler(event, ...args);
+});
+
+// ---------- contas de e-mail (formulário da barra) ----------
+
+/** Senhas do formulário: string de até 1000 caracteres (vazia = não mudou); qualquer outra coisa invalida o pedido. */
+function mailSecretInput(data) {
+  const pick = (value) => (value == null || value === '' ? '' : typeof value === 'string' && value.length <= 1000 ? value : null);
+  const password = pick(data.password);
+  const smtpPassword = pick(data.smtpPassword);
+  return password == null || smtpPassword == null ? null : { password, smtpPassword };
+}
+
+/**
+ * shell:add de uma conta de e-mail: config validada e senha obrigatória (a senha vai para o chaveiro, nunca ao
+ * palette.json). Endereço que já está no Palette (sem diferenciar maiúsculas) não é criado: duas contas iguais
+ * notificariam tudo em dobro e contariam as não lidas duas vezes (o formulário já avisa; isto segura uma barra
+ * desatualizada).
+ */
+function addMailAccount(data) {
+  const config = sanitizeMailConfig(data.mail);
+  const input = mailSecretInput(data);
+  if (!config || !input || !input.password) return null;
+  const address = config.email.toLowerCase();
+  if (manager.accounts.some((a) => manager.serviceOf(a.id) === 'mail' && a.mail && String(a.mail.email || '').toLowerCase() === address)) {
+    logCall('e-mail: conta repetida não criada');
+    return null;
+  }
+  config.smtpSeparate = hasSeparateSmtp(input); // só o booleano: o formulário de edição marca "Senha do SMTP diferente"
+  const base = sanitizeAccount(data);
+  let account;
+  try {
+    account = manager.add({
+      ...base,
+      name: base.name || config.email.slice(0, MAX_NAME_LENGTH), // nome vazio = o endereço
+      service: 'mail',
+      folder: isFolder(data.folder) ? data.folder : null,
+      mail: config,
+    });
+  } catch (e) {
+    logCall(`e-mail: conta não criada (${e.message})`);
+    return null;
+  }
+  mail.onAccountAdded(account, { password: input.password, ...(input.smtpPassword ? { smtpPassword: input.smtpPassword } : {}) }).catch((e) => logCall(`e-mail: erro ao ligar a conta (${e.message})`));
+  return account.id;
+}
+
+/**
+ * shell:update de uma conta de e-mail: nome/cor/avatar/pasta como as outras, mais `mail` (servidores, usuários,
+ * certificados, nome do remetente, assinatura; o endereço não muda) e `password`/`smtpPassword` (vazio = mantém).
+ * `smtpSame: true` com senha: o SMTP passa a usar a senha da conta (a separada é descartada) — é o que o shell:mail-test
+ * testou com o mesmo pedido. Mudou servidor ou senha → o motor reconfigura e reconecta.
+ */
+async function updateMailAccount(id, data) {
+  const account = manager.find(id);
+  if (!account || !data || typeof data !== 'object') return false;
+  // O formulário manda só o que mudou (ex.: { displayName } quando só o nome do remetente mudou): o resto vem da conta
+  const partial = data.mail && typeof data.mail === 'object' ? data.mail : null;
+  const next = data.mail !== undefined ? (partial ? sanitizeMailConfig({ ...account.mail, ...partial }, { previous: account.mail }) : null) : null;
+  if (data.mail !== undefined && !next) return false;
+  const input = mailSecretInput(data);
+  if (!input) return false;
+  const before = { name: account.name, color: account.color };
+  const base = sanitizeAccount(data, account);
+  const folder = data.folder !== undefined ? { folder: isFolder(data.folder) ? data.folder : null } : {};
+  if (!manager.update(id, { ...base, name: base.name || (account.mail && account.mail.email.slice(0, MAX_NAME_LENGTH)) || '', ...folder })) return false;
+  let serversChanged = false;
+  let identity = false;
+  if (next) {
+    const previous = account.mail || {};
+    serversChanged = connectionChanged(previous, next);
+    identity = next.displayName !== previous.displayName || next.signature !== previous.signature;
+    manager.updateMail(id, next);
+  }
+  let secret = null;
+  if (input.password || input.smtpPassword) {
+    const current = await mail.secrets.load(id).catch(() => null);
+    const password = input.password || (current && current.password) || '';
+    const smtpPassword = data.smtpSame === true ? '' : input.smtpPassword || (current && current.smtpPassword) || '';
+    if (password) secret = { password, ...(smtpPassword ? { smtpPassword } : {}) };
+  }
+  if (secret) manager.updateMail(id, { smtpSeparate: hasSeparateSmtp(secret) });
+  const look = account.name !== before.name || account.color !== before.color;
+  mail.onAccountUpdated(id, { mail: serversChanged, secret, identity, account: look }).catch((e) => logCall(`e-mail: erro ao reconfigurar a conta (${e.message})`));
+  return true;
+}
+
 function registerIpc() {
-  // Canais shell:* só valem vindos da barra lateral (a janela principal); as views do WhatsApp não têm
-  // ipcRenderer exposto, mas a checagem do remetente fecha a porta de vez.
-  const fromShell = (event) => !!win && !win.isDestroyed() && event.sender === win.webContents;
-  const shellHandle = (channel, handler) => ipcMain.handle(channel, (event, ...args) => (fromShell(event) ? handler(event, ...args) : null));
-  const shellOn = (channel, handler) => ipcMain.on(channel, (event, ...args) => {
-    if (fromShell(event)) handler(event, ...args);
-  });
   picker = createPicker({ sendCommand, fromShell });
   callPopup = createCallPopup({
     onAction: (id, action) => {
@@ -725,6 +843,7 @@ function registerIpc() {
   shellHandle('shell:set-folders', (_event, list) => setFolders(list));
   shellOn('shell:set-active-folder', (_event, id) => setActiveFolder(id == null ? null : String(id)));
   shellHandle('shell:add', (_event, data) => {
+    if (data && data.service === 'mail') return addMailAccount(data);
     const account = manager.add({ ...sanitizeAccount(data || {}), service: data && data.service, folder: isFolder(data && data.folder) ? data.folder : null });
     const pending = pendingTelegramLink;
     if (pending && data && data.linkToken === pending.token) {
@@ -734,6 +853,7 @@ function registerIpc() {
     return account.id;
   });
   shellHandle('shell:update', (_event, id, data) => {
+    if (manager.serviceOf(String(id)) === 'mail') return updateMailAccount(String(id), data);
     const folder = data && data.folder !== undefined ? { folder: isFolder(data.folder) ? data.folder : null } : {};
     const ok = !!manager.update(String(id), { ...sanitizeAccount(data || {}, manager.find(String(id)) || {}), ...folder });
     if (ok) manager.pushBackground(String(id)); // nome novo vai para o título das notificações
@@ -774,7 +894,7 @@ function registerIpc() {
   shellOn('shell:open-privacy', () => openPrivacySettings());
   // Configurações › Notificações: dispara uma notificação de verdade (no macOS, a primeira faz o sistema pedir
   // permissão) e abre o painel de notificações do sistema para o usuário conferir/permitir
-  shellHandle('shell:test-notification', () => notify('Teste do Palette', 'Se você está vendo isto, as notificações funcionam.', () => showWindow()));
+  shellHandle('shell:test-notification', () => !!notify('Teste do Palette', 'Se você está vendo isto, as notificações funcionam.', () => showWindow()));
   shellOn('shell:open-notification-settings', () => {
     if (isMac) shell.openExternal(`x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=${APP_ID}`);
     else if (isWin) shell.openExternal('ms-settings:notifications');
@@ -898,6 +1018,14 @@ async function runSmoke(dir) {
   // 1. Barra lateral: boas-vindas (perfil novo), diálogo de nova conta e configurações
   if (win.webContents.isLoading()) await new Promise((resolve) => win.webContents.once('did-finish-load', resolve));
   await delay(800);
+  // Só o e-mail (PALETTE_SMOKE_ONLY=mail, com o servidor de teste de scripts/mail-test): pula WhatsApp/Telegram/Outlook
+  if (process.env.PALETTE_SMOKE_ONLY === 'mail') {
+    const result = {};
+    await runMailSmoke({ result, dir, win, shellJs, delay, shot });
+    fs.writeFileSync(path.join(dir, 'smoke.json'), JSON.stringify({ mail: result, shotErrors }, null, 2));
+    console.log('[smoke]', JSON.stringify({ mail: result, shotErrors }, null, 2));
+    return;
+  }
   await step('inicio');
   if (!manager.accounts.length) await shot('welcome.png', win.webContents);
   await shellJs(`document.getElementById('add').click()`);
@@ -1226,6 +1354,12 @@ async function runSmoke(dir) {
     info.stuck.erro = e.message;
   });
   await step('carga presa testada');
+  // E-mail com o servidor de teste (PALETTE_SMOKE_MAIL=host:imap:imapStarttls:smtp:smtpStarttls)
+  if (process.env.PALETTE_SMOKE_MAIL) {
+    info.mail = {};
+    await runMailSmoke({ result: info.mail, dir, win, shellJs, delay, shot });
+    await step('e-mail testado');
+  }
   mark('fim');
   info.url = wc.getURL();
   info.page = await probe(`(() => ({
@@ -1248,6 +1382,20 @@ async function runSmoke(dir) {
   info.shotErrors = shotErrors;
   fs.writeFileSync(path.join(dir, 'smoke.json'), JSON.stringify(info, null, 2));
   console.log('[smoke]', JSON.stringify(info, null, 2));
+}
+
+/** Smoke do e-mail (src/main/smoke-mail.js): erros viram result.erro; no fim o motor fecha as conexões. */
+async function runMailSmoke({ result, dir, win, shellJs, delay, shot }) {
+  try {
+    await require('./smoke-mail').smokeMail({ result, dir, manager, mail, win, shellJs, delay, shot, picker });
+  } catch (e) {
+    result.erro = e && e.stack ? String(e.stack).slice(0, 2000) : String(e);
+  }
+  await (mail.beforeQuit() || Promise.resolve()).catch(() => {});
+  // Terminada a saída, beforeQuit devolve null (o will-quit do app.quit() encadeado passa direto; senão o app nunca
+  // fecharia). Durante ela devolve a mesma Promise — conferido pelo smoke-mail.
+  if (!result.checks || typeof result.checks !== 'object') result.checks = {};
+  result.checks.beforeQuitIdempotent = mail.beforeQuit() === null;
 }
 
 async function smokePicker({ dir, wc, shellJs, probe, shot, delay }) {
@@ -1791,6 +1939,8 @@ function onPowerEvent(name) {
   logCall(`sistema: ${{ suspend: 'dormiu', resume: 'acordou', 'lock-screen': 'tela bloqueada', 'unlock-screen': 'tela desbloqueada' }[name] || name}`);
   if (name === 'suspend') systemSuspended = true;
   if (name === 'resume') systemSuspended = false;
+  // Acordou ou desbloqueou: as conexões IMAP de antes do sono costumam estar mortas sem o servidor ter avisado
+  if ((name === 'resume' || name === 'unlock-screen') && mail) mail.reconnectAll(name === 'resume' ? 'acordou' : 'tela desbloqueada');
   if (name === 'unlock-screen') {
     // A tela volta: a conta na tela ganha uma superfície nova (caso tenha ficado sem repintar durante o sono)
     setTimeout(() => manager && manager.nudgeView(), 1500);
@@ -1870,7 +2020,7 @@ function notify(title, body, onClick) {
   liveNotifications.add(notification);
   setTimeout(done, 60 * 60 * 1000); // no macOS segue clicável na Central de Notificações depois que o banner some
   notification.show();
-  return true;
+  return notification; // o e-mail fecha as individuais quando agrupa uma rajada
 }
 
 function setupAutoUpdate() {
@@ -2014,13 +2164,32 @@ function main() {
   app.on('before-quit', () => {
     quitting = true;
   });
-  app.on('will-quit', () => {
+  app.on('will-quit', (event) => {
+    // E-mail: pede ao motor para fechar as conexões (LOGOUT) e apaga os anexos abertos; espera no máximo 2,5 s.
+    // Enquanto isso, todo will-quit recebe a mesma Promise e espera (um 2º ⌘Q, Sair da bandeja ou do Dock não sai antes
+    // da limpeza); o app.quit() é encadeado uma vez só e, quando roda, beforeQuit já devolve null: passa direto. Com o
+    // sistema desligando não adia nada, nem no meio do LOGOUT: beforeQuit({ now }) limpa na hora e devolve null (adiar
+    // o encerramento pode fazer o sistema cancelar o desligamento/logout "porque o Palette não fechou").
+    const pendingMail = mail && mail.beforeQuit(systemShutdown ? { now: true } : undefined);
+    if (pendingMail && !systemShutdown) {
+      event.preventDefault();
+      if (!mailQuitChained) {
+        mailQuitChained = true;
+        pendingMail.finally(() => app.quit());
+      }
+      return;
+    }
     globalShortcut.unregisterAll();
     if (store) store.flush();
   });
   app.on('activate', () => showWindow());
   // Sono e tela bloqueada: deixa rastro no calls.log para cruzar com "o Palette amanheceu cinza"
   for (const name of ['suspend', 'resume', 'lock-screen', 'unlock-screen']) powerMonitor.on(name, () => onPowerEvent(name));
+  // Desligar/reiniciar/sair da sessão (Linux e macOS): só marca; sem preventDefault o sistema segue o próprio ritmo
+  powerMonitor.on('shutdown', () => {
+    systemShutdown = true;
+    logCall('sistema: desligando');
+  });
   // GPU ou outro processo auxiliar caiu: deixa rastro (tela da conta congelada/preta costuma vir daí)
   app.on('child-process-gone', (_event, details) => {
     if (details) logCall(`processo ${details.type} ${details.reason === 'clean-exit' ? 'saiu' : 'caiu'} motivo=${details.reason} código=${details.exitCode}`);
@@ -2035,7 +2204,7 @@ function main() {
       applicationName: APP_NAME,
       applicationVersion: app.getVersion(),
       copyright: '© Vincii',
-      credits: 'Várias contas do WhatsApp e do Telegram num só app, com chamadas de voz e vídeo.',
+      credits: 'Várias contas do WhatsApp, do Telegram, do Outlook e de e-mail num só app, com chamadas de voz e vídeo.',
       iconPath: ICON_PNG,
     });
     if (isMac && isDev && fs.existsSync(ICON_PNG)) app.dock.setIcon(ICON_PNG);
@@ -2072,7 +2241,7 @@ function main() {
     if (isMac && !SMOKE_DIR && !store.get('notifyIntroduced') && !process.env.PALETTE_TEST_NOTIFY && !process.env.PALETTE_TEST_NOTIFY_CLICK) {
       setTimeout(() => {
         store.set('notifyIntroduced', true);
-        notify('Notificações do Palette ativadas', 'As mensagens do WhatsApp e do Telegram vão aparecer aqui. Se o macOS perguntar, escolha Permitir.', () => showWindow());
+        notify('Notificações do Palette ativadas', 'As mensagens do WhatsApp, do Telegram e os e-mails vão aparecer aqui. Se o macOS perguntar, escolha Permitir.', () => showWindow());
       }, 5000);
     }
     if (store.get('settings').alwaysOnTop) win.setAlwaysOnTop(true);

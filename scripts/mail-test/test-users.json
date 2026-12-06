@@ -1,0 +1,8 @@
+{
+  "_comment": "Credenciais de TESTE do servidor de e-mail descartável (contêiner palette-mail-test). Só existem dentro do contêiner e não são segredo; nunca use em conta real.",
+  "domain": "palette.test",
+  "users": [
+    { "email": "ana@palette.test", "password": "ana-senha-de-teste", "name": "Ana Teste" },
+    { "email": "bruno@palette.test", "password": "bruno-senha-de-teste", "name": "Bruno Teste" }
+  ]
+}

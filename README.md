@@ -1,10 +1,10 @@
 # Palette
 
-**Várias contas do WhatsApp, do Telegram e do Outlook num só app, com chamadas de voz e vídeo** — para macOS, Windows e Linux. Código em [github.com/Vincii-Solucoes/vincii-palette](https://github.com/Vincii-Solucoes/vincii-palette); instaladores na página de [Releases](https://github.com/Vincii-Solucoes/vincii-palette/releases/latest).
+**Várias contas do WhatsApp, do Telegram, do Outlook e de e-mail num só app, com chamadas de voz e vídeo** — para macOS, Windows e Linux. Código em [github.com/Vincii-Solucoes/vincii-palette](https://github.com/Vincii-Solucoes/vincii-palette); instaladores na página de [Releases](https://github.com/Vincii-Solucoes/vincii-palette/releases/latest).
 
 O Palette é o "WhatsApp Desktop" da Vincii: uma janela com uma barra lateral de contas; cada conta é o
 **WhatsApp Web**, o **Telegram Web** ou o **Outlook** oficial rodando numa sessão isolada (como se cada número estivesse em outro
-computador).
+computador), ou uma caixa de **e-mail** (Gmail, Yahoo, iCloud, provedores brasileiros e qualquer IMAP/SMTP) no cliente de e-mail do próprio Palette.
 Mensagens, notificações e chamadas de todas as contas continuam chegando em segundo plano.
 
 - **Multiconta**: adicione quantos números quiser, cada um com nome, cor e avatar (iniciais, um ícone do conjunto, uma imagem sua ou a própria foto do perfil do WhatsApp); troque com um clique ou ⌘/Ctrl+1…9, reordene arrastando. Se uma conta cair para a tela de QR code, o avatar ganha um aviso e você recebe uma notificação.
@@ -12,7 +12,7 @@ Mensagens, notificações e chamadas de todas as contas continuam chegando em se
 - **Outlook**: escolha Outlook ao criar a conta e entre com sua conta Microsoft (pessoal ou do trabalho). O Palette mostra um ponto na conta e avisa "Novo e-mail" quando chega mensagem (o Outlook no navegador só avisaria por um canal que o Electron não tem).
 - **Pastas**: no topo da barra, "Todas" e as pastas (Trabalho e Pessoal já vêm criadas); escolha uma para ver só as contas dela. Cada conta vai para uma pasta em Editar ou no botão direito › Pasta; renomeie, troque o ícone, apague ou crie pastas em Configurações.
 - **Links do Telegram**: em Configurações, "Abrir links do Telegram (tg://) no Palette" faz os links de grupos, canais e contatos abrirem na sua conta de Telegram.
-- **Gmail**: o Google não deixa entrar no Gmail dentro de apps como o Palette; ele vai chegar pelo cliente de e-mail próprio (IMAP/SMTP, com senha de app).
+- **E-mail** (desde a 1.5.0): escolha E-mail ao criar a conta e digite o endereço — o Palette descobre os servidores sozinho (Gmail, Yahoo, iCloud, Zoho, UOL, BOL, Terra, Locaweb, KingHost, Hostinger, Titan e qualquer provedor que publique a configuração; senão, preencha IMAP e SMTP à mão). Gmail, Yahoo, iCloud e Zoho pedem uma **senha de app** (o formulário explica onde gerar). Caixa de Entrada e pastas, leitura, busca no servidor, responder, encaminhar, anexos, mover e apagar, contador de não lidas e notificação de e-mail novo. Contas Microsoft (Outlook.com, Hotmail, Microsoft 365) entram pelo serviço **Outlook**, porque a Microsoft desligou a senha comum em IMAP/SMTP.
 - **Chamadas de voz e vídeo** direto na conta (o app libera câmera, microfone e compartilhamento de tela para o WhatsApp Web).
 - **Notificações do sistema** por conta (clique traz a janela já na conta certa), contador de não lidas no Dock/barra de tarefas, opção de silenciar conta.
 - **Chamada recebida**: o avatar da conta pisca com um telefone, o app troca para ela (opção) e avisa pelo sistema se a janela não estiver em foco; contas inativas com som tocando mostram um pontinho.
@@ -59,7 +59,9 @@ O app verifica ao abrir, a cada hora e quando a janela volta ao foco. Em **Confi
 
 ## Segurança e privacidade
 
-Cada conta é o WhatsApp Web oficial numa sessão isolada e sem acesso ao sistema (sandbox do Chromium, sem Node na página). O app não coleta nada: mensagens, mídias e a sessão ficam só no seu computador, no perfil do usuário. Links abrem no navegador do sistema, as views não saem de `web.whatsapp.com`, e o WhatsApp só recebe as permissões de que precisa (microfone, câmera, notificações, compartilhar tela). Atualizações vêm do GitHub por HTTPS com verificação de integridade. No macOS, na primeira notificação o sistema pode pedir permissão para o Palette avisar; permita para receber as mensagens com a janela minimizada ou em outra conta.
+Cada conta é o WhatsApp Web oficial numa sessão isolada e sem acesso ao sistema (sandbox do Chromium, sem Node na página). O app não coleta nada: mensagens, mídias e a sessão ficam só no seu computador, no perfil do usuário. Links abrem no navegador do sistema, as views não saem de `web.whatsapp.com`, e o WhatsApp só recebe as permissões de que precisa (microfone, câmera, notificações, compartilhar tela). Atualizações vêm do GitHub por HTTPS com verificação de integridade.
+
+No **e-mail**, a senha fica cifrada pelo cofre do sistema (Chaves do macOS, DPAPI no Windows, Secret Service no Linux; num Linux sem chaveiro ela fica só na memória e o app pede de novo a cada abertura) e nunca vai para o arquivo de configurações. O HTML das mensagens é limpo e mostrado isolado, sem scripts; imagens de fora (rastreadores) só carregam depois de **Mostrar imagens**, sem cookies. Links cujo texto mostra um site e levam para outro pedem confirmação antes de abrir. Certificado inválido nunca é aceito em silêncio: "Confiar neste certificado" vale só para aquele certificado, e se ele mudar o app avisa. No macOS, na primeira notificação o sistema pode pedir permissão para o Palette avisar; permita para receber as mensagens com a janela minimizada ou em outra conta.
 
 ## Seletor de arquivos no Linux
 

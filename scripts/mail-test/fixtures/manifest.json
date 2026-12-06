@@ -1,0 +1,114 @@
+{
+  "_comment": "Gerado por make-fixtures.py. As mensagens de enchimento são criadas por seed.py (1 em cada 4 não lida).",
+  "user": "ana@palette.test",
+  "fillers": {
+    "count": 120,
+    "unseenEvery": 4,
+    "subject": "Mensagem de enchimento {n:03d}"
+  },
+  "inbox": {
+    "total": 124,
+    "unseen": 33
+  },
+  "fixtures": [
+    {
+      "key": "tracking",
+      "file": "01-rastreio.eml",
+      "subject": "Rastreio: teste de privacidade",
+      "messageId": "<rastreio.fixture@palette.test>",
+      "seen": false
+    },
+    {
+      "key": "latin1",
+      "file": "02-latin1.eml",
+      "subject": "Texto antigo sem charset",
+      "messageId": "<latin1.fixture@palette.test>",
+      "seen": true,
+      "text": "Ação, não, coração"
+    },
+    {
+      "key": "attachments",
+      "file": "03-anexos.eml",
+      "subject": "Relatório com anexos",
+      "messageId": "<anexos.fixture@palette.test>",
+      "seen": false,
+      "attachments": [
+        {
+          "filename": "relatorio.pdf",
+          "contentType": "application/pdf",
+          "size": 591
+        },
+        {
+          "filename": "grafico.png",
+          "contentType": "image/png",
+          "size": 178
+        }
+      ],
+      "inline": [
+        {
+          "filename": "logo.png",
+          "cid": "logo@palette.test",
+          "size": 99
+        }
+      ]
+    },
+    {
+      "key": "link",
+      "file": "04-link.eml",
+      "subject": "Confirme seus dados bancários",
+      "messageId": "<link.fixture@palette.test>",
+      "seen": false,
+      "linkText": "https://banco.exemplo.com.br",
+      "linkHref": "https://golpe.exemplo.net/x",
+      "honestText": "www.exemplo.com.br/ok",
+      "honestHref": "https://www.exemplo.com.br/ok",
+      "blockHeight": 140
+    }
+  ],
+  "tracker": {
+    "base": "http://127.0.0.1:18080/t/",
+    "imagePaths": [
+      "img",
+      "srcset",
+      "picture",
+      "background",
+      "css-url",
+      "css-style-url",
+      "poster",
+      "svg-image",
+      "input-image"
+    ],
+    "forbiddenPaths": [
+      "refresh",
+      "stylesheet",
+      "prefetch",
+      "preload",
+      "css-import",
+      "font",
+      "script-src",
+      "script",
+      "svg-script",
+      "onerror",
+      "audio",
+      "iframe",
+      "object",
+      "embed",
+      "form",
+      "link-click",
+      "ping"
+    ]
+  },
+  "folders": {
+    "special": {
+      "Drafts": "drafts",
+      "Sent": "sent",
+      "Trash": "trash",
+      "Junk": "junk",
+      "Archive": "archive"
+    },
+    "other": [
+      "Clientes/2026"
+    ],
+    "delimiter": "/"
+  }
+}

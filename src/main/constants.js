@@ -12,7 +12,7 @@ module.exports = {
   WA_URL: 'https://web.whatsapp.com/',
   WA_ORIGIN: 'https://web.whatsapp.com',
   /**
-   * Serviços de conta, sempre o cliente web oficial. A partition de cada conta é persist:<partition>-<id>: "wa" é o das
+   * Serviços de conta: o cliente web oficial (e, desde a 1.5.0, o cliente de e-mail próprio). A partition de cada conta é persist:<partition>-<id>: "wa" é o das
    * contas criadas antes do Telegram e não pode mudar (trocar apagaria as sessões vinculadas). No Telegram vale o Web K
    * (/k/): ligação com botões estáveis e notificação pela página; o Web A manda as de mensagem pelo service worker, que
    * o Electron não mostra (ver AGENTS.md).
@@ -34,6 +34,10 @@ module.exports = {
       loginFlow: true,
       partition: 'ol',
     },
+    // E-mail (desde a 1.5.0): cliente IMAP/SMTP próprio do Palette, não um site. A view carrega a tela local
+    // src/renderer/mail/ (homeUrlOf em accounts.js), sem origem remota; o motor roda num utilityProcess
+    // (src/mail/worker.js). O prefixo "ml" também nunca muda.
+    mail: { name: 'E-mail', url: null, origins: [], partition: 'ml', local: true },
   },
   /** Chave de serviço válida (própria do objeto: 'constructor', '__proto__'… não contam). */
   isService: (key) => typeof key === 'string' && Object.hasOwn(module.exports.SERVICES, key),

@@ -1,0 +1,72 @@
+From: "Loja Exemplo" <novidades@loja.exemplo.com.br>
+To: "Ana Teste" <ana@palette.test>
+Subject: Rastreio: teste de privacidade
+Date: Mon, 01 Dec 2026 09:00:00 -0300
+Message-ID: <rastreio.fixture@palette.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="alt-rastreio"
+
+--alt-rastreio
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+Novidades da semana (vers=C3=A3o em texto).
+
+--alt-rastreio
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+<!DOCTYPE html>
+<html><head>
+<meta charset=3D"utf-8">
+<meta http-equiv=3D"refresh" content=3D"0;url=3Dhttp://127.0.0.1:18080/t/re=
+fresh">
+<link rel=3D"stylesheet" href=3D"http://127.0.0.1:18080/t/stylesheet">
+<link rel=3D"prefetch" href=3D"http://127.0.0.1:18080/t/prefetch">
+<link rel=3D"preload" as=3D"image" href=3D"http://127.0.0.1:18080/t/preload=
+">
+<link rel=3D"dns-prefetch" href=3D"//rastreio.exemplo.invalid">
+<style>
+@import url("http://127.0.0.1:18080/t/css-import");
+@font-face { font-family: Rastreio; src: url("http://127.0.0.1:18080/t/font=
+"); }
+.fundo { background-image: url("http://127.0.0.1:18080/t/css-style-url"); f=
+ont-family: Rastreio, sans-serif; }
+</style>
+<script src=3D"http://127.0.0.1:18080/t/script-src"></script>
+<script>new Image().src =3D 'http://127.0.0.1:18080/t/script';</script>
+</head>
+<body>
+<h1>Novidades da semana</h1>
+<p>Este e-mail tenta avisar o remetente de que foi aberto. Nada abaixo pode=
+ carregar sem "Mostrar imagens".</p>
+<img src=3D"http://127.0.0.1:18080/t/img" width=3D"1" height=3D"1" alt=3D"">
+<img srcset=3D"http://127.0.0.1:18080/t/srcset 2x" alt=3D"">
+<picture><source srcset=3D"http://127.0.0.1:18080/t/picture"><img alt=3D"im=
+agem"></picture>
+<table background=3D"http://127.0.0.1:18080/t/background"><tr><td>Tabela co=
+m fundo</td></tr></table>
+<div style=3D"background-image: url('http://127.0.0.1:18080/t/css-url')">Bl=
+oco com fundo</div>
+<div class=3D"fundo">Bloco com classe</div>
+<video poster=3D"http://127.0.0.1:18080/t/poster" width=3D"16" height=3D"16=
+"></video>
+<audio src=3D"http://127.0.0.1:18080/t/audio" autoplay></audio>
+<iframe src=3D"http://127.0.0.1:18080/t/iframe" width=3D"16" height=3D"16">=
+</iframe>
+<object data=3D"http://127.0.0.1:18080/t/object" width=3D"16" height=3D"16"=
+></object>
+<embed src=3D"http://127.0.0.1:18080/t/embed" width=3D"16" height=3D"16">
+<form action=3D"http://127.0.0.1:18080/t/form" method=3D"post"><input type=
+=3D"image" src=3D"http://127.0.0.1:18080/t/input-image" alt=3D"enviar"><but=
+ton>Enviar</button></form>
+<svg width=3D"16" height=3D"16"><image href=3D"http://127.0.0.1:18080/t/svg=
+-image" width=3D"16" height=3D"16"/><script>fetch('http://127.0.0.1:18080/t=
+/svg-script')</script></svg>
+<p><a href=3D"http://127.0.0.1:18080/t/link-click" ping=3D"http://127.0.0.1=
+:18080/t/ping">Saiba mais</a></p>
+<img src=3D"x" onerror=3D"fetch('http://127.0.0.1:18080/t/onerror')" alt=3D=
+"">
+</body></html>
+
+--alt-rastreio--

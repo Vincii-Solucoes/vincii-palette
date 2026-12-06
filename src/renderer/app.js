@@ -1,7 +1,7 @@
 'use strict';
 // Barra lateral do Palette: lista de contas (trocar, reordenar arrastando, menu de contexto),
-// boas-vindas sem conta, diálogo de nova conta/edição e configurações. O WhatsApp ou o Telegram de cada conta
-// é uma view nativa desenhada por cima da área de conteúdo — enquanto um diálogo está aberto, o
+// boas-vindas sem conta, diálogo de nova conta/edição e configurações. O WhatsApp, o Telegram, o Outlook ou a tela de
+// e-mail de cada conta é uma view nativa desenhada por cima da área de conteúdo — enquanto um diálogo está aberto, o
 // processo principal esconde as views (api.setModal).
 const api = window.palette;
 
@@ -53,9 +53,14 @@ const ACCOUNT_ICONS = {
 };
 const AVATAR_KINDS = [['initials', 'Iniciais'], ['icon', 'Ícone'], ['image', 'Imagem'], ['photo', 'Foto do perfil']];
 /** Serviço da conta (escolhido só ao criar: a sessão vive na partition dele) e o símbolo dele na barra. */
-const SERVICE_LABELS = { whatsapp: 'WhatsApp', telegram: 'Telegram', outlook: 'Outlook' };
-const SERVICE_ICONS = { whatsapp: 'whatsapp', telegram: 'telegram', gmail: 'mail', outlook: 'mail', imap: 'mail' };
+const SERVICE_LABELS = { whatsapp: 'WhatsApp', telegram: 'Telegram', outlook: 'Outlook', mail: 'E-mail' };
+const SERVICE_ICONS = { whatsapp: 'whatsapp', telegram: 'telegram', gmail: 'mail', outlook: 'mail', imap: 'mail', mail: 'mail' };
 const serviceLabel = (account) => SERVICE_LABELS[account && account.service] || 'WhatsApp';
+/** Estado da conexão de uma conta de e-mail ('online', 'auth', 'tls'…), vindo do main em `mailState`. */
+const mailStateOf = (account) => {
+  const value = account && account.mailState;
+  return typeof value === 'string' ? value : (value && value.state) || null;
+};
 
 /** Preenche um .avatar conforme o tipo escolhido (sem refazer o DOM quando nada mudou). */
 function paintAvatar(node, account) {
@@ -243,12 +248,23 @@ function updateAccountButton(button, account, index) {
   button.classList.toggle('muted', !!account.muted);
   button.classList.toggle('loading', !account.loaded);
   button.classList.toggle('ringing', !!account.ringing);
-  button.classList.toggle('warn-state', !!account.needsLink);
+  // E-mail: "!" com a senha recusada (needsLink) e também com o certificado do servidor trocado (a conexão para nos dois)
+  const kind = account.service || 'whatsapp';
+  const mailTls = kind === 'mail' && mailStateOf(account) === 'tls';
+  const warnOn = !!account.needsLink || mailTls;
+  button.classList.toggle('warn-state', warnOn);
   button.style.setProperty('--c', account.color);
   const parts = [];
   if (account.ringing) parts.push('Ligação recebida');
-  const warnText = (account.service || 'whatsapp') === 'whatsapp' ? 'Precisa vincular de novo (QR code)' : 'Precisa entrar de novo';
-  if (account.needsLink) parts.push(warnText);
+  const warnText =
+    kind === 'whatsapp'
+      ? 'Precisa vincular de novo (QR code)'
+      : kind === 'mail'
+        ? account.needsLink
+          ? 'O servidor recusou a senha — abra a conta e digite a senha de novo'
+          : 'O certificado do servidor mudou — confira em Editar conta'
+        : 'Precisa entrar de novo';
+  if (warnOn) parts.push(warnText);
   parts.push(`${account.name}${(account.service || 'whatsapp') !== 'whatsapp' ? ` · ${serviceLabel(account)}` : ''}${index < 9 ? ` (${shortcut(index + 1)})` : ''}`);
   button.title = `${parts.join(' · ')} · duplo clique ou botão direito: nome, cor, silenciar`;
   paintAvatar(button.querySelector('.avatar'), account);
@@ -257,7 +273,7 @@ function updateAccountButton(button, account, index) {
   badge.classList.toggle('dot', !account.unread && !!account.dot); // Outlook: há e-mail novo, sem número
   badge.textContent = account.unread ? (account.unread > 99 ? '99+' : String(account.unread)) : '';
   const warn = button.querySelector('.warn');
-  warn.hidden = !account.needsLink || !!account.unread;
+  warn.hidden = !warnOn || !!account.unread;
   warn.title = warnText;
   button.querySelector('.mute').hidden = !account.muted;
   button.querySelector('.call').hidden = !account.ringing;
@@ -348,7 +364,7 @@ function renderContent() {
   // Não reconstrói o formulário a cada atualização (perderia o que está sendo digitado); as configurações
   // só são reconstruídas quando algo que elas mostram muda (não a cada som ou mensagem), mantendo a rolagem.
   const isSettings = key === 'settings:';
-  const nextSettingsKey = isSettings ? JSON.stringify([(state.folders || []).map((f) => [f.id, f.icon, f.name]), state.accounts.map((a) => a.folder), state.settings, { ...state.update, percent: 0, since: 0 }, state.media, state.spellOptions, state.accounts.map((a) => [a.id, a.name, a.color, a.avatar, a.icon, (a.image || '').length, (a.photo || '').length, a.needsLink]), fileDialogTest, notificationTest]) : '';
+  const nextSettingsKey = isSettings ? JSON.stringify([(state.folders || []).map((f) => [f.id, f.icon, f.name]), state.accounts.map((a) => a.folder), state.settings, { ...state.update, percent: 0, since: 0 }, state.media, state.spellOptions, state.accounts.map((a) => [a.id, a.name, a.color, a.avatar, a.icon, (a.image || '').length, (a.photo || '').length, a.needsLink, a.mail ? a.mail.email : '']), state.mailStorage || null, fileDialogTest, notificationTest]) : '';
   if (key === contentKey && (!isSettings || nextSettingsKey === settingsKey)) {
     // Progresso do download muda só o texto: reconstruir o painel a cada evento perdia cliques e foco nas configurações
     const label = isSettings && state.update && state.update.status === 'downloading' ? $('.update-label') : null;
@@ -391,7 +407,8 @@ function renderContent() {
   if (state.platform === 'darwin') main.append(el('div', { class: 'drag-strip' }));
   if (modal && modal.type === 'account') {
     main.append(accountForm(modal.id));
-    const input = $('.input', main);
+    // O nome (primeiro campo) recebe o foco; a edição de uma conta de e-mail com a senha recusada vai direto para a senha
+    const input = $('[data-autofocus]', main) || $('.input', main);
     if (input) {
       input.focus();
       input.select();
@@ -530,14 +547,768 @@ function welcome() {
   return el('div', { class: 'panel welcome' }, [
     el('img', { class: 'welcome-logo', src: '../../assets/brand/vincii-v.png', alt: 'Vincii', draggable: false }),
     el('h1', { text: 'Palette' }),
-    el('p', { class: 'lead', text: 'Várias contas do WhatsApp, do Telegram e do Outlook num só lugar — mensagens, e-mails, notificações e chamadas de voz e vídeo.' }),
+    el('p', { class: 'lead', text: 'Várias contas do WhatsApp, do Telegram, do Outlook e de e-mail num só lugar — mensagens, e-mails, notificações e chamadas de voz e vídeo.' }),
     el('ol', { class: 'steps' }, [
-      el('li', { html: '<b>Adicione uma conta</b> de WhatsApp, Telegram ou Outlook e dê um nome e uma cor a ela (Suporte, Vendas, Pessoal…); dá para mudar depois.' }),
-      el('li', { html: 'No celular desse número: <b>WhatsApp › Dispositivos conectados › Conectar dispositivo</b>, ou <b>Telegram › Configurações › Dispositivos › Conectar dispositivo</b>, e escaneie o QR code.' }),
-      el('li', { html: 'Repita para cada número. Cada conta fica <b>isolada</b>, como se estivesse em outro computador.' }),
+      el('li', { html: '<b>Adicione uma conta</b> de WhatsApp, Telegram, Outlook ou <span class="nowrap">e-mail</span> (Gmail, Yahoo, UOL, Locaweb, KingHost…) e dê um nome e uma cor a ela (Suporte, Vendas, Pessoal…); dá para mudar depois.' }),
+      el('li', { html: 'No celular desse número: <b>WhatsApp › Dispositivos conectados › Conectar dispositivo</b>, ou <b>Telegram › Configurações › Dispositivos › Conectar dispositivo</b>, e escaneie o QR code. No e-mail, basta o endereço e a senha (Gmail, Yahoo e iCloud pedem uma <b>senha de app</b>).' }),
+      el('li', { html: 'Repita para cada número ou endereço. Cada conta fica <b>isolada</b>, como se estivesse em outro computador.' }),
     ]),
     el('button', { type: 'button', class: 'btn primary', text: 'Adicionar conta', onclick: () => openModal({ type: 'account' }) }),
   ]);
+}
+
+// ---------- conta de e-mail (IMAP/SMTP) no formulário de conta ----------
+
+const MAIL_PORTS = { imap: { tls: 993, starttls: 143 }, smtp: { tls: 465, starttls: 587 } };
+const MAIL_SECURITY = { tls: 'SSL/TLS', starttls: 'STARTTLS' };
+const MAIL_KINDS = { imap: 'recebimento (IMAP)', smtp: 'envio (SMTP)' };
+/** De onde veio a configuração encontrada pelo main (shell:mail-discover). */
+const MAIL_SOURCES = {
+  preset: 'configuração conhecida do Palette',
+  autoconfig: 'configuração publicada pelo provedor',
+  ispdb: 'banco de provedores da Mozilla',
+  srv: 'registros DNS do domínio',
+  mx: 'servidor de e-mail do domínio (MX)',
+  guess: 'palpite pelo nome do domínio — o teste confirma',
+};
+/** Endereço com o domínio em minúsculas (a parte local fica como foi digitada). */
+const normalizeEmail = (value) => {
+  const text = String(value || '').trim();
+  const at = text.lastIndexOf('@');
+  return at > 0 ? `${text.slice(0, at)}@${text.slice(at + 1).toLowerCase()}` : text;
+};
+const domainOf = (email) => {
+  const at = email.lastIndexOf('@');
+  return at > 0 ? email.slice(at + 1) : '';
+};
+const localOf = (email) => {
+  const at = email.lastIndexOf('@');
+  return at > 0 ? email.slice(0, at) : '';
+};
+/**
+ * Endereço com o domínio em punycode, como o main guarda (account.mail.email) e como a busca devolve o usuário:
+ * 'ana@exémplo.com.br' → 'ana@xn--exmplo-cva.com.br'. Domínio que a URL leria de outro jeito (/, ?, #, :…) fica como está.
+ */
+const asciiEmail = (email) => {
+  const domain = domainOf(email);
+  if (!domain || /[\s/?#\\:@%[\]]/.test(domain)) return email;
+  try {
+    return `${localOf(email)}@${new URL(`http://${domain}`).hostname}`;
+  } catch {
+    return email;
+  }
+};
+/** Conta de e-mail que já tem este endereço (sem diferenciar maiúsculas, como o main confere). */
+const mailAccountWith = (email) => {
+  const wanted = [asciiEmail(email).toLowerCase(), email.toLowerCase()];
+  return state.accounts.find((a) => a.service === 'mail' && a.mail && typeof a.mail.email === 'string' && wanted.includes(a.mail.email.toLowerCase())) || null;
+};
+/**
+ * Como a busca derivou o usuário do endereço pedido: 'email' (o endereço completo) ou 'local' (a parte antes do @).
+ * Outro valor (fixo no XML do provedor, por exemplo) não acompanha o endereço: null.
+ */
+const userFormat = (user, asked) => {
+  if (!user || !asked) return null;
+  if (user === asciiEmail(asked) || user === asked) return 'email';
+  if (user === localOf(asked)) return 'local';
+  return null;
+};
+const userFromFormat = (format, email) => (format === 'email' ? asciiEmail(email) : format === 'local' ? localOf(email) || null : null);
+const validEmail = (email) => email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+const validHost = (host) => /^[a-z0-9.-]{1,253}$/.test(host);
+const validPort = (port) => Number.isInteger(port) && port >= 1 && port <= 65535;
+const securityOf = (value) => (value === 'starttls' ? 'starttls' : 'tls');
+const serverText = (cfg) => `${cfg.host}:${cfg.port} (${MAIL_SECURITY[securityOf(cfg.security)]})`;
+const sameServer = (a, b) => !!b && a.host === String(b.host || '').toLowerCase() && a.port === Number(b.port) && a.security === securityOf(b.security) && a.user === String(b.user || '');
+const httpsUrl = (url) => (typeof url === 'string' && /^https:\/\/\S+$/i.test(url) ? url : null);
+const clip = (text, max = 300) => (text.length > max ? `${text.slice(0, max)}…` : text);
+const spinner = () => el('span', { class: 'spinner', 'aria-hidden': 'true' });
+
+/** Campos do certificado: subject/issuer vêm como texto ou como objeto { CN, O… }; datas em ISO ou no formato do OpenSSL. */
+const certName = (value) => {
+  if (!value) return '';
+  if (typeof value === 'object') return String(value.CN || value.O || Object.values(value).filter((v) => typeof v === 'string').join(', '));
+  return String(value);
+};
+const certDate = (value) => {
+  if (!value) return '?';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleDateString('pt-BR');
+};
+/** Impressão "AB:CD:…" em linhas de 8 bytes (quebra só entre bytes, fácil de conferir com o provedor). */
+const fingerprintLines = (value) => (String(value).match(/[0-9A-Fa-f]{2}(?::|$)/g) || [String(value)]).reduce((lines, byte, i) => (i % 8 ? lines.slice(0, -1).concat(lines[lines.length - 1] + byte) : lines.concat(byte)), []).join('\n');
+const certAltNames = (value) => (Array.isArray(value) ? value.join(', ') : String(value || '')).replace(/\b(DNS|IP Address):/g, '').trim();
+function certReason(cert) {
+  const reason = String(cert.reason || '');
+  if (cert.selfSigned || /SELF_SIGNED|self.?signed|autoassinado/i.test(reason)) return 'O certificado é autoassinado: não foi emitido por uma autoridade que o sistema conhece.';
+  if (/ALTNAME|hostname|host name|nome/i.test(reason)) return 'O certificado foi emitido para outro nome, não para este servidor.';
+  if (/ISSUER|LEAF|CHAIN|unknown|desconhecid/i.test(reason)) return 'O certificado foi emitido por uma autoridade que o sistema não conhece.';
+  return 'O sistema não reconhece o certificado deste servidor.';
+}
+
+/**
+ * Seções de e-mail do formulário de conta: conta nova (chip E-mail) ou edição de uma conta de e-mail. Os nós vivem enquanto
+ * o formulário existe — trocar de chip e voltar mantém o que foi digitado. Nada aqui fecha o formulário antes de o teste
+ * de conexão dar certo (hooks.finish é chamado só depois dele, ou sem teste quando a edição não mexe em servidor nem senha).
+ * A senha só existe nos campos e no pedido de teste/criação: nunca vai para log, estado ou `modal`.
+ */
+function createMailForm(existing, hooks) {
+  const editing = !!existing;
+  const prev = (existing && existing.mail) || null;
+  const accountState = editing ? (existing.needsLink ? 'auth' : mailStateOf(existing)) : null;
+  // Há senha de SMTP separada guardada (só o booleano, vindo do main): a caixa "Senha do SMTP diferente" já vem marcada
+  const hadSeparate = editing && !!(prev && prev.smtpSeparate);
+  // domain: domínio da última busca; asked: endereço para o qual ela foi feita; autoSnap: servidores como a busca os
+  // deixou (diferente = o usuário mexeu, a busca não sobrescreve); autoUser: usuário que a busca pôs em cada servidor e
+  // como ele sai do endereço ({ value, format }), para acompanhar o endereço corrigido depois; retryDiscovery: a busca
+  // não achou (pode ter sido a rede) e roda de novo para o mesmo domínio; duplicate: endereço do aviso de conta repetida na tela
+  const st = {
+    discovery: null,
+    domain: '',
+    asked: '',
+    discovering: null,
+    retryDiscovery: false,
+    seq: 0,
+    autoSnap: '',
+    autoUser: { imap: null, smtp: null },
+    lastEmail: '',
+    trusted: { imap: null, smtp: null },
+    busy: false,
+    duplicate: '',
+  };
+
+  const emailInput = el('input', { id: 'mail-email', class: 'input', type: 'email', maxlength: 254, placeholder: 'voce@exemplo.com.br', autocomplete: 'off', spellcheck: 'false', value: prev ? prev.email || '' : '', readonly: editing, title: editing ? 'O endereço não muda; para outro endereço, crie outra conta.' : null });
+  const passwordInput = el('input', {
+    id: 'mail-password',
+    class: 'input',
+    type: 'password',
+    maxlength: 1024,
+    autocomplete: 'new-password',
+    spellcheck: 'false',
+    placeholder: editing ? (accountState === 'auth' ? 'Digite a senha de novo' : 'Em branco: mantém a senha atual') : 'Senha da conta ou senha de app',
+    'data-autofocus': editing && (accountState === 'auth' || accountState === 'tls') ? '1' : null,
+  });
+  const smtpPasswordInput = el('input', { id: 'mail-smtp-password', class: 'input', type: 'password', maxlength: 1024, autocomplete: 'new-password', spellcheck: 'false', placeholder: 'Senha do servidor de envio' });
+  const reveal = el('button', { type: 'button', class: 'reveal', text: 'Mostrar', title: 'Mostrar ou ocultar a senha' });
+  reveal.addEventListener('click', () => {
+    const show = passwordInput.type === 'password';
+    passwordInput.type = smtpPasswordInput.type = show ? 'text' : 'password';
+    reveal.textContent = show ? 'Ocultar' : 'Mostrar';
+  });
+  const displayInput = el('input', { id: 'mail-display', class: 'input', type: 'text', maxlength: 100, placeholder: 'Ex.: Ana Souza', spellcheck: 'false', autocomplete: 'off', value: prev ? prev.displayName || '' : '' });
+  const initialDisplay = displayInput.value.trim();
+
+  // ---- servidores (configuração manual) ----
+  const makeServer = (kind) => {
+    const cfg = (prev && prev[kind]) || {};
+    const security = securityOf(cfg.security);
+    const host = el('input', { id: `mail-${kind}-host`, class: 'input', type: 'text', maxlength: 253, placeholder: `${kind}.exemplo.com.br`, spellcheck: 'false', autocomplete: 'off', value: cfg.host || '' });
+    const port = el('input', { id: `mail-${kind}-port`, class: 'input', type: 'text', inputmode: 'numeric', maxlength: 5, spellcheck: 'false', autocomplete: 'off', value: String(cfg.port || MAIL_PORTS[kind][security]) });
+    const sec = el('select', { id: `mail-${kind}-security`, class: 'input' }, Object.entries(MAIL_SECURITY).map(([value, label]) => el('option', { value, text: label })));
+    sec.value = security;
+    sec.addEventListener('change', () => {
+      // A porta padrão da outra segurança vira a desta (993 ↔ 143, 465 ↔ 587); uma porta própria fica
+      const other = sec.value === 'tls' ? 'starttls' : 'tls';
+      if (!port.value.trim() || Number(port.value) === MAIL_PORTS[kind][other]) port.value = String(MAIL_PORTS[kind][securityOf(sec.value)]);
+    });
+    const user = el('input', { id: `mail-${kind}-user`, class: 'input', type: 'text', maxlength: 254, placeholder: 'Automático (o endereço de e-mail)', spellcheck: 'false', autocomplete: 'off', value: cfg.user || '' });
+    return { host, port, sec, user };
+  };
+  const servers = { imap: makeServer('imap'), smtp: makeServer('smtp') };
+  const readServer = (kind) => {
+    const s = servers[kind];
+    const port = s.port.value.trim();
+    return { host: s.host.value.trim().toLowerCase(), port: /^\d{1,5}$/.test(port) ? Number(port) : NaN, security: securityOf(s.sec.value), user: s.user.value.trim() };
+  };
+  const snapshot = () => JSON.stringify([readServer('imap'), readServer('smtp')]);
+  const fillServer = (kind, cfg = {}) => {
+    const s = servers[kind];
+    s.sec.value = securityOf(cfg.security);
+    s.host.value = String(cfg.host || '');
+    s.port.value = String(cfg.port || MAIL_PORTS[kind][s.sec.value]);
+    s.user.value = String(cfg.user || '');
+  };
+  st.autoSnap = snapshot();
+
+  const serverGroup = (kind, title) => {
+    const s = servers[kind];
+    return el('div', { class: 'server-group' }, [
+      el('h4', { text: title }),
+      el('div', { class: 'server-row' }, [
+        el('label', { class: 'field' }, [el('span', { text: 'Servidor' }), s.host]),
+        el('label', { class: 'field' }, [el('span', { text: 'Porta' }), s.port]),
+        el('label', { class: 'field' }, [el('span', { text: 'Segurança' }), s.sec]),
+      ]),
+      el('label', { class: 'field' }, [el('span', { text: 'Usuário' }), s.user]),
+    ]);
+  };
+  // Editando: a caixa começa como a conta está (desmarcar e salvar com a senha faz o SMTP usar a senha da conta)
+  const smtpDifferent = el('input', { type: 'checkbox', id: 'mail-smtp-different', checked: hadSeparate });
+  const smtpPasswordField = el('label', { class: 'field', hidden: !hadSeparate }, [el('span', { text: hadSeparate ? 'Senha do SMTP (em branco: mantém a atual)' : 'Senha do SMTP' }), smtpPasswordInput]);
+  smtpDifferent.addEventListener('change', () => {
+    smtpPasswordField.hidden = !smtpDifferent.checked;
+    if (smtpDifferent.checked) smtpPasswordInput.focus();
+  });
+  const manualBox = el('div', { class: 'mail-manual', hidden: true }, [
+    serverGroup('imap', 'Recebimento (IMAP)'),
+    serverGroup('smtp', 'Envio (SMTP)'),
+    el('label', { class: 'check' }, [smtpDifferent, el('span', { text: 'Senha do SMTP diferente da senha da conta' })]),
+    smtpPasswordField,
+    el('p', { class: 'hint small', text: 'Só conexões cifradas: SSL/TLS (portas 993 e 465) ou STARTTLS (143 e 587). Usuário em branco: o Palette tenta o endereço completo e depois a parte antes do @.' }),
+  ]);
+  // Só abre (o smoke e quem clica duas vezes não fecham sem querer o que já foi preenchido)
+  const manualBtn = el('button', { id: 'mail-manual', type: 'button', class: 'link-btn', text: editing ? 'Alterar servidores (IMAP e SMTP)…' : 'Configuração manual…' });
+  const openManual = (focus) => {
+    manualBox.hidden = false;
+    manualBtn.hidden = true;
+    if (focus) servers.imap.host.focus();
+  };
+  manualBtn.addEventListener('click', () => openManual(true));
+  // Editando conta com senha de SMTP própria: a caixa já vem marcada e o campo da senha do SMTP fica dentro da
+  // configuração manual — ela já abre, para o campo estar à vista sem procurar. Conta nova não muda (hadSeparate é falso)
+  if (hadSeparate) openManual(false);
+
+  // ---- configuração encontrada (ou estado da conta, na edição) ----
+  const confirmInput = el('input', { type: 'checkbox', id: 'mail-confirm-host' });
+  const confirmRow = el('label', { class: 'check' }, [confirmInput, el('span', { text: 'Confirmo: são os servidores do meu provedor' })]);
+  const info = el('div', { class: 'mail-discovery', hidden: true });
+  const found = () => !!(st.discovery && st.discovery.ok && st.discovery.imap && st.discovery.smtp);
+  const providerOf = () => (found() && st.discovery.provider && typeof st.discovery.provider === 'object' ? st.discovery.provider : null);
+  /** Os servidores em uso são os que a busca sugeriu (para o aviso de host de fora e o provedor guardado na conta). */
+  const usingDiscovered = () =>
+    found() && st.domain === domainOf(normalizeEmail(emailInput.value)) && (readServer('imap').host === String(st.discovery.imap.host).toLowerCase() || readServer('smtp').host === String(st.discovery.smtp.host).toLowerCase());
+  const outsideHosts = () => {
+    const hosts = [...new Set([st.discovery.imap.host, st.discovery.smtp.host].map((h) => String(h || '').toLowerCase()))];
+    const outside = hosts.filter((h) => h !== st.domain && !h.endsWith(`.${st.domain}`));
+    return outside.length ? outside : hosts;
+  };
+  const linkButton = (text, url) => el('button', { type: 'button', class: 'link-btn', text, onclick: () => api.openExternal(url) });
+  const useOutlookButton = (id = null) => el('button', { type: 'button', id, class: 'btn primary small', text: 'Usar Outlook', onclick: () => hooks.useOutlook() });
+
+  const renderInfo = () => {
+    const parts = [];
+    let tone = '';
+    if (editing) {
+      if (accountState === 'auth') {
+        tone = 'caution';
+        parts.push(el('b', { text: 'O servidor recusou a senha' }), el('span', { text: 'Digite a senha de novo e salve: o Palette testa a conexão antes de guardar.' }));
+      } else if (accountState === 'tls') {
+        tone = 'caution';
+        parts.push(el('b', { text: 'O certificado do servidor mudou' }), el('span', { text: 'Digite a senha e salve: o Palette mostra o certificado novo para você conferir antes de confiar nele.' }));
+      }
+      if (prev && prev.imap && prev.smtp && prev.imap.host && prev.smtp.host) {
+        const pinned = prev.pinned && (prev.pinned.imap || prev.pinned.smtp) ? ' · certificado próprio confiado' : '';
+        parts.push(el('span', { class: 'mail-servers', text: `Entrada ${serverText(prev.imap)} · Envio ${serverText(prev.smtp)}${pinned}` }));
+      }
+    } else if (st.domain && st.discovering) {
+      parts.push(el('span', { class: 'mail-pending' }, [spinner(), el('span', { text: `Procurando a configuração de ${st.domain}…` })]));
+    } else if (st.discovery && st.discovery.microsoft) {
+      tone = 'caution';
+      parts.push(
+        el('b', { text: 'Conta da Microsoft' }),
+        el('span', { text: 'Contas da Microsoft não aceitam senha em apps de e-mail. Use o serviço Outlook.' }),
+        el('div', { class: 'actions start' }, [useOutlookButton('mail-use-outlook')]),
+      );
+    } else if (found()) {
+      const d = st.discovery;
+      const provider = providerOf();
+      const source = MAIL_SOURCES[d.source] || '';
+      const appUrl = provider && httpsUrl(provider.appPasswordUrl);
+      parts.push(el('div', { class: 'mail-found' }, [el('b', { text: (provider && provider.name) || 'Servidores encontrados' }), source ? el('span', { class: 'mail-source', text: ` · ${source}` }) : null]));
+      if (provider && provider.hint) parts.push(el('span', { text: String(provider.hint) }));
+      else if (appUrl) parts.push(el('span', { text: 'Use uma senha de app: a senha normal da conta não funciona em apps de e-mail.' }));
+      if (appUrl) parts.push(linkButton('Criar senha de app ↗', appUrl));
+      if (d.confirmHost) {
+        tone = 'caution';
+        parts.push(el('span', { text: `Os servidores sugeridos ficam fora do seu domínio: ${outsideHosts().join(', ')}. Confirme se são do seu provedor.` }));
+        confirmRow.hidden = false;
+        parts.push(confirmRow);
+      }
+      parts.push(el('span', { class: 'mail-servers', text: `Entrada ${serverText(d.imap)} · Envio ${serverText(d.smtp)}` }));
+      // O usuário já tinha posto outros servidores à mão: a busca não sobrescreve, mas oferece
+      const same = ['imap', 'smtp'].every((kind) => {
+        const cur = readServer(kind);
+        return cur.host === String(d[kind].host || '').toLowerCase() && cur.port === Number(d[kind].port) && cur.security === securityOf(d[kind].security);
+      });
+      if (!same) {
+        parts.push(
+          el('button', {
+            type: 'button',
+            class: 'link-btn',
+            text: 'Usar estes servidores',
+            onclick: () => {
+              fillDiscovered(d);
+              st.autoSnap = snapshot();
+              renderInfo();
+            },
+          }),
+        );
+      }
+    } else if (st.discovery) {
+      // Sem resposta a tempo (ou sem rede) não quer dizer que o domínio não tem configuração: dá para procurar de novo
+      const offline = !!(st.discovery.timeout || st.discovery.offline) || navigator.onLine === false;
+      parts.push(
+        el('span', {
+          text: offline
+            ? `Sem conexão para procurar a configuração de ${st.domain} — tente de novo, ou preencha os servidores abaixo (o seu provedor informa).`
+            : `Não achamos a configuração de ${st.domain}. Preencha os servidores abaixo (o seu provedor informa).`,
+        }),
+      );
+      if (st.retryDiscovery) {
+        parts.push(
+          el('button', {
+            id: 'mail-discover-again',
+            type: 'button',
+            class: 'link-btn',
+            text: 'Procurar de novo',
+            onclick: () => {
+              const email = normalizeEmail(emailInput.value);
+              if (st.busy || !validEmail(email) || domainOf(email) !== st.domain) return;
+              clearFeedback();
+              discover(email, true);
+            },
+          }),
+        );
+      }
+    }
+    info.className = `mail-discovery${tone ? ` ${tone}` : ''}`;
+    info.hidden = !parts.length;
+    // "Confirmo" fica sempre no DOM (escondido quando não é preciso): quem procura #mail-confirm-host sempre o acha
+    if (!parts.includes(confirmRow)) {
+      confirmRow.hidden = true;
+      parts.push(confirmRow);
+    }
+    info.replaceChildren(...parts);
+  };
+
+  /**
+   * Usuário que a busca pôs no servidor acompanha o endereço atual: o endereço completo ou a parte antes do @ do endereço
+   * digitado agora, não do que estava no campo quando a busca começou (UOL, BOL e iCloud entram com a parte local —
+   * "ana" no lugar de "anas" tentaria a caixa de outra pessoa). Usuário que a pessoa trocou à mão fica.
+   */
+  const followEmail = (email) => {
+    for (const kind of ['imap', 'smtp']) {
+      const auto = st.autoUser[kind];
+      const user = servers[kind].user;
+      if (!auto || user.value.trim() !== auto.value) continue;
+      const next = userFromFormat(auto.format, email);
+      if (!next) continue;
+      user.value = next;
+      st.autoUser[kind] = { value: next, format: auto.format };
+    }
+  };
+  /** Servidores da busca nos campos; cada usuário guarda como saiu do endereço pedido e já segue o endereço atual. */
+  const fillDiscovered = (d) => {
+    for (const kind of ['imap', 'smtp']) {
+      fillServer(kind, d[kind]);
+      const value = servers[kind].user.value.trim();
+      const format = userFormat(value, st.asked);
+      st.autoUser[kind] = format ? { value, format } : null;
+    }
+    const now = normalizeEmail(emailInput.value);
+    if (validEmail(now)) followEmail(now);
+  };
+
+  /**
+   * Procura os servidores do domínio (uma vez por domínio; a mesma promessa para quem chegar enquanto procura). Busca que
+   * não achou (sem rede, demorou) roda de novo para o mesmo domínio — ao sair do campo e no Adicionar só com os servidores
+   * ainda como a busca deixou; `force` ("Procurar de novo") mesmo com servidores digitados, que ela não sobrescreve.
+   */
+  const discover = (email, force = false) => {
+    const domain = domainOf(email);
+    if (!domain) return Promise.resolve();
+    if (domain === st.domain && !(st.retryDiscovery && (force || snapshot() === st.autoSnap))) return st.discovering || Promise.resolve();
+    const mine = ++st.seq;
+    st.domain = domain;
+    st.discovery = null;
+    st.retryDiscovery = false;
+    confirmInput.checked = false;
+    // Sempre assíncrono (mesmo se a ponte faltar e lançar na hora): st.discovering é posto antes de a busca terminar
+    const run = Promise.resolve()
+      .then(() => api.mailDiscover(email))
+      .catch(() => null)
+      .then((result) => {
+        if (mine !== st.seq) return; // outro domínio digitado enquanto procurava: vale a busca nova
+        st.discovering = null;
+        st.discovery = result && typeof result === 'object' ? result : { ok: false };
+        st.asked = email;
+        // Não achou (fora a Microsoft e o endereço que o main recusa): pode ter sido a rede, então não fica guardado
+        st.retryDiscovery = !found() && !st.discovery.microsoft && !st.discovery.invalid;
+        const untouched = snapshot() === st.autoSnap;
+        if (found()) {
+          if (untouched) {
+            fillDiscovered(st.discovery); // endereço corrigido enquanto procurava: os usuários já seguem o atual
+            st.autoSnap = snapshot();
+          }
+        } else {
+          // Microsoft ou não achou: servidores de um domínio anterior não ficam nos campos
+          if (untouched) {
+            fillServer('imap');
+            fillServer('smtp');
+            st.autoUser = { imap: null, smtp: null };
+            st.autoSnap = snapshot();
+          }
+          if (!st.discovery.microsoft) openManual(false);
+        }
+        renderInfo();
+      });
+    st.discovering = run;
+    renderInfo();
+    return run;
+  };
+  const forgetDiscovery = () => {
+    st.seq++;
+    st.domain = '';
+    st.discovery = null;
+    st.discovering = null;
+    st.retryDiscovery = false;
+    renderInfo();
+  };
+  /**
+   * Endereço mudou: usuários postos pela busca seguem o formato dela (endereço completo ou parte local); um usuário igual
+   * ao endereço anterior inteiro (digitado assim) acompanha como antes. Comparação também em punycode (domínio IDN).
+   */
+  const syncUsers = (email) => {
+    const untouched = snapshot() === st.autoSnap;
+    followEmail(email);
+    if (st.lastEmail && st.lastEmail !== email) {
+      const before = asciiEmail(st.lastEmail);
+      for (const kind of ['imap', 'smtp']) {
+        const user = servers[kind].user;
+        const current = user.value.trim();
+        const auto = st.autoUser[kind];
+        if (!current || (auto && current === auto.value)) continue;
+        if (current === st.lastEmail) user.value = email;
+        else if (current === before) user.value = asciiEmail(email);
+      }
+    }
+    st.lastEmail = email;
+    if (untouched) st.autoSnap = snapshot();
+  };
+  if (!editing) {
+    emailInput.addEventListener('input', () => {
+      hooks.onEmail();
+      // Outro domínio: o que foi encontrado (e o erro ou certificado mostrado) era do anterior; a busca nova roda ao sair
+      // do campo ou ao enviar
+      if (st.domain && domainOf(normalizeEmail(emailInput.value)) !== st.domain) {
+        forgetDiscovery();
+        clearFeedback();
+      } else if (st.duplicate && normalizeEmail(emailInput.value) !== st.duplicate) clearFeedback(); // o aviso de endereço repetido era do endereço anterior
+    });
+    emailInput.addEventListener('blur', () => {
+      const email = normalizeEmail(emailInput.value);
+      if (st.busy || !validEmail(email)) return;
+      if (emailInput.value !== email) emailInput.value = email; // domínio em minúsculas, como será guardado
+      syncUsers(email);
+      // Endereço que já está no Palette: avisa já (sem tirar o foco de onde a pessoa foi) e nem procura os servidores.
+      // O aviso já na tela para este endereço não é refeito: o clique em "Abrir a conta" tira o foco daqui, e refazer o
+      // botão entre o mousedown e o mouseup perderia o clique
+      const existingAccount = mailAccountWith(email);
+      if (existingAccount) return st.duplicate === email && !errorBox.hidden ? undefined : showDuplicate(existingAccount.id, true, email);
+      discover(email);
+    });
+  }
+
+  const fields = el('fieldset', { class: 'mail-fields' }, [
+    el('label', { class: 'field' }, [el('span', { text: 'Endereço de e-mail' }), emailInput]),
+    el('label', { class: 'field' }, [el('span', { text: editing ? 'Senha (em branco: mantém a atual)' : 'Senha' }), el('div', { class: 'input-wrap' }, [passwordInput, reveal])]),
+    info,
+    el('label', { class: 'field' }, [el('span', { text: 'Nome do remetente (opcional)' }), displayInput]),
+    manualBtn,
+    manualBox,
+  ]);
+  renderInfo();
+
+  // ---- teste, erros e cartão do certificado (perto dos botões) ----
+  const status = el('p', { class: 'mail-status', hidden: true, 'aria-live': 'polite' });
+  const errorBox = el('div', { class: 'mail-error', hidden: true, role: 'alert' });
+  const certCard = el('div', { class: 'mail-cert', hidden: true });
+  const feedback = el('div', { class: 'mail-feedback' }, [certCard, errorBox, status]);
+  // Mostra o nó rolando o mínimo; para o resultado do teste, os botões logo abaixo também ficam à vista
+  const bringIntoView = (node) => requestAnimationFrame(() => node && node.isConnected && node.scrollIntoView({ block: 'nearest' }));
+  const showFeedback = () => bringIntoView(feedback.nextElementSibling || feedback);
+  const clearFeedback = () => {
+    errorBox.hidden = certCard.hidden = true;
+    errorBox.replaceChildren();
+    certCard.replaceChildren();
+    st.duplicate = '';
+  };
+  /**
+   * Um só .mail-error: logo abaixo do campo com problema (que recebe o foco) ou, sem campo, acima dos botões. `quiet`:
+   * o erro fica junto do campo, mas o foco não volta para ele (aviso ao sair do campo).
+   */
+  const showError = (title, detail = null, actions = [], focus = null, quiet = false) => {
+    certCard.hidden = true;
+    certCard.replaceChildren();
+    st.duplicate = '';
+    errorBox.replaceChildren(...[el('b', { text: title }), detail ? el('small', { text: detail }) : null, actions.length ? el('div', { class: 'actions start' }, actions) : null].filter(Boolean));
+    // Servidor/porta ficam numa grade de 3 colunas: o erro vai abaixo da linha inteira, não dentro dela
+    const anchor = !focus ? null : focus === confirmInput ? info : focus.closest('.server-row') || focus.closest('label.field, label.check');
+    if (anchor) anchor.after(errorBox);
+    else certCard.after(errorBox);
+    errorBox.hidden = false;
+    if (focus && !quiet) focus.focus();
+    if (anchor) bringIntoView(errorBox);
+    else showFeedback();
+  };
+  /**
+   * O endereço já é de uma conta do Palette: duas contas iguais notificariam cada e-mail duas vezes e contariam as não
+   * lidas em dobro. Nada é testado nem criado; "Abrir a conta" fecha o formulário e mostra a que já existe.
+   */
+  const showDuplicate = (existingId, quiet = false, email = normalizeEmail(emailInput.value)) => {
+    const open = typeof existingId === 'string' && existingId ? [el('button', { id: 'mail-open-existing', type: 'button', class: 'btn primary small', text: 'Abrir a conta', onclick: () => hooks.openAccount(existingId) })] : [];
+    showError('Este e-mail já está no Palette.', 'Para mudar a senha ou os servidores, edite a conta que já existe (botão direito no ícone dela).', open, emailInput, quiet);
+    st.duplicate = email; // o endereço do aviso na tela
+  };
+  const setBusy = (text) => {
+    st.busy = !!text;
+    fields.disabled = st.busy;
+    hooks.setLocked(st.busy);
+    status.replaceChildren(...(text ? [spinner(), el('span', { text })] : []));
+    status.hidden = !text;
+    if (text) showFeedback();
+  };
+  const pinFor = (kind, cfg) => {
+    const trusted = st.trusted[kind];
+    return trusted && trusted.host === cfg.host && trusted.port === cfg.port ? trusted.pin : null;
+  };
+
+  const showCert = (items, cfgs) => {
+    errorBox.hidden = true;
+    errorBox.replaceChildren();
+    // O mesmo certificado nos dois servidores (o comum na hospedagem): um bloco só
+    const groups = [];
+    for (const { kind, error } of items) {
+      const cert = error.detail;
+      const same = groups.find((g) => g.cert.fingerprint256 === cert.fingerprint256);
+      if (same) same.kinds.push(kind);
+      else groups.push({ cert, kinds: [kind] });
+    }
+    const changed = items.some(({ error }) => error.code === 'tls-pin');
+    const hadPin = editing && prev && prev.pinned && items.some(({ kind }) => prev.pinned[kind] && prev[kind] && String(prev[kind].host || '').toLowerCase() === cfgs[kind].host);
+    const trust = el('button', { id: 'mail-trust', type: 'button', class: 'btn primary small', text: groups.length > 1 ? 'Confiar nestes certificados' : 'Confiar neste certificado' });
+    trust.addEventListener('click', () => {
+      if (st.busy) return;
+      for (const { kind, error } of items) st.trusted[kind] = { host: cfgs[kind].host, port: cfgs[kind].port, pin: { fingerprint256: error.detail.fingerprint256, pem: error.detail.pem } };
+      submit(); // testa de novo, agora com o certificado fixado
+    });
+    const row = (label, value, cls) => [el('dt', { text: label }), el('dd', { class: cls || null, text: value })];
+    const nodes = [
+      el('div', { class: 'cert-head' }, [el('span', { class: 'cert-icon', html: ACCOUNT_ICONS.shield[1] }), el('b', { text: changed ? 'O certificado do servidor mudou' : 'Certificado não confiável' })]),
+      el('p', {
+        text: changed
+          ? 'Ele é diferente do que você confiou antes. Só confie no novo se o seu provedor confirmou a troca.'
+          : `${certReason(groups[0].cert)} Só confie se você sabe que este é o servidor do seu provedor — na dúvida, confira a impressão SHA-256 com ele.`,
+      }),
+      hadPin ? el('p', { class: 'small', text: 'Você já tinha confiado num certificado deste servidor: confira se a impressão é a mesma.' }) : null,
+      ...groups.map(({ cert, kinds }) => {
+        const subject = certName(cert.subject);
+        const alt = certAltNames(cert.altNames);
+        const issuer = certName(cert.issuer);
+        return el('dl', {}, [
+          ...row(kinds.length > 1 ? 'Servidores' : 'Servidor', kinds.map((k) => `${cfgs[k].host}:${cfgs[k].port} (${k.toUpperCase()})`).join(' e ')),
+          ...row('Emitido para', clip(alt && alt !== subject ? `${subject || '?'} (${alt})` : subject || alt || '?')),
+          ...row('Emissor', clip(`${issuer || '?'}${cert.selfSigned ? ' (o próprio servidor)' : ''}`)),
+          ...row('Validade', `${certDate(cert.validFrom)} a ${certDate(cert.validTo)}`),
+          ...row('SHA-256', fingerprintLines(cert.fingerprint256), 'fp'),
+        ]);
+      }),
+      el('div', { class: 'actions start' }, [trust]),
+    ];
+    certCard.replaceChildren(...nodes.filter(Boolean)); // replaceChildren escreveria "null" no lugar de um item ausente
+    certCard.hidden = false;
+    showFeedback();
+  };
+
+  /** Mensagem por código de erro do teste (§2 do contrato); o texto do motor entra como detalhe quando ajuda. */
+  const showFailure = (result, cfgs) => {
+    const failures = [];
+    if (!result || !result.imap || !result.smtp) failures.push({ kind: null, error: (result && result.error) || { code: 'unknown' } });
+    else for (const kind of ['imap', 'smtp']) if (!result[kind].ok) failures.push({ kind, error: result[kind].error || { code: 'unknown' } });
+    const untrusted = failures.filter(
+      ({ kind, error }) => kind && (error.code === 'tls-untrusted' || error.code === 'tls-pin') && error.detail && typeof error.detail.fingerprint256 === 'string' && typeof error.detail.pem === 'string',
+    );
+    if (untrusted.length) return showCert(untrusted, cfgs);
+    const { kind, error } = failures[0];
+    const cfg = cfgs[kind || 'imap'];
+    const message = typeof error.message === 'string' ? clip(error.message.trim(), 200) : '';
+    switch (error.code) {
+      case 'auth': {
+        if (kind === 'smtp') {
+          openManual(false);
+          // Caixa já marcada (inclusive a senha de SMTP guardada, testada com a caixa marcada e o campo em branco): a
+          // senha do SMTP é que foi recusada — ou ela virou a mesma da conta
+          if (smtpDifferent.checked) {
+            return showError(
+              'O servidor de envio (SMTP) recusou o usuário ou a senha.',
+              'O recebimento funcionou. Confira a senha do SMTP — ou desmarque “Senha do SMTP diferente” se o envio agora usa a mesma senha da conta.',
+              [],
+              smtpPasswordInput,
+            );
+          }
+          return showError('O servidor de envio (SMTP) recusou o usuário ou a senha.', 'O recebimento funcionou. Se a senha do SMTP for outra, marque “Senha do SMTP diferente” na configuração manual.', [], smtpDifferent);
+        }
+        // O provedor que pede senha de app já está explicado (com o link) na caixa logo abaixo da senha
+        const provider = !editing && usingDiscovered() ? providerOf() : null;
+        const appUrl = provider && httpsUrl(provider.appPasswordUrl);
+        return showError(
+          'Usuário ou senha recusados.',
+          appUrl
+            ? `${provider.name || 'Este provedor'} pede uma senha de app, não a senha normal da conta — o link para criar está logo abaixo.`
+            : 'Confira a senha. Se a conta tem verificação em duas etapas, crie uma senha de app no site do provedor.',
+          [],
+          passwordInput,
+        );
+      }
+      case 'connect':
+        openManual(false);
+        return showError(`Não foi possível conectar a ${cfg.host}:${cfg.port}.`, [message, 'Confira o servidor, a porta e a segurança.'].filter(Boolean).join(' '), [], servers[kind || 'imap'].host);
+      case 'tls-expired': {
+        const cert = error.detail || {};
+        return showError(`O certificado de ${cfg.host} venceu${cert.validTo ? ` em ${certDate(cert.validTo)}` : ''}.`, 'O Palette não se conecta a servidor com certificado vencido. Avise o seu provedor.');
+      }
+      case 'tls-untrusted':
+      case 'tls-pin':
+        return showError(`O certificado de ${cfg.host} não é confiável.`, message || null);
+      case 'protocol':
+        return showError(`O servidor de ${kind ? MAIL_KINDS[kind] : 'e-mail'} respondeu algo inesperado.`, message || 'Confira a porta e a segurança.');
+      case 'canceled':
+        return showError('O teste demorou demais.', 'Confira a conexão com a internet e os servidores, e tente de novo.');
+      case 'offline':
+        return showError('Sem conexão com a internet.', 'Conecte-se e tente de novo.');
+      default:
+        return showError(message || 'Não foi possível testar a conta.', kind ? `Falha no ${MAIL_KINDS[kind]}.` : null);
+    }
+  };
+
+  async function submit() {
+    if (st.busy) return;
+    clearFeedback();
+    const email = editing ? (prev && prev.email) || normalizeEmail(emailInput.value) : normalizeEmail(emailInput.value);
+    if (!editing) emailInput.value = email;
+    if (!validEmail(email)) return showError('Digite um endereço de e-mail válido.', 'Exemplo: voce@exemplo.com.br', [], emailInput);
+    if (!editing) {
+      // Endereço que já está no Palette: nem testa (o main também recusa, caso a lista aqui esteja atrasada)
+      const existingAccount = mailAccountWith(email);
+      if (existingAccount) return showDuplicate(existingAccount.id);
+    }
+    const password = passwordInput.value; // sem trim: espaço pode fazer parte da senha
+    const smtpPassword = smtpDifferent.checked ? smtpPasswordInput.value : '';
+    // Editando, caixa desmarcada: o SMTP usa a senha da conta (a separada guardada cai). Vai junto da senha, no teste e
+    // no salvar, para o main testar e guardar a mesma coisa; caixa marcada e campo em branco = mantém a guardada
+    const smtpSame = editing && !smtpDifferent.checked;
+    const dropSeparate = hadSeparate && smtpSame; // a conta tinha senha de SMTP própria e a caixa foi desmarcada
+    if (!editing && !password) return showError('Digite a senha da conta.', null, [], passwordInput);
+    // Caixa marcada sem senha de SMTP guardada para manter: precisa da senha
+    if (smtpDifferent.checked && !smtpPassword && !hadSeparate) {
+      openManual(false);
+      return showError('Digite a senha do SMTP.', 'Ou desmarque “Senha do SMTP diferente”.', [], smtpPasswordInput);
+    }
+
+    if (!editing) {
+      syncUsers(email);
+      // Servidores não escolhidos à mão: usa a busca (inclusive quando se envia sem sair do campo do endereço; e de
+      // novo quando a anterior não achou nada — pode ter sido a rede)
+      if (snapshot() === st.autoSnap && (st.domain !== domainOf(email) || st.discovering || st.retryDiscovery)) {
+        setBusy('Procurando a configuração do servidor…');
+        await discover(email);
+        setBusy(null);
+        if (!hooks.alive()) return;
+      }
+      if (st.discovery && st.discovery.microsoft && st.domain === domainOf(email) && snapshot() === st.autoSnap) {
+        return showError('Contas da Microsoft não aceitam senha em apps de e-mail.', 'Use o serviço Outlook: ele entra com a sua conta Microsoft, pessoal ou do trabalho.', [useOutlookButton()]);
+      }
+    }
+
+    const imap = readServer('imap');
+    const smtp = readServer('smtp');
+    for (const [kind, cfg] of [['imap', imap], ['smtp', smtp]]) {
+      const s = servers[kind];
+      const what = MAIL_KINDS[kind];
+      if (!cfg.host) {
+        openManual(false);
+        const notFound = !editing && st.discovery && !found() && !st.discovery.microsoft;
+        const offline = notFound && (!!(st.discovery.timeout || st.discovery.offline) || navigator.onLine === false);
+        return showError(
+          `Preencha o servidor de ${what}.`,
+          offline
+            ? 'Sem conexão para procurar a configuração automática: confira a internet e clique em Adicionar de novo, ou preencha os servidores (o seu provedor informa).'
+            : notFound
+              ? 'Não achamos a configuração automática deste domínio; o seu provedor informa os servidores.'
+              : null,
+          [],
+          s.host,
+        );
+      }
+      if (!validHost(cfg.host)) {
+        openManual(false);
+        return showError(`Servidor de ${what} inválido.`, 'Use só o nome do servidor, sem “https://” nem espaços (ex.: imap.exemplo.com.br).', [], s.host);
+      }
+      if (!validPort(cfg.port)) {
+        openManual(false);
+        return showError(`Porta de ${what} inválida.`, 'Um número de 1 a 65535 (normalmente 993 ou 143 no IMAP, 465 ou 587 no SMTP).', [], s.port);
+      }
+    }
+    if (!editing && st.discovery && st.discovery.confirmHost && usingDiscovered() && !confirmInput.checked) {
+      return showError('Confirme os servidores sugeridos.', `Eles ficam fora do domínio do seu e-mail (${outsideHosts().join(', ')}). Marque “Confirmo” se são mesmo do seu provedor.`, [], confirmInput);
+    }
+
+    const displayName = displayInput.value.trim();
+    const displayChanged = displayName !== initialDisplay;
+    if (editing) {
+      const serversChanged = !sameServer(imap, prev && prev.imap) || !sameServer(smtp, prev && prev.smtp);
+      // Só nome, cor, pasta ou remetente mudaram: salva sem testar (senha e servidores ficam como estão)
+      if (!serversChanged && !password && !smtpPassword && !dropSeparate) return hooks.finish(displayChanged ? { mail: { displayName } } : {});
+      if (!password) {
+        const title = serversChanged
+          ? 'Digite a senha para testar os servidores novos.'
+          : dropSeparate
+            ? 'Digite a senha da conta para usá-la também no envio.'
+            : 'Digite também a senha da conta.';
+        return showError(title, 'O Palette testa a conexão antes de guardar a mudança.', [], passwordInput);
+      }
+    }
+
+    const pins = { imap: pinFor('imap', imap), smtp: pinFor('smtp', smtp) };
+    const provider = editing ? (prev && prev.provider) || null : usingDiscovered() && providerOf() && typeof providerOf().id === 'string' ? providerOf().id : null;
+    const config = { email, displayName, signature: editing ? (prev && prev.signature) || '' : '', imap: { ...imap }, smtp: { ...smtp }, provider };
+    // O mesmo pedido de senha vai ao teste e ao salvar: o que o main testa é o que ele guarda
+    const secret = { password, ...(smtpPassword ? { smtpPassword } : {}), ...(smtpSame ? { smtpSame: true } : {}) };
+    setBusy('Testando conexão…');
+    let result = null;
+    try {
+      // Editando: o id deixa o main reaproveitar o certificado já confiado da conta (mesmo servidor) e a senha de SMTP
+      // separada guardada (caixa marcada, campo em branco) no teste
+      result = await api.mailTest({ mail: { ...config, pins }, ...secret, pins, ...(editing ? { id: existing.id } : {}) });
+    } catch {
+      result = null;
+    }
+    setBusy(null);
+    if (!hooks.alive()) return; // formulário fechado durante o teste: nada é criado nem salvo
+    // O main achou o endereço numa conta que esta lista ainda não tinha (barra atrasada): o mesmo aviso
+    if (!editing && result && result.duplicate === true) return showDuplicate(typeof result.existingId === 'string' ? result.existingId : null);
+    if (!(result && result.imap && result.imap.ok && result.smtp && result.smtp.ok)) return showFailure(result, { imap, smtp });
+    // Usuário que funcionou (com o campo vazio o main tenta o endereço completo e depois a parte local)
+    for (const [kind, cfg] of [['imap', imap], ['smtp', smtp]]) {
+      const worked = result.user && typeof result.user[kind] === 'string' ? result.user[kind].trim() : '';
+      cfg.user = worked || cfg.user || email;
+      servers[kind].user.value = cfg.user;
+    }
+    const mail = editing ? { imap, smtp, pins, ...(displayChanged ? { displayName } : {}) } : { email, displayName, signature: '', imap, smtp, pins, provider };
+    return hooks.finish({ mail, ...secret });
+  }
+
+  return {
+    fields,
+    feedback,
+    submit,
+    busy: () => st.busy,
+    /** Endereço digitado (ou o da conta, na edição): nome da conta quando o campo Nome fica vazio. */
+    email: () => (editing ? (prev && prev.email) || '' : normalizeEmail(emailInput.value)),
+    focus: () => {
+      if (!editing && !emailInput.value) emailInput.focus();
+    },
+  };
 }
 
 function accountForm(id) {
@@ -553,6 +1324,9 @@ function accountForm(id) {
   const linkToken = !existing && modal ? modal.linkToken || null : null;
   if (avatar === 'photo' && !photo) avatar = 'initials';
   if (avatar === 'image' && !image) avatar = 'initials';
+  // Seções de e-mail: criadas na primeira vez que o serviço é E-mail; trocar de chip e voltar mantém o que foi digitado
+  let mail = null;
+  const isMail = () => (existing ? existing.service === 'mail' : service === 'mail');
 
   const nameInput = el('input', { class: 'input', type: 'text', maxlength: 32, placeholder: 'Ex.: Suporte, Vendas, Pessoal', value: existing ? existing.name : '', spellcheck: 'false' });
   const swatches = el('div', { class: 'swatches' });
@@ -562,23 +1336,93 @@ function accountForm(id) {
   const services = el('div', { class: 'chips' });
   const folderChips = el('div', { class: 'chips' });
   const hint = el('p', { class: 'hint' });
+  const mailHint = () =>
+    state.mailStorage && state.mailStorage.memoryOnly
+      ? 'Qualquer provedor por IMAP e SMTP. Sem chaveiro do sistema: a senha fica só nesta sessão (o Palette pede de novo ao abrir).'
+      : 'Qualquer provedor por IMAP e SMTP (Gmail, Yahoo, iCloud, UOL, Locaweb, KingHost, Hostinger…). O Palette testa a conexão antes de criar a conta; a senha fica cifrada neste computador.';
   const hintFor = () =>
     existing
-      ? `Conta de ${serviceLabel(existing)}. Nome, cor e avatar aparecem só na barra lateral.`
+      ? existing.service === 'mail'
+        ? 'Conta de e-mail. Nome, cor e avatar aparecem só na barra lateral; o endereço não muda (para outro endereço, crie outra conta).'
+        : `Conta de ${serviceLabel(existing)}. Nome, cor e avatar aparecem só na barra lateral.`
       : service === 'telegram'
         ? 'Depois de criar, entre pelo QR code (Telegram no celular › Configurações › Dispositivos › Conectar dispositivo) ou pelo número de telefone.'
         : service === 'outlook'
           ? 'Depois de criar, entre com sua conta Microsoft (pessoal ou do trabalho). O Palette avisa quando chega e-mail novo.'
-          : 'Cada conta é um aparelho vinculado separado: depois de criar, escaneie o QR code com o celular desse número.';
+          : service === 'mail'
+            ? mailHint()
+            : 'Cada conta é um aparelho vinculado separado: depois de criar, escaneie o QR code com o celular desse número.';
 
-  const current = () => ({ name: nameInput.value || (existing ? existing.name : 'Conta'), color, avatar, icon, image, photo });
+  const current = () => ({ name: nameInput.value || (existing ? existing.name : (isMail() && mail && mail.email()) || 'Conta'), color, avatar, icon, image, photo });
+  const nameRow = el('div', { class: 'avatar-row' }, [preview, el('label', { class: 'field grow' }, [el('span', { text: 'Nome' }), nameInput])]);
+  const submitBtn = el('button', { type: 'submit', class: 'btn primary', text: existing ? 'Salvar' : 'Adicionar' });
+  const actions = el('div', { class: 'actions' }, [el('button', { type: 'button', class: 'btn ghost', text: 'Cancelar', onclick: dismiss }), submitBtn]);
+  /** Onde o formulário está: na tela, guardado sob o seletor de arquivos (volta quando ele fechar) ou fechado. */
+  const formState = () => {
+    if (form.isConnected) return modal && modal.type === 'account' ? 'shown' : null;
+    if (picker && picker.saved && picker.saved.nodes.includes(form)) return 'saved';
+    return null;
+  };
+  const mailHooks = {
+    onEmail: () => paintAvatar(preview, current()),
+    useOutlook: () => {
+      service = 'outlook';
+      refresh();
+    },
+    setLocked: (on) => {
+      submitBtn.disabled = on;
+      services.classList.toggle('locked', on);
+    },
+    alive: () => !!formState(),
+    /** "Abrir a conta" do aviso de endereço repetido: fecha o formulário (nada foi criado) e mostra a conta que já existe. */
+    openAccount: (id) => {
+      if (formState() === 'shown') closeModal();
+      api.select(id);
+    },
+    finish: (extra) => {
+      const where = formState();
+      if (!where) return;
+      const name = nameInput.value.trim() || mail.email() || (existing ? existing.name : '');
+      const data = existing ? { name, color, avatar, icon, image, folder, ...extra } : { name, color, avatar, icon, image, service: 'mail', folder, ...extra };
+      if (where === 'shown') dismiss();
+      else picker.saved = null; // o seletor entrou por cima durante o teste: ao terminar, fecha em vez de devolver o formulário
+      if (existing) api.update(existing.id, data);
+      else api.add(data);
+    },
+  };
+  /** Põe (ou tira) as seções de e-mail: os campos logo abaixo do nome, o resultado do teste logo acima dos botões. */
+  const syncMail = () => {
+    const on = isMail();
+    if (on && !mail) mail = createMailForm(existing, mailHooks);
+    if (mail && on && mail.fields.parentNode !== form) {
+      nameRow.after(mail.fields);
+      actions.before(mail.feedback);
+    } else if (mail && !on && mail.fields.parentNode) {
+      mail.fields.remove();
+      mail.feedback.remove();
+    }
+    nameInput.placeholder = on ? 'Opcional — usa o endereço de e-mail' : 'Ex.: Suporte, Vendas, Pessoal';
+  };
   const refresh = () => {
     hint.textContent = hintFor();
     folderChips.replaceChildren(
       ...[{ id: null, name: 'Nenhuma' }, ...(state.folders || [])].map((f) => el('button', { type: 'button', class: `chip${folder === f.id ? ' on' : ''}`, text: f.name, onclick: () => { folder = f.id; refresh(); } })),
     );
     services.replaceChildren(
-      ...Object.entries(SERVICE_LABELS).map(([key, label]) => el('button', { type: 'button', class: `chip${service === key ? ' on' : ''}`, text: label, onclick: () => { service = key; refresh(); } })),
+      ...Object.entries(SERVICE_LABELS).map(([key, label]) =>
+        el('button', {
+          type: 'button',
+          class: `chip${service === key ? ' on' : ''}`,
+          'data-service': key,
+          text: label,
+          onclick: () => {
+            if (mail && mail.busy()) return; // testando a conexão: o serviço fica
+            service = key;
+            refresh();
+            if (key === 'mail') mail.focus();
+          },
+        }),
+      ),
     );
     preview.style.setProperty('--c', color);
     paintAvatar(preview, current());
@@ -614,6 +1458,7 @@ function accountForm(id) {
     } else if (avatar === 'photo') {
       detail.append(el('p', { class: 'hint small', text: 'A foto do perfil é lida da própria conta e atualizada de tempos em tempos.' }));
     }
+    syncMail();
   };
   const pickImage = async () => {
     const data = await api.pickImage();
@@ -624,12 +1469,13 @@ function accountForm(id) {
     refresh();
   };
   nameInput.addEventListener('input', () => paintAvatar(preview, current()));
-  refresh();
 
-  return el('form', {
+  const form = el('form', {
     class: 'panel',
+    novalidate: true, // o e-mail valida e explica os próprios campos (o balão nativo do Chromium não diria o que fazer)
     onsubmit: async (event) => {
       event.preventDefault();
+      if (isMail()) return mail.submit(); // testa antes: o formulário só fecha quando a conexão dá certo
       const name = nameInput.value.trim();
       if (!name) return nameInput.focus();
       const data = existing ? { name, color, avatar, icon, image, folder } : { name, color, avatar, icon, image, service, folder, linkToken: service === 'telegram' ? linkToken : null };
@@ -643,15 +1489,14 @@ function accountForm(id) {
     el('h2', { text: existing ? 'Editar conta' : 'Nova conta' }),
     hint,
     existing ? null : el('div', { class: 'field' }, [el('span', { text: 'Serviço' }), services]),
-    el('div', { class: 'avatar-row' }, [preview, el('label', { class: 'field grow' }, [el('span', { text: 'Nome' }), nameInput])]),
+    nameRow,
     (state.folders || []).length ? el('div', { class: 'field' }, [el('span', { text: 'Pasta' }), folderChips]) : null,
     el('div', { class: 'field' }, [el('span', { text: 'Cor' }), swatches]),
     el('div', { class: 'field' }, [el('span', { text: 'Avatar' }), kinds, detail]),
-    el('div', { class: 'actions' }, [
-      el('button', { type: 'button', class: 'btn ghost', text: 'Cancelar', onclick: dismiss }),
-      el('button', { type: 'submit', class: 'btn primary', text: existing ? 'Salvar' : 'Adicionar' }),
-    ]),
+    actions,
   ]);
+  refresh();
+  return form;
 }
 
 function toggle({ label, hint, checked, disabled, onchange }) {
@@ -678,7 +1523,7 @@ function settingsPanel() {
       items.push(
         el('div', { class: 'account-row' }, [
           avatar,
-          el('b', { text: account.name, title: `${account.name} · ${serviceLabel(account)}` }),
+          el('b', { text: account.name, title: `${account.name} · ${serviceLabel(account)}${account.mail && account.mail.email ? ` · ${account.mail.email}` : ''}` }),
           el('span', { class: 'hint small' }, [
             serviceLabel(account),
             (() => {
@@ -808,7 +1653,7 @@ function settingsPanel() {
   );
 
   items.push(el('h3', { text: 'Aparência' }));
-  items.push(el('p', { class: 'hint small', text: 'O WhatsApp e o Telegram seguem este tema (no Telegram, enquanto o tema dele estiver em "Sistema"); "Sistema" acompanha o modo claro/escuro do computador.' }));
+  items.push(el('p', { class: 'hint small', text: 'O WhatsApp, o Telegram e o e-mail seguem este tema (no Telegram, enquanto o tema dele estiver em "Sistema"); "Sistema" acompanha o modo claro/escuro do computador.' }));
   items.push(
     el('div', { class: 'chips' }, [['dark', 'Escuro'], ['light', 'Claro'], ['system', 'Sistema']].map(([value, label]) =>
       el('button', { type: 'button', class: `chip${(settings.theme || 'dark') === value ? ' on' : ''}`, text: label, onclick: () => api.setSetting('theme', value) }),
@@ -882,6 +1727,28 @@ function settingsPanel() {
   ]));
   if (notificationTest) items.push(el('p', { class: `hint small${notificationTest === 'unsupported' ? ' bad' : ''}`, text: notificationTest === 'sent' ? 'Notificação enviada. Se ela não apareceu, o sistema está bloqueando: use "Abrir ajustes de notificações" e permita o Palette.' : 'Este sistema não oferece notificações para o Palette.' }));
 
+  // E-mail (IMAP/SMTP): privacidade das notificações, onde ficam as senhas e a consulta à Mozilla na configuração
+  items.push(el('h3', { text: 'E-mail' }));
+  items.push(
+    toggle({
+      label: 'Mostrar o assunto nas notificações de e-mail',
+      hint: 'Desligado: a notificação diz só quem mandou e a conta — útil ao compartilhar a tela.',
+      checked: settings.mailShowSubject !== false,
+      onchange: (value) => api.setSetting('mailShowSubject', value),
+    }),
+  );
+  const storage = state.mailStorage;
+  // O chaveiro só é consultado quando existe conta de e-mail (antes disso o estado é 'unknown', não "sem cifra")
+  const storageChecked = !!storage && (storage.secure || storage.memoryOnly || storage.backend !== 'unknown') && state.accounts.some((a) => a.service === 'mail');
+  if (storage && storage.memoryOnly) {
+    items.push(el('p', { class: 'notice caution', text: 'Sem chaveiro do sistema: as senhas de e-mail ficam só nesta sessão (o Palette pede de novo ao abrir).' }));
+  } else if (storageChecked) {
+    const LINUX_KEYRINGS = { gnome_libsecret: 'chaveiro do GNOME', kwallet: 'KWallet', kwallet5: 'KWallet', kwallet6: 'KWallet' };
+    const keyring = mac ? 'Keychain do macOS' : state.platform === 'win32' ? 'Windows (DPAPI)' : LINUX_KEYRINGS[storage.backend] || 'chaveiro do sistema';
+    items.push(el('div', { class: `status ${storage.secure ? 'ok' : 'bad'}` }, [el('b', { text: 'Senhas de e-mail' }), el('span', { text: storage.secure ? `Cifradas pelo ${keyring}` : 'Sem cifra do sistema' })]));
+  }
+  items.push(el('p', { class: 'hint small', text: 'Para configurar a conta, o Palette pode consultar o banco de provedores da Mozilla (só o domínio do e-mail). Depois, a conexão é direta com o servidor de e-mail.' }));
+
   items.push(el('h3', { text: 'Chamadas de voz e vídeo' }));
   if (state.media) {
     for (const [kind, label] of [['microphone', 'Microfone'], ['camera', 'Câmera']]) {
@@ -916,7 +1783,7 @@ function settingsPanel() {
     el('p', { class: 'hint small', text: `Palette ${state.version} · Vincii · Electron ${state.versions.electron || ''} · Chrome ${state.versions.chrome || ''}` }),
     el('div', { class: `status ${update.status === 'error' ? 'bad' : update.status === 'downloaded' || update.status === 'available' ? 'ok' : ''}` }, [el('b', { text: 'Atualizações' }), el('span', { class: 'update-label', text: UPDATE_LABELS[update.status] || '' })]),
     updateActions.length ? el('div', { class: 'actions' }, updateActions) : null,
-    el('p', { class: 'hint small', text: 'Cada conta usa o WhatsApp Web, o Telegram Web ou o Outlook oficial numa sessão isolada; o Palette só organiza as janelas, notificações e permissões.' }),
+    el('p', { class: 'hint small', text: 'Cada conta usa o WhatsApp Web, o Telegram Web ou o Outlook oficial numa sessão isolada; o Palette só organiza as janelas, notificações e permissões. As contas de e-mail conectam direto ao servidor (IMAP e SMTP), sem passar pela Vincii.' }),
     el('div', { class: 'actions' }, [el('button', { type: 'button', class: 'btn primary', text: 'Fechar', onclick: closeModal })]),
   );
   return el('div', { class: 'panel' }, items);

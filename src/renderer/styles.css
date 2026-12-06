@@ -21,6 +21,7 @@
   --red: #FF6B6B;
   --amber: #FFC24B;
   --blue: #5EB0FF;
+  --violet: #B48CFF;
   --rail: 72px;
 }
 
@@ -34,6 +35,7 @@ body {
   color: var(--text);
   font: 14px/1.4 Inter, -apple-system, 'Segoe UI', Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
+  color-scheme: dark; /* a barra é sempre escura: barras de rolagem, caixas de seleção e listas nativas também */
   user-select: none;
   -webkit-user-select: none;
 }
@@ -203,6 +205,7 @@ body[data-platform='darwin'] #rail { padding-top: 48px; } /* espaço para os bot
 .acc > .svc-gmail { color: var(--red); }
 .acc > .svc-outlook { color: var(--blue); }
 .acc > .svc-imap { color: var(--muted); }
+.acc > .svc-mail { color: var(--violet); } /* e-mail IMAP/SMTP: envelope violeta (o do Outlook é azul) */
 
 /* Pastas no topo da barra: Todas + as pastas; pontinho vermelho quando há não lidas fora da pasta aberta */
 /* Com muitas pastas numa janela baixa, as pastas rolam sozinhas (até 40% da barra) e a lista de contas fica com no mínimo
@@ -316,6 +319,7 @@ body[data-platform='darwin'] #rail { padding-top: 48px; } /* espaço para os bot
 .panel h2 { margin: 0; color: var(--heading); font-size: 20px; font-weight: 700; }
 .panel h3 { margin: 6px 0 -6px; color: var(--faint); font-size: 11px; font-weight: 600; letter-spacing: 1.2px; text-transform: uppercase; }
 .hint { margin: 0; color: var(--muted); line-height: 1.5; }
+.nowrap { white-space: nowrap; } /* "e-mail" não quebra no hífen */
 .hint.small { font-size: 12px; }
 .hint.bad { color: var(--red); }
 .lead { margin: 0; color: var(--text); font-size: 15px; line-height: 1.5; }
@@ -456,6 +460,102 @@ body[data-platform='darwin'] #rail { padding-top: 48px; } /* espaço para os bot
 }
 .btn.danger { color: var(--red); border-color: rgba(255, 107, 107, 0.4); }
 .btn.danger:hover { background: rgba(255, 107, 107, 0.12); color: var(--red); }
+.btn:disabled, .btn:disabled:hover { opacity: 0.5; cursor: default; filter: none; }
+.chips.locked { opacity: 0.55; pointer-events: none; }
+
+/* Conta de e-mail (IMAP/SMTP) no formulário: endereço, senha, configuração encontrada, servidores, teste e certificado.
+   Tom de alerta é .caution: .warn já é o "!" da barra (posição absoluta) e desmontaria a caixa. */
+.mail-fields { margin: 0; padding: 0; border: 0; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+.input:disabled { opacity: 0.6; }
+.input[readonly] { color: var(--muted); background: var(--bg-elevated); }
+.input[readonly]:focus { border-color: var(--border-strong); box-shadow: none; }
+.input-wrap { position: relative; }
+.input-wrap .input { padding-right: 92px; }
+.reveal {
+  -webkit-app-region: no-drag;
+  appearance: none;
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  transform: translateY(-50%);
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--card-press);
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+.reveal:hover { color: var(--heading); }
+select.input {
+  appearance: none;
+  padding-right: 30px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239C9C9C' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 14px;
+  cursor: pointer;
+}
+select.input option { background: var(--card); color: var(--heading); }
+.link-btn {
+  -webkit-app-region: no-drag;
+  appearance: none;
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--teal);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.link-btn:hover { text-decoration: underline; }
+.check { -webkit-app-region: no-drag; display: flex; align-items: flex-start; gap: 10px; color: var(--text); font-size: 13px; line-height: 1.4; cursor: pointer; }
+.check input { flex: none; width: 16px; height: 16px; margin: 1px 0 0; accent-color: var(--teal); cursor: pointer; }
+.mail-manual { display: flex; flex-direction: column; gap: 12px; padding: 14px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg-elevated); }
+.server-group { display: flex; flex-direction: column; gap: 8px; }
+.server-group + .server-group { padding-top: 12px; border-top: 1px solid var(--border); }
+.server-group h4 { margin: 0; color: var(--heading); font-size: 13px; font-weight: 600; }
+.server-row { display: grid; grid-template-columns: minmax(0, 1fr) 72px 112px; gap: 8px; }
+.mail-manual .field { gap: 6px; }
+.mail-manual .field > span { font-size: 11px; }
+.mail-manual .input { padding: 9px 11px; font-size: 14px; border-radius: 10px; }
+.mail-manual select.input { padding-right: 28px; background-position: right 8px center; }
+.mail-discovery { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 12px 14px; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--bg-elevated); color: var(--text); font-size: 13px; line-height: 1.45; }
+.mail-discovery.caution { border-color: color-mix(in srgb, var(--amber) 45%, transparent); background: color-mix(in srgb, var(--amber) 7%, var(--bg-elevated)); }
+.mail-discovery b { color: var(--heading); font-weight: 600; }
+.mail-discovery.caution > b { color: var(--amber); }
+.mail-discovery .actions { margin-top: 2px; }
+.mail-source { color: var(--muted); }
+.mail-servers { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.mail-pending { display: flex; align-items: center; gap: 10px; color: var(--muted); }
+.spinner { flex: none; width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--border-strong); border-top-color: var(--teal); animation: spin 0.8s linear infinite; }
+.mail-feedback { display: flex; flex-direction: column; gap: 10px; }
+.mail-feedback:not(:has(> :not([hidden]))) { display: none; } /* nada a mostrar: sem buraco entre o avatar e os botões */
+.mail-status { display: flex; align-items: center; gap: 10px; margin: 0; color: var(--muted); font-size: 13px; }
+.mail-error { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--red) 40%, transparent); border-radius: 12px; background: color-mix(in srgb, var(--red) 8%, transparent); color: var(--red); font-size: 13px; line-height: 1.45; }
+.mail-error b { font-weight: 600; }
+.mail-error small { color: var(--text); font-size: 12px; }
+.mail-error .actions { margin-top: 6px; }
+.mail-cert { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent); border-radius: 14px; background: color-mix(in srgb, var(--amber) 6%, var(--bg-elevated)); font-size: 13px; line-height: 1.45; }
+.mail-cert p { margin: 0; color: var(--text); }
+.mail-cert p.small { color: var(--muted); font-size: 12px; }
+.cert-head { display: flex; align-items: center; gap: 10px; color: var(--amber); }
+.cert-head b { font-weight: 700; font-size: 14px; }
+.cert-icon { display: grid; place-items: center; }
+.cert-icon svg { width: 18px; height: 18px; }
+.mail-cert dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 14px; margin: 0; padding: 10px 12px; border-radius: 10px; background: var(--bg); font-size: 12px; }
+.mail-cert dt { color: var(--muted); font-weight: 600; }
+.mail-cert dd { margin: 0; color: var(--text); overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.mail-cert dd.fp { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; line-height: 1.55; color: var(--heading); white-space: pre-line; }
+.notice { margin: 0; padding: 10px 12px; border-radius: 10px; font-size: 12px; line-height: 1.5; }
+.notice.caution { color: var(--amber); background: color-mix(in srgb, var(--amber) 9%, transparent); border: 1px solid color-mix(in srgb, var(--amber) 35%, transparent); }
 
 /* Seletor de arquivos do Palette */
 .panel.picker { width: min(680px, 100%); }

@@ -1,12 +1,13 @@
 'use strict';
 // Gerencia as contas: cada uma é um WebContentsView com partition própria (persist:wa-<id> no WhatsApp,
 // persist:tg-<id> no Telegram) carregando o cliente web oficial — sessões isoladas, como se cada conta estivesse em
-// outro computador.
+// outro computador. Conta de e-mail (persist:ml-<id>, desde a 1.5.0) carrega a tela local src/renderer/mail/ (mountMail).
 // Todas as views ficam montadas (mensagens, notificações e chamadas seguem em segundo plano);
 // só a ativa fica visível, à direita da barra lateral.
 const { EventEmitter } = require('node:events');
 const crypto = require('node:crypto');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { BrowserWindow, Menu, WebContentsView, clipboard, dialog, session, shell } = require('electron');
 const { RAIL_WIDTH, FRAME_MARGIN, FRAME_RADIUS, SERVICES, isService, ACCOUNT_COLORS, BG, MAX_NAME_LENGTH, AVATAR_KINDS, ACCOUNT_ICON_KEYS, MAX_IMAGE_DATA_URL } = require('./constants');
 
@@ -15,9 +16,15 @@ const CALL_TITLE_RE = /(liga[çc][ãa]o|chamada) de (voz|v[ií]deo) recebida|inc
 const { configureSession, applySpellLanguages, USER_AGENT } = require('./wa-session');
 
 const PRELOAD = path.join(__dirname, '..', 'preload', 'account.js');
+const MAIL_PRELOAD = path.join(__dirname, '..', 'preload', 'mail.js');
+const MAIL_HOME = pathToFileURL(path.join(__dirname, '..', 'renderer', 'mail', 'index.html')).href;
 // Valor ausente ou inválido no palette.json vira WhatsApp: as contas antigas continuam em persist:wa-<id>
 const serviceOf = (account) => (account && isService(account.service) ? account.service : 'whatsapp');
 const partitionOf = (account) => `persist:${SERVICES[serviceOf(account)].partition}-${account.id}`;
+/** Página inicial da conta: o cliente web do serviço; no e-mail, a tela local do Palette. */
+const homeUrlOf = (service) => (service === 'mail' ? MAIL_HOME : SERVICES[isService(service) ? service : 'whatsapp'].url);
+/** Sessões de e-mail já configuradas (permissões, bloqueio de rede): uma vez por partition. */
+const mailSessions = new WeakSet();
 // Página do serviço de verdade: prefixo deixaria passar https://web.whatsapp.com@outro.site e
 // https://web.whatsapp.com.outro.site; só `origin` deixaria passar blob:https://web.whatsapp.com/… (o que trocaria a página)
 const isServiceUrl = (url, service) => {
@@ -61,6 +68,22 @@ button{background:#00C9B1;color:#03120F;border:0;border-radius:10px;padding:12px
 <body><div class="box"><h1>Sem conexão com o ${name}</h1><p>Não foi possível abrir ${host}${detail ? ` (${detail})` : ''}. Verifique a rede; tentamos de novo em 15 segundos.</p>
 <button onclick="location.href='${url}'">TENTAR AGORA</button></div><script>setTimeout(function(){location.href='${url}'},15000)</script></body></html>`;
 };
+
+/** O que a barra vê da conta de e-mail (formulário de edição e avisos): sem senha e sem o PEM dos certificados. */
+const serverSummary = (s) => (s && typeof s === 'object' ? { host: String(s.host || ''), port: Number(s.port) || 0, security: s.security === 'starttls' ? 'starttls' : 'tls', user: String(s.user || '') } : null);
+function mailSummary(mail) {
+  const m = mail && typeof mail === 'object' ? mail : {};
+  return {
+    email: String(m.email || ''),
+    displayName: String(m.displayName || ''),
+    signature: String(m.signature || ''),
+    imap: serverSummary(m.imap),
+    smtp: serverSummary(m.smtp),
+    provider: typeof m.provider === 'string' ? m.provider : null,
+    pinned: { imap: !!(m.pins && m.pins.imap), smtp: !!(m.pins && m.pins.smtp) },
+    smtpSeparate: !!m.smtpSeparate, // há senha de SMTP separada guardada (só o booleano; o formulário marca a caixa)
+  };
+}
 
 const IMAGE_DATA_URL = /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/;
 const validImage = (value) => typeof value === 'string' && value.length <= MAX_IMAGE_DATA_URL && IMAGE_DATA_URL.test(value);
@@ -124,6 +147,7 @@ class AccountManager extends EventEmitter {
         ringing: entry?.ringing || null,
         audible: !!entry?.audible,
         needsLink: entry?.loggedIn === false, // página de QR code: a sessão caiu ou nunca foi vinculada
+        ...(serviceOf(a) === 'mail' ? { mail: mailSummary(a.mail), mailState: entry?.mailState || null } : {}),
       };
     });
   }
@@ -150,7 +174,8 @@ class AccountManager extends EventEmitter {
 
   mount(account, { delay = 0 } = {}) {
     const service = serviceOf(account);
-    const { url: homeUrl } = SERVICES[service];
+    if (service === 'mail') return this.mountMail(account, { delay });
+    const homeUrl = homeUrlOf(service);
     const isOwnUrl = (url) => isServiceUrl(url, service);
     const { loginFlow, loginCoreHosts = [] } = SERVICES[service];
     const hostOf = (url) => {
@@ -450,6 +475,171 @@ class AccountManager extends EventEmitter {
     return entry;
   }
 
+  /**
+   * Conta de e-mail: a view carrega a tela local src/renderer/mail/ (uma página só) com o preload de e-mail; o motor
+   * IMAP/SMTP roda fora, no utilityProcess (src/main/mail/service.js). A sessão nega todas as permissões e downloads, e
+   * a rede: tudo http(s)/ws(s) cancelado, exceto imagens quando o usuário pede "Mostrar imagens" na mensagem aberta
+   * (setMailRemoteImages) — o HTML do e-mail fica num iframe sandbox com CSP estrita na própria tela. Nenhuma navegação
+   * sai da página; links do e-mail (base target=_blank) chegam ao setWindowOpenHandler, que nega e manda o endereço
+   * para a tela decidir (link enganoso, mailto: no editor).
+   */
+  mountMail(account, { delay = 0 } = {}) {
+    const homeUrl = homeUrlOf('mail');
+    const partition = partitionOf(account);
+    const ses = session.fromPartition(partition);
+    const entry = { view: null, unread: 0, loaded: false, ringing: null, audible: false, loggedIn: null, fullscreen: false, booted: true, mail: true, mailState: null, remoteImages: false, blocked: 0 };
+    // A sessão é configurada uma vez por partition: o bloqueio consulta sempre a entrada atual da conta (montagem nova
+    // depois de remontar a view continua valendo)
+    this.configureMailSession(ses, () => {
+      const current = this.entries.get(account.id);
+      return current && current.mail ? current : null;
+    });
+    const view = new WebContentsView({
+      webPreferences: {
+        partition,
+        preload: MAIL_PRELOAD,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        backgroundThrottling: false, // eventos do motor e o smoke (cliques via CDP) com a conta em segundo plano
+        spellcheck: true,
+        safeDialogs: true,
+      },
+    });
+    entry.view = view;
+    view.setBackgroundColor(BG);
+    if (typeof view.setBorderRadius === 'function') view.setBorderRadius(FRAME_RADIUS);
+    this.entries.set(account.id, entry);
+
+    const wc = view.webContents;
+    // Substitui o handler global (que mandaria http(s) direto ao navegador): a tela confere o link antes
+    wc.setWindowOpenHandler(({ url }) => {
+      const target = String(url || '');
+      if (target.length <= 8000 && /^(https?|mailto):/i.test(target) && !wc.isDestroyed()) wc.send('mail:event', 'link', { url: target });
+      return { action: 'deny' };
+    });
+    wc.on('will-navigate', (event) => event.preventDefault());
+    wc.on('will-redirect', (event) => event.preventDefault());
+    wc.on('will-frame-navigate', (details) => {
+      if (details.isMainFrame || !/^about:(srcdoc|blank)$/.test(String(details.url || ''))) details.preventDefault();
+    });
+    wc.on('will-attach-webview', (event) => event.preventDefault());
+    wc.on('context-menu', (_event, params) => this.showPageContextMenu(wc, params, { mail: true }));
+    wc.on('did-finish-load', () => {
+      entry.loaded = true;
+      entry.forceUnload = false;
+      entry.crashes = 0;
+      this.emit('mail-view-loaded', account.id);
+      this.emit('change', this.state());
+    });
+    wc.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
+      if (isMainFrame && code !== -3) this.emit('diag', `falhou conta="${account.name}" código=${code} (${description}) destino=${describeUrl(url)}`);
+    });
+    wc.on('unresponsive', () => this.emit('diag', `página travada conta="${account.name}"`));
+    wc.on('responsive', () => this.emit('diag', `página voltou a responder conta="${account.name}"`));
+    // Recarregar com um e-mail sendo escrito (a tela bloqueia a saída): pergunta antes de descartar
+    wc.on('will-prevent-unload', (event) => {
+      if (!entry.forceUnload) return;
+      entry.forceUnload = false;
+      const response = dialog.showMessageBoxSync(this.win, {
+        type: 'warning',
+        buttons: ['Recarregar mesmo assim', 'Cancelar'],
+        defaultId: 1,
+        cancelId: 1,
+        message: `A conta "${account.name}" tem um e-mail sendo escrito.`,
+        detail: 'Recarregar agora descarta o que não foi enviado.',
+      });
+      if (response === 0) event.preventDefault();
+    });
+    wc.on('render-process-gone', (_event, details) => {
+      this.emit('diag', `página caiu conta="${account.name}" motivo=${details.reason} código=${details.exitCode}`);
+      entry.remoteImages = false;
+      if (details.reason === 'clean-exit') return;
+      entry.crashes = (entry.crashes || 0) + 1;
+      if (entry.crashes > 3) return console.error(`[contas] ${account.name}: renderer caiu ${entry.crashes}x (${details.reason}); use Recarregar`);
+      setTimeout(() => !wc.isDestroyed() && wc.loadURL(homeUrl), 1500 * entry.crashes);
+    });
+    wc.on('did-start-navigation', (details) => {
+      if (details.isMainFrame && !details.isSameDocument) entry.remoteImages = false; // página nova começa bloqueada
+    });
+
+    this.win.contentView.addChildView(view);
+    if (delay) {
+      entry.loadTimer = setTimeout(() => {
+        entry.loadTimer = null;
+        if (!wc.isDestroyed()) wc.loadURL(homeUrl);
+      }, delay);
+    } else wc.loadURL(homeUrl);
+    return entry;
+  }
+
+  /**
+   * Sessão da conta de e-mail: nenhuma permissão, nenhum download, user agent de Chrome comum (imagens liberadas não
+   * revelam o app), sem cookies nem Referer, e a rede toda bloqueada (só arquivos locais da tela), exceto imagens da
+   * mensagem aberta depois de "Mostrar imagens". Bloqueios contados por conta (diagnóstico e smoke).
+   */
+  configureMailSession(ses, getEntry) {
+    if (mailSessions.has(ses)) return;
+    mailSessions.add(ses);
+    ses.setUserAgent(USER_AGENT);
+    ses.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
+    ses.setPermissionCheckHandler(() => false);
+    if (typeof ses.setDevicePermissionHandler === 'function') ses.setDevicePermissionHandler(() => false);
+    ses.on('will-download', (event) => event.preventDefault());
+    applySpellLanguages(ses, this.settings.spellLanguages);
+    // O padrão pega qualquer porta (http://127.0.0.1:18080, ws://…:8443): conferido no Electron 44 com janela oculta
+    // e servidor local — sem o filtro o servidor recebia img/ws, com ele 0 pedidos e todos cancelados aqui
+    const filter = { urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] };
+    ses.webRequest.onBeforeRequest(filter, (details, callback) => {
+      const entry = getEntry();
+      const allowed = !!entry && entry.remoteImages && details.resourceType === 'image' && !entry.view.webContents.isDestroyed() && details.webContentsId === entry.view.webContents.id;
+      if (!allowed && entry) entry.blocked = (entry.blocked || 0) + 1;
+      callback({ cancel: !allowed });
+    });
+    // Imagem liberada não carrega nem devolve cookie (rastreio entre mensagens) e não leva Referer
+    ses.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
+      const headers = { ...details.requestHeaders };
+      for (const key of Object.keys(headers)) if (/^(cookie|referer)$/i.test(key)) delete headers[key];
+      callback({ requestHeaders: headers });
+    });
+    ses.webRequest.onHeadersReceived(filter, (details, callback) => {
+      const headers = { ...details.responseHeaders };
+      for (const key of Object.keys(headers)) if (/^set-cookie2?$/i.test(key)) delete headers[key];
+      callback({ responseHeaders: headers });
+    });
+  }
+
+  /** "Mostrar imagens" na mensagem aberta (true) ou volta ao bloqueio (false: trocou de mensagem). */
+  setMailRemoteImages(id, allow) {
+    const entry = this.entries.get(id);
+    if (entry && entry.mail) entry.remoteImages = !!allow;
+  }
+
+  /** Pedidos de rede bloqueados na view de e-mail desde que ela foi montada. */
+  mailBlocked(id) {
+    const entry = this.entries.get(id);
+    return entry && entry.mail ? entry.blocked || 0 : 0;
+  }
+
+  /** Estado da conexão de e-mail (vem do motor): vai no list() para a barra (aviso e formulário de edição). */
+  setMailState(id, data) {
+    const entry = this.entries.get(id);
+    if (!entry || !entry.mail) return;
+    const next = data && typeof data === 'object' ? { state: String(data.state || ''), ...(data.message ? { message: String(data.message).slice(0, 300) } : {}), ...(data.error && data.error.code ? { code: String(data.error.code).slice(0, 40) } : {}) } : null;
+    if (JSON.stringify(next) === JSON.stringify(entry.mailState)) return;
+    entry.mailState = next;
+    this.emit('change', this.state());
+  }
+
+  /** Atualiza a configuração de e-mail da conta (já validada no main) e grava. */
+  updateMail(id, patch) {
+    const account = this.find(id);
+    if (!account || serviceOf(account) !== 'mail' || !patch || typeof patch !== 'object') return null;
+    account.mail = { ...(account.mail || {}), ...patch };
+    this.changed();
+    return account.mail;
+  }
+
   cancelPendingLoad(entry) {
     if (!entry || !entry.loadTimer) return;
     clearTimeout(entry.loadTimer);
@@ -609,6 +799,11 @@ class AccountManager extends EventEmitter {
     const service = isService(data && data.service) ? data.service : 'whatsapp';
     const folder = typeof (data && data.folder) === 'string' ? data.folder : null; // validada no main
     const account = { id: crypto.randomUUID(), service, folder, name: name || `Conta ${this.accounts.length + 1}`, color, avatar, icon, image, muted: false, createdAt: new Date().toISOString() };
+    // E-mail: servidores, usuário e certificados confiados (já validados no main por sanitizeMailConfig); nunca a senha
+    if (service === 'mail') {
+      if (!data.mail || typeof data.mail !== 'object' || !data.mail.email) throw new Error('conta de e-mail sem configuração');
+      account.mail = data.mail;
+    }
     this.accounts.push(account);
     this.mount(account);
     this.layout();
@@ -650,7 +845,8 @@ class AccountManager extends EventEmitter {
     const index = this.accounts.findIndex((a) => a.id === id);
     if (index < 0) return;
     const entry = this.entries.get(id);
-    const partition = partitionOf(this.accounts[index]);
+    const removed = this.accounts[index];
+    const partition = partitionOf(removed);
     this.cancelPendingLoad(entry);
     this.accounts.splice(index, 1);
     this.entries.delete(id);
@@ -669,6 +865,7 @@ class AccountManager extends EventEmitter {
     }
     this.applyVisibility();
     this.changed();
+    this.emit('removed', removed); // e-mail: o main apaga a senha e o motor esquece a conta
     // Apaga a sessão vinculada (o celular desvincula o aparelho sozinho quando ele some)
     const ses = session.fromPartition(partition);
     try {
@@ -692,7 +889,7 @@ class AccountManager extends EventEmitter {
     const entry = id ? this.entries.get(id) : null;
     if (!entry) return;
     const wc = entry.view.webContents;
-    const homeUrl = SERVICES[serviceOf(this.find(id))].url;
+    const homeUrl = homeUrlOf(serviceOf(this.find(id)));
     this.cancelPendingLoad(entry);
     entry.loaded = false;
     entry.forceUnload = true;
@@ -803,7 +1000,7 @@ class AccountManager extends EventEmitter {
     this.cancelPendingLoad(entry);
     entry.forceUnload = false;
     entry.bootChangedAt = Date.now();
-    wc.loadURL(SERVICES[serviceOf(this.find(id))].url).catch(() => {});
+    wc.loadURL(homeUrlOf(serviceOf(this.find(id)))).catch(() => {});
   }
 
   /** A conta tem janela de chamada aberta (pop-out do WhatsApp). */
@@ -1039,8 +1236,11 @@ class AccountManager extends EventEmitter {
     for (const account of this.accounts) applySpellLanguages(session.fromPartition(partitionOf(account)), languages);
   }
 
-  /** Menu de contexto dentro do WhatsApp: correções ortográficas, links, imagens e edição. */
-  showPageContextMenu(wc, params) {
+  /**
+   * Menu de contexto dentro do WhatsApp: correções ortográficas, links, imagens e edição. No e-mail, "Abrir link" mostra
+   * o servidor de destino (o texto do link pode enganar; o clique normal passa pelo aviso da tela).
+   */
+  showPageContextMenu(wc, params, { mail = false } = {}) {
     const items = [];
     if (params.misspelledWord) {
       const suggestions = (params.dictionarySuggestions || []).slice(0, 5);
@@ -1049,8 +1249,12 @@ class AccountManager extends EventEmitter {
       items.push({ label: 'Adicionar ao dicionário', click: () => wc.session.addWordToSpellCheckerDictionary(params.misspelledWord) }, { type: 'separator' });
     }
     if (params.linkURL && /^https?:\/\//i.test(params.linkURL)) {
+      let host = '';
+      try {
+        host = new URL(params.linkURL).host;
+      } catch {}
       items.push(
-        { label: 'Abrir link no navegador', click: () => shell.openExternal(params.linkURL) },
+        { label: mail && host ? `Abrir ${host.slice(0, 60)} no navegador` : 'Abrir link no navegador', click: () => shell.openExternal(params.linkURL) },
         { label: 'Copiar link', click: () => clipboard.writeText(params.linkURL) },
         { type: 'separator' },
       );
@@ -1080,4 +1284,4 @@ class AccountManager extends EventEmitter {
   }
 }
 
-module.exports = { AccountManager, sanitizeAccount, serviceOf };
+module.exports = { AccountManager, sanitizeAccount, serviceOf, homeUrlOf, MAIL_HOME };

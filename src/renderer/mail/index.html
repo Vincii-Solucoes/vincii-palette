@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <!-- O corpo dos e-mails vai num iframe srcdoc, que herda esta política: img-src aceita http(s) para "Mostrar imagens"
+       funcionar; quem segura o resto é a CSP do próprio iframe (atributo csp + meta) e a sessão da view (ver sanitize.js). -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: http: https:; font-src 'self' data:; frame-src 'self' about: data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="x-dns-prefetch-control" content="off">
+  <title>E-mail</title>
+  <link rel="stylesheet" href="mail.css">
+</head>
+<body>
+  <div id="app">
+    <header id="topbar">
+      <button id="menu-btn" class="icon-btn" type="button" title="Pastas" aria-label="Pastas" aria-expanded="false"></button>
+      <div id="account" class="account">
+        <span id="acc-avatar" class="acc-avatar" aria-hidden="true"></span>
+        <div class="acc-text">
+          <b id="acc-name"></b>
+          <span id="acc-email"></span>
+        </div>
+      </div>
+      <div class="search-wrap">
+        <span class="search-icon" aria-hidden="true"></span>
+        <input id="search" type="search" placeholder="Buscar" autocomplete="off" spellcheck="false" maxlength="200" aria-label="Buscar">
+        <button id="search-clear" class="search-clear" type="button" title="Limpar busca (Esc)" aria-label="Limpar busca" hidden></button>
+      </div>
+      <div class="top-actions">
+        <button id="identity-btn" class="icon-btn" type="button" title="Nome do remetente e assinatura" aria-label="Nome do remetente e assinatura"></button>
+        <button id="compose-btn" class="btn primary" type="button" title="Escrever (C)"><span class="ico-slot" aria-hidden="true"></span><span>Escrever</span></button>
+      </div>
+    </header>
+    <div id="banner" class="banner" role="status" hidden></div>
+    <!-- Recebimento ok com a senha nova, mas o envio (SMTP) recusou: campo opcional para a senha do SMTP -->
+    <div id="smtp-banner" class="banner smtp" role="status" hidden></div>
+    <div id="panes">
+      <nav id="folders-pane" aria-label="Pastas">
+        <div id="folders" class="folders"></div>
+      </nav>
+      <div id="drawer-backdrop" hidden></div>
+      <section id="list-pane" aria-label="Mensagens">
+        <div id="list-head" class="list-head"></div>
+        <div id="list" class="list" role="listbox" tabindex="0" aria-label="Mensagens"></div>
+      </section>
+      <section id="reader" aria-label="Mensagem"></section>
+    </div>
+
+    <section id="compose" class="compose" aria-label="Nova mensagem" hidden>
+      <header class="compose-head">
+        <b id="compose-title">Nova mensagem</b>
+        <div class="compose-head-actions">
+          <button id="compose-min" class="icon-btn small" type="button" title="Minimizar" aria-label="Minimizar"></button>
+          <button id="compose-max" class="icon-btn small" type="button" title="Ampliar" aria-label="Ampliar"></button>
+          <button id="compose-close" class="icon-btn small" type="button" title="Fechar" aria-label="Fechar"></button>
+        </div>
+      </header>
+      <div class="compose-body">
+        <div class="cfield">
+          <label for="c-to">Para</label>
+          <input id="c-to" name="to" type="text" autocomplete="off" spellcheck="false" maxlength="10000">
+          <button id="show-cc" class="link-btn" type="button">Cc</button>
+          <button id="show-bcc" class="link-btn" type="button">Cco</button>
+        </div>
+        <div class="cfield" id="cc-row" hidden>
+          <label for="c-cc">Cc</label>
+          <input id="c-cc" name="cc" type="text" autocomplete="off" spellcheck="false" maxlength="10000">
+        </div>
+        <div class="cfield" id="bcc-row" hidden>
+          <label for="c-bcc">Cco</label>
+          <input id="c-bcc" name="bcc" type="text" autocomplete="off" spellcheck="false" maxlength="10000">
+        </div>
+        <div id="addr-error" class="addr-error" role="alert" hidden></div>
+        <div class="cfield">
+          <label for="c-subject">Assunto</label>
+          <input id="c-subject" name="subject" type="text" autocomplete="off" spellcheck="true" maxlength="1000">
+        </div>
+        <textarea id="c-body" name="body" spellcheck="true" aria-label="Mensagem"></textarea>
+        <div id="compose-files" class="compose-files" hidden></div>
+        <div id="compose-error" class="compose-error" role="alert" hidden></div>
+      </div>
+      <footer class="compose-foot">
+        <button id="compose-send" class="btn primary" type="button"><span class="ico-slot" aria-hidden="true"></span><span class="lbl">Enviar</span></button>
+        <button id="compose-attach" class="icon-btn" type="button" title="Anexar arquivos" aria-label="Anexar arquivos"></button>
+        <span id="compose-hint" class="compose-hint"></span>
+        <span class="spacer"></span>
+        <button id="compose-discard" class="icon-btn" type="button" title="Descartar" aria-label="Descartar"></button>
+      </footer>
+    </section>
+  </div>
+  <div id="modal-root"></div>
+  <div id="toasts" aria-live="polite"></div>
+  <script src="sanitize.js"></script>
+  <script src="mail.js"></script>
+</body>
+</html>

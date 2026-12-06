@@ -1,0 +1,7 @@
+*.md
+*.sh
+!reset.sh
+!entrypoint.sh
+*.js
+make-fixtures.py
+check-server.py

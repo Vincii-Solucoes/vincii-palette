@@ -1,0 +1,72 @@
+From: "Carla Mendes" <carla@exemplo.com.br>
+To: "Ana Teste" <ana@palette.test>
+Cc: "Bruno Teste" <bruno@palette.test>
+Subject: =?UTF-8?Q?Relat=C3=B3rio_com_anexos?=
+Date: Mon, 01 Dec 2026 10:00:00 -0300
+Message-ID: <anexos.fixture@palette.test>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mixed-anexos"
+
+--mixed-anexos
+Content-Type: multipart/related; boundary="related-anexos"
+
+--related-anexos
+Content-Type: multipart/alternative; boundary="alt-anexos"
+
+--alt-anexos
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+Ol=C3=A1, Ana!
+
+Segue o relat=C3=B3rio do m=C3=AAs, com o gr=C3=A1fico anexo.
+
+--alt-anexos
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+<html><body><p>Ol&aacute;, Ana!</p><p>Segue o relat&oacute;rio do m&ecirc;s=
+, com o gr&aacute;fico anexo.</p><p><img src=3D"cid:logo@palette.test" alt=
+=3D"Logo" width=3D"32" height=3D"32"></p></body></html>
+
+--alt-anexos--
+
+--related-anexos
+Content-Type: image/png; name="logo.png"
+Content-Transfer-Encoding: base64
+Content-ID: <logo@palette.test>
+Content-Disposition: inline; filename="logo.png"
+
+iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR42mNgOLmRtmjUglELRi0Y
+tWDUglELRi0YtWDUglELRi0YKhYAAOEj6EynH+KKAAAAAElFTkSuQmCC
+
+--related-anexos--
+
+--mixed-anexos
+Content-Type: application/pdf; name="relatorio.pdf"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="relatorio.pdf"
+
+JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2Jq
+CjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2Jq
+CjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCAzMDAg
+MTQ0XSAvQ29udGVudHMgNCAwIFIgL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgNSAwIFIgPj4g
+Pj4gPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA0NyA+PgpzdHJlYW0KQlQgL0YxIDE4IFRm
+IDI0IDcyIFRkIChSZWxhdG9yaW8gUGFsZXR0ZSkgVGogRVQKZW5kc3RyZWFtCmVuZG9iago1IDAg
+b2JqCjw8IC9UeXBlIC9Gb250IC9TdWJ0eXBlIC9UeXBlMSAvQmFzZUZvbnQgL0hlbHZldGljYSA+
+PgplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4g
+CjAwMDAwMDAwNTggMDAwMDAgbiAKMDAwMDAwMDExNSAwMDAwMCBuIAowMDAwMDAwMjQxIDAwMDAw
+IG4gCjAwMDAwMDAzMzggMDAwMDAgbiAKdHJhaWxlcgo8PCAvU2l6ZSA2IC9Sb290IDEgMCBSID4+
+CnN0YXJ0eHJlZgo0MDgKJSVFT0YK
+
+--mixed-anexos
+Content-Type: image/png; name="grafico.png"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="grafico.png"
+
+iVBORw0KGgoAAAANSUhEUgAAAEAAAAAoCAIAAADBrGu+AAAAeUlEQVR42u3PMQqAQBBD0b3/bTyG
+t7EQawWbhS10WDNm4EPKFP+1bT9KrwEAAAAAAAAAAAAAoExcl2slAXd6SUCfXgwwpgMAAMAM8BDk
+DHgV5AkIBLkBwkEAAADIBnwclAmQBOUAhEFqgDwIAAAAs4Cfg2YAFkHB/wlXnlzH7OalPwAAAABJ
+RU5ErkJggg==
+
+--mixed-anexos--
