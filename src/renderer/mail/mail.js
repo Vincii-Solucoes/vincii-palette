@@ -234,8 +234,20 @@ function parseAddresses(text) {
 
 // ---------- estado ----------
 
-// stale: chegou 'changed' desta pasta durante a carga — a resposta em voo pode ser de antes; recarrega ao terminar
-const freshList = () => ({ messages: [], nextCursor: null, total: null, unseen: null, loading: false, loadingMore: false, error: null, moreError: null, search: null, stale: false });
+// stale: chegou 'changed' desta pasta durante a carga — a resposta em voo pode ser de antes; recarrega ao terminar.
+// skippedHead: mensagens que o servidor se recusou a entregar na 1ª página (o motor pula); pages: as páginas seguintes
+// ({ from = UID do cursor que a pediu, skipped }), para a recarga somar só as que ficam inteiras abaixo da página nova;
+// emptyPages: páginas seguidas que não trouxeram nada (a rolagem automática para depois de AUTO_EMPTY_PAGES);
+// uidValidity: da pasta, quando o motor diz (cursor de outra validade não continua a lista); cursorLost: havia mais
+// antigas, mas o servidor não disse onde continuar
+const freshList = () => ({ messages: [], nextCursor: null, total: null, unseen: null, loading: false, loadingMore: false, error: null, moreError: null, search: null, stale: false, skippedHead: 0, pages: [], emptyPages: 0, uidValidity: null, cursorLost: false });
+const AUTO_EMPTY_PAGES = 3;
+const skippedOf = (page) => (page && Number.isInteger(page.skipped) && page.skipped > 0 ? page.skipped : 0);
+/** Cursor "<uidValidity>.<uid>" do motor → { v, uid } (ou null). */
+const parseCursor = (c) => {
+  const m = typeof c === 'string' ? /^(\d+)\.(\d+)$/.exec(c) : null;
+  return m ? { v: m[1], uid: Number(m[2]) } : null;
+};
 
 const state = {
   info: null,
@@ -245,6 +257,11 @@ const state = {
   folders: [],
   foldersLoaded: false,
   foldersError: null,
+  foldersLoading: false,
+  // Pastas que o servidor lista, mas diz que não existem ao abrir (nesta sessão da tela não abrem mais)
+  refusedFolders: new Set(),
+  // Não lidas da Entrada (evento 'unread'), para a Entrada provisória quando as pastas não vieram
+  inboxUnseen: null,
   folder: 'INBOX',
   list: freshList(),
   selectedUid: null,
@@ -265,7 +282,8 @@ let listToken = 0;
 let openToken = 0;
 
 const isMac = () => (state.info ? state.info.platform === 'darwin' : /Mac/.test(navigator.platform));
-const folderByPath = (path) => state.folders.find((f) => f.path === path) || null;
+// A que não abre pelo nome (unreachable) nunca é a pasta aberta (pode ter o mesmo texto de uma que abre)
+const folderByPath = (path) => state.folders.find((f) => f.path === path && !f.unreachable) || null;
 const currentFolder = () => folderByPath(state.folder) || { path: state.folder, name: state.folder === 'INBOX' ? 'Entrada' : state.folder, special: state.folder === 'INBOX' ? 'inbox' : null };
 const inboxPath = () => (state.folders.find((f) => f.special === 'inbox') || { path: 'INBOX' }).path;
 const special = () => currentFolder().special;
@@ -748,6 +766,8 @@ function renderSmtpRow() {
 // ---------- pastas ----------
 
 async function loadFolders() {
+  state.foldersLoading = true;
+  if (!state.foldersLoaded && state.foldersError) renderFolders();
   try {
     const folders = await call('folders', {});
     if (Array.isArray(folders)) {
@@ -757,6 +777,8 @@ async function loadFolders() {
     }
   } catch (err) {
     if (!state.foldersLoaded) state.foldersError = err;
+  } finally {
+    state.foldersLoading = false;
   }
   renderFolders();
   renderListHead();
@@ -773,20 +795,55 @@ function adjustUnseen(path, delta) {
 
 const showCount = (f) => typeof f.unseen === 'number' && f.unseen > 0 && !['sent', 'drafts', 'trash'].includes(f.special);
 
-const folderNodes = new Map(); // caminho → botão da pasta (atualizado no lugar)
+const folderNodes = new Map(); // chave → botão da pasta, ou título da pasta que só agrupa (atualizado no lugar)
 let folderLabel = null;
+let foldersErrorNode = null; // aviso do painel quando as pastas não vieram (criado uma vez: foco e leitor de tela)
+const UNREACHABLE_TITLE = 'O servidor usa um nome que o Palette não consegue abrir';
+const REFUSED_TITLE = 'O servidor não abre esta pasta (diz que ela não existe)';
+// Entrada enquanto a lista de pastas não veio (falhou): a lista dela não depende das outras pastas
+const fallbackInbox = () => ({ path: 'INBOX', name: 'Entrada', special: 'inbox', level: 0, unseen: state.inboxUnseen, noselect: false });
+const isGroup = (folder) => !!folder.noselect && !folder.unreachable;
+// A que não abre pelo nome tem chave própria: o caminho dela (o nome cru) pode ser o texto de uma pasta que abre
+const folderKey = (folder) => (isGroup(folder) ? `\u0000grupo\u0000${folder.path}` : folder.unreachable ? `\u0000cru\u0000${folder.path}` : folder.path);
+
+/**
+ * Pasta \Noselect que agrupa subpastas (mãe implícita, "[Gmail]"): título sem botão. A que existe mas não abre por
+ * causa do nome (unreachable): botão desabilitado com o motivo no title.
+ */
+function folderGroupNode(folder) {
+  const key = folderKey(folder);
+  let node = folderNodes.get(key);
+  if (!node) {
+    node = el('div', { class: 'folder-group', role: 'heading', 'aria-level': '3' }, [el('span', { class: 'ico-slot' }), el('span', { class: 'name' })]);
+    folderNodes.set(key, node);
+  }
+  node.style.setProperty('--level', String(Math.max(0, Math.min(8, Number(folder.level) || 0))));
+  node.title = folder.path;
+  setIcon($('.ico-slot', node), 'folder');
+  const name = folder.name || folder.path;
+  if ($('.name', node).textContent !== name) $('.name', node).textContent = name;
+  return node;
+}
 
 function folderNode(folder) {
-  let node = folderNodes.get(folder.path);
+  if (isGroup(folder)) return folderGroupNode(folder);
+  const key = folderKey(folder);
+  let node = folderNodes.get(key);
   if (!node) {
     node = el('button', { class: 'folder', type: 'button', 'data-path': folder.path }, [el('span', { class: 'ico-slot' }), el('span', { class: 'name' }), el('span', { class: 'count' })]);
-    folderNodes.set(folder.path, node);
+    folderNodes.set(key, node);
   }
-  const count = showCount(folder);
-  const on = folder.path === state.folder;
-  node.className = `folder${on ? ' on' : ''}${count ? ' has-unseen' : ''}${folder.noselect ? ' noselect' : ''}`;
-  node.disabled = !!folder.noselect;
-  node.title = folder.path;
+  // Não abre (nome fora do padrão, ou o servidor disse que não existe): continua focável (aria-disabled, não disabled)
+  // para o teclado e o leitor de tela chegarem ao motivo, no title
+  const refused = !folder.unreachable && state.refusedFolders.has(folder.path);
+  const blocked = !!folder.unreachable || refused;
+  const count = !blocked && showCount(folder);
+  const on = folder.path === state.folder && !blocked;
+  node.className = `folder${on ? ' on' : ''}${count ? ' has-unseen' : ''}${blocked ? ' noselect' : ''}`;
+  node.disabled = false;
+  if (blocked) node.setAttribute('aria-disabled', 'true');
+  else node.removeAttribute('aria-disabled');
+  node.title = folder.unreachable ? `${UNREACHABLE_TITLE} (${folder.path})` : refused ? `${REFUSED_TITLE} (${folder.path})` : folder.path;
   if (on) node.setAttribute('aria-current', 'true');
   else node.removeAttribute('aria-current');
   node.style.setProperty('--level', String(Math.max(0, Math.min(8, Number(folder.level) || 0))));
@@ -799,35 +856,58 @@ function folderNode(folder) {
   return node;
 }
 
+/** Aviso do painel de pastas sem a lista (a Entrada fica em cima dele): um nó só, com o texto e o botão atualizados. */
+function foldersErrorBox() {
+  if (!foldersErrorNode) {
+    foldersErrorNode = el('div', { class: 'folders-error', role: 'alert' }, [
+      el('p', { text: 'Não foi possível carregar as outras pastas.' }),
+      el('p', { class: 'folders-error-detail' }),
+      el('button', { class: 'btn ghost small', type: 'button', text: 'Tentar de novo', onclick: () => loadFolders() }),
+    ]);
+  }
+  const detail = $('.folders-error-detail', foldersErrorNode);
+  const message = (state.foldersError && state.foldersError.message) || '';
+  if (detail.textContent !== message) detail.textContent = message;
+  detail.hidden = !message;
+  const button = $('button', foldersErrorNode);
+  const text = state.foldersLoading ? 'Tentando…' : 'Tentar de novo';
+  if (button.textContent !== text) button.textContent = text;
+  button.disabled = state.foldersLoading;
+  return foldersErrorNode;
+}
+
 function renderFolders() {
   const box = $('#folders');
   if (!state.foldersLoaded) {
-    folderNodes.clear();
     if (state.foldersError) {
-      box.replaceChildren(el('div', { class: 'folders-error' }, [
-        el('p', { text: 'Não foi possível carregar as pastas.' }),
-        el('button', { class: 'btn ghost small', type: 'button', text: 'Tentar de novo', onclick: () => loadFolders() }),
-      ]));
+      // A Entrada continua na tela (e clicável); o erro fica embaixo dela, com "Tentar de novo"
+      const keep = folderNode(fallbackInbox());
+      for (const key of folderNodes.keys()) if (folderNodes.get(key) !== keep) folderNodes.delete(key);
+      reconcile(box, [keep, foldersErrorBox()]);
     } else if (!box.querySelector('.skeleton')) {
+      folderNodes.clear();
       box.replaceChildren(...Array.from({ length: 6 }, () => el('div', { class: 'folder skeleton' }, [el('span', { class: 'sk sk-ico' }), el('span', { class: 'sk sk-line' })])));
     }
     return;
   }
+  foldersErrorNode = null;
   const nodes = [];
-  const paths = new Set();
+  const keys = new Set();
   const hasSpecial = state.folders.some((f) => f.special);
   let labeled = false;
   for (const folder of state.folders) {
-    if (paths.has(folder.path)) continue;
-    paths.add(folder.path);
-    if (!folder.special && hasSpecial && !labeled) {
+    const key = folderKey(folder);
+    if (keys.has(key)) continue;
+    keys.add(key);
+    // "Pastas" antes da primeira pasta comum da raiz (as subpastas da Entrada ou de uma especial ficam junto dela)
+    if (!folder.special && hasSpecial && !labeled && !(Number(folder.level) > 0)) {
       folderLabel = folderLabel || el('div', { class: 'folders-label', text: 'Pastas' });
       nodes.push(folderLabel);
       labeled = true;
     }
     nodes.push(folderNode(folder));
   }
-  for (const path of folderNodes.keys()) if (!paths.has(path)) folderNodes.delete(path);
+  for (const key of folderNodes.keys()) if (!keys.has(key)) folderNodes.delete(key);
   if (!nodes.length) nodes.push(el('p', { class: 'folders-empty', text: 'Nenhuma pasta.' }));
   reconcile(box, nodes);
 }
@@ -872,6 +952,27 @@ function closeDrawer() {
 
 // ---------- lista ----------
 
+/**
+ * O servidor disse que a pasta aberta não existe (apagada ou renomeada em outro aparelho): avisa, volta para a Entrada
+ * e recarrega as pastas. Se a lista nova ainda traz a pasta (o servidor lista, mas não abre), ela fica marcada e sem
+ * abrir nesta sessão — clicar de novo repetiria o vaivém. false = era a própria Entrada (fica o erro na lista).
+ */
+function folderGone(path) {
+  const inbox = inboxPath();
+  if (path === inbox || String(path).toUpperCase() === 'INBOX') return false;
+  const f = folderByPath(path);
+  const name = (f && f.name) || path;
+  toast(`A pasta “${name}” não abriu: o servidor diz que ela não existe. Voltando para a Entrada.`, { error: true });
+  state.folders = state.folders.filter((x) => x.path !== path || x.unreachable);
+  setFolder(inbox, { force: true });
+  loadFolders().then(() => {
+    if (!state.folders.some((x) => x.path === path && !x.unreachable)) return;
+    state.refusedFolders.add(path);
+    renderFolders();
+  });
+  return true;
+}
+
 /** Carrega a 1ª página (ou a busca). keep = recarga em segundo plano: mantém o que já está na tela e a seleção. */
 async function loadList({ keep = false } = {}) {
   const token = ++listToken;
@@ -880,7 +981,7 @@ async function loadList({ keep = false } = {}) {
   const search = list.search;
   const limit = keep && !search ? Math.min(100, Math.max(50, list.messages.length)) : 50;
   list.loadingMore = false;
-  list.moreError = null;
+  if (!keep) list.moreError = null;
   if (!keep || !list.messages.length) {
     list.loading = true;
     list.error = null;
@@ -890,33 +991,60 @@ async function loadList({ keep = false } = {}) {
     }
     renderList();
   }
+  // Até onde a lista já tinha ido (páginas seguintes): a recarga refaz só a 1ª página
+  const prevCursor = list.nextCursor;
+  const prevEnded = !prevCursor && !list.cursorLost && list.messages.length > 0;
   try {
     const page = search
       ? await call('search', { folder, query: search.query, body: !!search.body, limit: 100 })
       : await call('list', { folder, cursor: null, limit });
     if (token !== listToken) return;
     const fresh = Array.isArray(page && page.messages) ? page.messages.filter((m) => m && Number.isInteger(m.uid)) : [];
-    if (keep && !search && list.messages.length && fresh.length >= limit) {
-      // Mantém as páginas mais antigas já carregadas (rolagem infinita) abaixo da página nova
-      const minUid = Math.min(...fresh.map((m) => m.uid));
+    const next = search ? null : parseCursor(page.nextCursor);
+    const prev = parseCursor(prevCursor);
+    const validity = typeof page.uidValidity === 'string' ? page.uidValidity : next ? next.v : null;
+    const sameFolder = !validity || ((!list.uidValidity || list.uidValidity === validity) && (!prev || prev.v === validity));
+    if (keep && !search && next && sameFolder && (list.messages.length || prev)) {
+      // A página nova cobre as UIDs a partir de next.uid; as já carregadas abaixo disso (páginas seguintes) continuam
+      // valendo embaixo dela, e a lista continua de onde já tinha chegado (sem refazer páginas, nem as vazias)
       const have = new Set(fresh.map((m) => m.uid));
-      const tail = list.messages.filter((m) => m.uid < minUid && !have.has(m.uid));
+      const tail = list.messages.filter((m) => m.uid < next.uid && !have.has(m.uid));
       list.messages = fresh.concat(tail);
-      if (!tail.length) list.nextCursor = page.nextCursor || null;
+      // Mesmo cursor de antes (prev.uid === next.uid) também continua: o erro da página seguinte e as vazias valem
+      const further = prev ? prev.uid <= next.uid : prevEnded;
+      if (further) {
+        list.nextCursor = prevCursor;
+        // Só as páginas inteiras abaixo da nova: as recusadas das outras já entram no skipped da página nova
+        list.pages = list.pages.filter((p) => p.from <= next.uid);
+      } else {
+        list.nextCursor = page.nextCursor;
+        list.pages = [];
+        list.moreError = null;
+        list.cursorLost = false;
+        list.emptyPages = !list.messages.length ? 1 : 0;
+      }
     } else {
       list.messages = fresh;
       list.nextCursor = search ? null : page.nextCursor || null;
+      list.pages = [];
+      list.moreError = null;
+      list.cursorLost = !search && !!page.cursorLost;
+      list.emptyPages = !list.messages.length && list.nextCursor ? 1 : 0;
     }
+    if (validity) list.uidValidity = validity;
+    list.skippedHead = skippedOf(page);
     list.total = typeof page.total === 'number' ? page.total : null;
     list.unseen = typeof page.unseen === 'number' ? page.unseen : null;
     list.error = null;
     if (!search && typeof page.unseen === 'number') {
       const f = folderByPath(folder);
       if (f) f.unseen = page.unseen;
+      if (folder === inboxPath()) state.inboxUnseen = page.unseen;
       renderFolders();
     }
   } catch (err) {
     if (token !== listToken) return;
+    if (err.code === 'not-found' && folderGone(folder)) return;
     if (!keep || !list.messages.length) list.error = err;
   } finally {
     if (token === listToken) {
@@ -932,23 +1060,40 @@ async function loadList({ keep = false } = {}) {
 }
 const scheduleListRefresh = debounce(() => loadList({ keep: true }), 400);
 
-async function loadMore() {
+/**
+ * Próxima página (rolagem infinita). Página que não trouxe nada (o servidor recusou entregar todas) conta em
+ * emptyPages: depois de AUTO_EMPTY_PAGES seguidas, só o botão "Carregar mais" (force) continua — rolar ou a lista curta
+ * não pedem página atrás de página sozinhos. Depois de um erro, também só o botão ("Tentar de novo"): rolar não repete
+ * (no BYE do servidor, cada tentativa abre duas conexões).
+ */
+async function loadMore({ force = false } = {}) {
   const list = state.list;
   if (!list.nextCursor || list.loadingMore || list.loading || list.search) return;
+  if (!force && (list.moreError || list.emptyPages >= AUTO_EMPTY_PAGES)) return;
+  if (force) list.emptyPages = 0;
   const token = listToken;
+  const folder = state.folder;
+  const cursor = list.nextCursor;
   list.loadingMore = true;
   list.moreError = null;
-  renderListFoot();
+  if (list.messages.length) renderListFoot();
+  else renderList();
   try {
-    const page = await call('list', { folder: state.folder, cursor: list.nextCursor, limit: 50 });
+    const page = await call('list', { folder, cursor, limit: 50 });
     if (token !== listToken) return;
     const have = new Set(list.messages.map((m) => m.uid));
     const more = (Array.isArray(page && page.messages) ? page.messages : []).filter((m) => m && Number.isInteger(m.uid) && !have.has(m.uid));
     list.messages.push(...more);
     list.nextCursor = page.nextCursor || null;
+    list.cursorLost = !!page.cursorLost;
+    const from = parseCursor(cursor);
+    list.pages.push({ from: from ? from.uid : 0, skipped: skippedOf(page) });
+    list.emptyPages = more.length ? 0 : list.emptyPages + 1;
     if (typeof page.total === 'number') list.total = page.total;
   } catch (err) {
-    if (token === listToken) list.moreError = err;
+    if (token !== listToken) return;
+    if (err.code === 'not-found' && folderGone(folder)) return;
+    list.moreError = err;
   } finally {
     if (token === listToken) {
       list.loadingMore = false;
@@ -958,10 +1103,12 @@ async function loadMore() {
   }
 }
 
-/** Lista mais curta que a área visível: busca a próxima página sem esperar rolagem. */
+/** Lista mais curta que a área visível: busca a próxima página sem esperar rolagem (nunca em páginas vazias sem fim). */
 function fillViewport() {
   const box = $('#list');
-  if (state.list.nextCursor && !state.list.loadingMore && box.scrollHeight <= box.clientHeight + 120) loadMore();
+  const list = state.list;
+  if (!list.nextCursor || list.loadingMore || list.loading || list.moreError || list.emptyPages >= AUTO_EMPTY_PAGES) return;
+  if (box.scrollHeight <= box.clientHeight + 120) loadMore();
 }
 
 let listHeadSig = '';
@@ -1080,8 +1227,30 @@ function renderList() {
     else if (list.error) {
       const offline = ['offline', 'connect', 'auth', 'tls-pin', 'tls-untrusted', 'tls-expired'].includes(list.error.code);
       box.replaceChildren(listState('error', offline ? 'Conta sem conexão' : 'Não foi possível carregar', list.error.message, el('button', { class: 'btn ghost small', type: 'button', text: 'Tentar de novo', onclick: () => loadList() })));
-    } else if (list.search) box.replaceChildren(listState('search', 'Nada encontrado', list.search.body ? `Nenhuma mensagem com “${list.search.query}”.` : `Nenhuma mensagem com “${list.search.query}” no assunto, remetente ou destinatário.`));
-    else box.replaceChildren(listState('empty', `Nada em ${currentFolder().name || 'esta pasta'}`, special() === 'inbox' ? 'Quando chegar e-mail, ele aparece aqui.' : ''));
+    } else if (!list.search && (list.nextCursor || list.loadingMore) && !skippedTotal() && !list.emptyPages && !list.moreError) {
+      // Lista esvaziada aqui (arquivou/apagou as que estavam na tela) com mais antigas no servidor: busca a próxima
+      box.replaceChildren(...Array.from({ length: 3 }, () => el('div', { class: 'msg skeleton' }, [el('span', { class: 'sk sk-av' }), el('div', { class: 'msg-main' }, [el('span', { class: 'sk sk-line w60' }), el('span', { class: 'sk sk-line w90' })])])));
+      if (!list.loadingMore) queueMicrotask(() => loadMore());
+    } else if (!list.search && (list.nextCursor || list.loadingMore)) {
+      // As mais novas vieram todas recusadas pelo servidor, mas há mensagens mais antigas
+      const skipped = skippedTotal();
+      const more = list.loadingMore
+        ? el('div', { class: 'list-foot' }, [el('span', { class: 'spinner small' }), el('span', { text: 'Carregando mais…' })])
+        : list.moreError
+          ? el('div', { class: 'list-foot' }, [el('span', { text: list.moreError.message }), el('button', { class: 'link-btn', type: 'button', text: 'Tentar de novo', onclick: () => loadMore({ force: true }) })])
+          : el('button', { class: 'btn ghost small', type: 'button', text: 'Carregar mais antigas', onclick: () => loadMore({ force: true }) });
+      const title = skipped ? 'O servidor não entregou as mensagens mais recentes' : `Nada em ${currentFolder().name || 'esta pasta'} por enquanto`;
+      box.replaceChildren(listState('empty', title, skipped ? `${skippedText(skipped)}. Elas podem estar danificadas no servidor.` : '', more));
+    } else if (list.search) {
+      // A busca achou, mas o servidor não entregou: dizer quantas (senão parece que não achou nada)
+      const skipped = skippedTotal();
+      const where = list.search.body ? '' : ' no assunto, remetente ou destinatário';
+      if (skipped) box.replaceChildren(listState('search', 'O servidor não entregou o resultado', `${plural(skipped, 'mensagem encontrada', 'mensagens encontradas')} com “${list.search.query}”, mas o servidor não ${skipped === 1 ? 'a entregou' : 'as entregou'} (${skipped === 1 ? 'pode estar danificada' : 'podem estar danificadas'} no servidor).`));
+      else box.replaceChildren(listState('search', 'Nada encontrado', `Nenhuma mensagem com “${list.search.query}”${where}.`));
+    } else {
+      const skipped = skippedTotal();
+      box.replaceChildren(listState('empty', `Nada em ${currentFolder().name || 'esta pasta'}`, skipped ? `${skippedText(skipped)}.` : special() === 'inbox' ? 'Quando chegar e-mail, ele aparece aqui.' : ''));
+    }
     return;
   }
   const outgoing = outgoingFolder();
@@ -1103,12 +1272,23 @@ function renderList() {
   box.scrollTop = scroll;
 }
 
+const skippedTotal = () => (state.list.skippedHead || 0) + state.list.pages.reduce((n, p) => n + (p.skipped || 0), 0);
+const skippedText = (n) => `${plural(n, 'mensagem', 'mensagens')} que o servidor não entregou`;
+
 function listFoot() {
   const list = state.list;
   if (list.loadingMore) return el('div', { class: 'list-foot' }, [el('span', { class: 'spinner small' }), el('span', { text: 'Carregando mais…' })]);
-  if (list.moreError) return el('div', { class: 'list-foot' }, [el('span', { text: list.moreError.message }), el('button', { class: 'link-btn', type: 'button', text: 'Tentar de novo', onclick: () => loadMore() })]);
-  if (list.nextCursor) return el('div', { class: 'list-foot' });
-  return el('div', { class: 'list-foot end', text: list.messages.length > 12 ? 'Fim da lista' : '' });
+  if (list.moreError) return el('div', { class: 'list-foot' }, [el('span', { text: list.moreError.message }), el('button', { class: 'link-btn', type: 'button', text: 'Tentar de novo', onclick: () => loadMore({ force: true }) })]);
+  const skipped = skippedTotal();
+  // Mensagens que o servidor se recusou a entregar (danificadas lá): não aparecem, mas a lista diz quantas
+  const note = skipped ? el('span', { class: 'list-skipped', title: 'O servidor se recusou a entregar estas mensagens (podem estar danificadas no servidor).', text: skippedText(skipped) }) : null;
+  if (list.nextCursor) {
+    const manual = list.emptyPages >= AUTO_EMPTY_PAGES ? el('button', { class: 'link-btn', type: 'button', text: 'Carregar mais', onclick: () => loadMore({ force: true }) }) : null;
+    return el('div', { class: 'list-foot' }, [note, manual]);
+  }
+  // Havia mais antigas, mas o servidor não disse onde continuar: não é o fim da lista
+  const end = list.cursorLost ? el('span', { text: 'O servidor não informou as mensagens mais antigas' }) : list.messages.length > 12 ? el('span', { text: 'Fim da lista' }) : null;
+  return el('div', { class: 'list-foot end' }, end && note ? [end, el('span', { text: '·' }), note] : [end, note]);
 }
 function renderListFoot() {
   const box = $('#list');
@@ -2079,6 +2259,7 @@ function handleEvent(name, data) {
       if (n == null) break;
       const inbox = folderByPath(inboxPath());
       if (inbox) inbox.unseen = n;
+      state.inboxUnseen = n;
       if (state.folder === inboxPath() && !state.list.search) state.list.unseen = n;
       renderFolders();
       renderListHead();
@@ -2087,7 +2268,9 @@ function handleEvent(name, data) {
     case 'changed':
       if (!data || typeof data.folder !== 'string') break;
       scheduleFolders();
-      if (data.folder === state.folder && !state.list.search) {
+      // Lista com erro de recusa do servidor (BYE numa mensagem danificada…): só o "Tentar de novo" repete — cada aviso
+      // da pasta (frequente na Entrada) bateria no mesmo erro, com conexões novas
+      if (data.folder === state.folder && !state.list.search && !(state.list.error && state.list.error.code === 'protocol')) {
         // com a lista carregando, a resposta em voo pode ser de antes da mudança: recarrega quando ela chegar
         if (state.list.loading) state.list.stale = true;
         else scheduleListRefresh();
@@ -2256,7 +2439,7 @@ function wire() {
 
   $('#folders').addEventListener('click', (event) => {
     const button = event.target.closest('.folder[data-path]');
-    if (button && !button.disabled) setFolder(button.dataset.path);
+    if (button && !button.disabled && button.getAttribute('aria-disabled') !== 'true') setFolder(button.dataset.path);
   });
 
   const list = $('#list');

@@ -25,9 +25,11 @@ if (!mail || !mail.checks) {
 // um anexo aberto vai para a Downloads do smoke com a marca de download, sem as travas do editor (rescueSaveAs).
 // Ausente = a etapa parou antes de gravar (veja o erro dela), o smoke parou antes (conta de teste não criada) ou o
 // smoke.json é de uma versão anterior. rescueKeepsEdited só existe quando a etapa "anexos" abriu um anexo: aparece no
-// resumo, mas não é obrigatória.
-const REQUIRED = ['editFormSmtpVisible', 'smtpRowNoSecret', 'smtpOnlyPassword', 'smtpToastCleared', 'rescueSkipsUnopened', 'rescueSaveAs', 'quitTwiceSamePromise'];
-const NEW_CHECKS = ['editFormSmtpVisible', 'smtpRowNoSecret', 'smtpOnlyPassword', 'smtpToastCleared', 'rescueSkipsUnopened', 'rescueKeepsEdited', 'rescueSaveAs', 'quitTwiceSamePromise'];
+// resumo, mas não é obrigatória. 1.5.1: abrir uma pasta comum com mensagens (Clientes/2026) lista as linhas, sem o
+// "Não foi possível carregar" (customFolderRows); a mãe implícita "Recibos & Notas" é título no painel, não botão
+// (foldersImplicitParentHeading).
+const REQUIRED = ['editFormSmtpVisible', 'smtpRowNoSecret', 'smtpOnlyPassword', 'smtpToastCleared', 'rescueSkipsUnopened', 'rescueSaveAs', 'quitTwiceSamePromise', 'customFolderRows', 'foldersImplicitParentHeading'];
+const NEW_CHECKS = ['editFormSmtpVisible', 'smtpRowNoSecret', 'smtpOnlyPassword', 'smtpToastCleared', 'rescueSkipsUnopened', 'rescueKeepsEdited', 'rescueSaveAs', 'quitTwiceSamePromise', 'customFolderRows', 'foldersImplicitParentHeading'];
 const entries = Object.entries(mail.checks);
 const failed = entries.filter(([, value]) => !value);
 const missing = REQUIRED.filter((key) => !(key in mail.checks));

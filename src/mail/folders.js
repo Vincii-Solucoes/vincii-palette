@@ -64,17 +64,22 @@ function displayParts(entry, namespace) {
 
 /**
  * Monta a lista do contrato (§2 folders) a partir das entradas do LIST.
- * entries: [{ path, name, delimiter, parent, parentPath, flags:Set, specialUse, subscribed, status }]
+ * entries: [{ path, name, delimiter, parent, parentPath, flags:Set, specialUse, subscribed, status, unreachable }]
  * namespace: client.namespace ({ prefix, delimiter }) ou null.
+ * unreachable (posto pelo motor): o nome listado não volta igual no comando (mUTF-7 fora do padrão) — a pasta aparece,
+ * mas não abre (noselect) e nunca vira especial.
+ * Pasta \Noselect (mãe implícita, "[Gmail]") só aparece se tiver subpasta comum visível; a tela a mostra como título.
  */
 function buildFolderList(entries, namespace) {
   const list = (entries || []).filter((e) => e && typeof e.path === 'string' && !flagSet(e).has('\\nonexistent'));
-  const byPath = new Map(list.map((e) => [e.path, e]));
+  // O caminho decodificado de uma unreachable é lixo ("P&D" → "P") e pode coincidir com o de uma pasta de verdade
+  const byPath = new Map(list.filter((e) => !e.unreachable || isInbox(e.path)).map((e) => [e.path, e]));
 
   // 1. Especiais: SPECIAL-USE / detecção do imapflow, depois a nossa tabela de nomes (só na raiz ou dentro da INBOX).
   const special = new Map(); // path → tipo
   const taken = new Set();
   for (const e of list) {
+    if (e.unreachable && !isInbox(e.path)) continue;
     let type = null;
     if (isInbox(e.path)) type = 'inbox';
     else if (e.specialUse) type = FLAG_TO_SPECIAL[String(e.specialUse).toLowerCase()] || null;
@@ -89,7 +94,7 @@ function buildFolderList(entries, namespace) {
   }
   const candidates = [];
   for (const e of list) {
-    if (special.has(e.path) || flagSet(e).has('\\noselect')) continue;
+    if (special.has(e.path) || flagSet(e).has('\\noselect') || e.unreachable) continue;
     const parts = displayParts(e, namespace);
     const parentIsInbox = e.parentPath && isInbox(e.parentPath);
     if (parts.length > 1 && !parentIsInbox) continue;
@@ -108,29 +113,44 @@ function buildFolderList(entries, namespace) {
     const parts = displayParts(e, namespace);
     const type = special.get(e.path) || null;
     const flags = flagSet(e);
-    const noselect = flags.has('\\noselect');
+    const unreachable = !!e.unreachable && !isInbox(e.path);
+    const noselect = flags.has('\\noselect') || unreachable;
     const status = e.status && typeof e.status === 'object' && !e.status.error ? e.status : null;
+    // Nome que não volta igual: o decodificado é lixo ("P&D" → "P") — a tela mostra e identifica a pasta pelo listado
+    const raw = unreachable && typeof e.pathAsListed === 'string' && e.pathAsListed ? e.pathAsListed : null;
+    const rawParts = raw ? (e.delimiter ? raw.split(e.delimiter).filter((p) => p !== '') : [raw]) : null;
     return {
       entry: e,
-      path: e.path,
-      name: type ? SPECIAL_NAMES[type] : String(e.name || parts[parts.length - 1] || e.path),
+      // chave da árvore: a unreachable pelo nome listado, separada das outras (pode ter o mesmo texto de uma que abre)
+      key: raw ? `\u0000cru\u0000${raw}` : e.path,
+      raw,
+      path: raw || e.path,
+      name: type ? SPECIAL_NAMES[type] : rawParts ? String(rawParts[rawParts.length - 1] || raw) : String(e.name || parts[parts.length - 1] || e.path),
       parent: e.parentPath && byPath.has(e.parentPath) ? e.parentPath : null,
       delimiter: e.delimiter || null,
       special: type,
       unseen: !noselect && status ? count(status.unseen) : null,
       total: !noselect && status ? count(status.messages) : null,
       noselect,
+      unreachable,
       subscribed: e.subscribed !== false,
       parts,
       children: [],
     };
   });
-  const nodeByPath = new Map(nodes.map((n) => [n.path, n]));
+  const nodeByPath = new Map(nodes.map((n) => [n.key, n]));
+  // Pela forma listada (o pai de uma unreachable sai do nome cru: o decodificado perdeu até o delimitador)
+  const nodeByListed = new Map();
+  for (const n of nodes) if (typeof n.entry.pathAsListed === 'string' && !nodeByListed.has(n.entry.pathAsListed)) nodeByListed.set(n.entry.pathAsListed, n);
+  const rawParent = (n) => {
+    const cut = n.delimiter ? n.raw.lastIndexOf(n.delimiter) : -1;
+    return cut > 0 ? nodeByListed.get(n.raw.slice(0, cut)) || null : null;
+  };
   // Pai de exibição: a INBOX com prefixo de namespace ("INBOX.") não é pai — os filhos dela são raízes.
   const prefix = namespace && namespace.prefix ? String(namespace.prefix) : '';
   const roots = [];
   for (const n of nodes) {
-    let parent = n.parent ? nodeByPath.get(n.parent) : null;
+    let parent = n.raw ? rawParent(n) : n.parent ? nodeByPath.get(n.parent) : null;
     if (parent && prefix && isInbox(parent.path) && n.path.startsWith(prefix)) parent = null;
     if (parent && parent !== n) parent.children.push(n);
     else roots.push(n);
@@ -150,8 +170,9 @@ function buildFolderList(entries, namespace) {
   // Depois as raízes comuns em ordem alfabética, com as subpastas logo abaixo.
   for (const r of sortTree(roots.filter((r) => !r.special))) emit(r, 0);
 
-  // Pastas \Noselect sem nenhuma subpasta visível (ex.: "[Gmail]" quando todas as filhas são especiais) somem.
-  const visible = out.filter(({ n }) => !n.noselect || hasSelectableDescendant(n));
+  // Pastas \Noselect sem nenhuma subpasta visível (ex.: "[Gmail]" quando todas as filhas são especiais) somem; a que
+  // não abre por causa do nome (unreachable) fica, para o usuário saber que existe.
+  const visible = out.filter(({ n }) => !n.noselect || n.unreachable || hasVisibleDescendant(n));
   return visible.map(({ n, level }) => ({
     path: n.path,
     name: n.name,
@@ -162,12 +183,17 @@ function buildFolderList(entries, namespace) {
     unseen: n.unseen,
     total: n.total,
     noselect: n.noselect,
+    unreachable: n.unreachable,
     subscribed: n.subscribed,
   }));
 }
 
-function hasSelectableDescendant(n) {
-  return n.children.some((c) => (!c.noselect && !c.special) || hasSelectableDescendant(c));
+/**
+ * Tem subpasta comum que aparece debaixo dela (selecionável ou que não abre pelo nome), em qualquer nível. As especiais
+ * e o que mora nelas vão para o topo da lista, não contam.
+ */
+function hasVisibleDescendant(n) {
+  return n.children.some((c) => !c.special && (!c.noselect || c.unreachable || hasVisibleDescendant(c)));
 }
 
 /** Caminho da pasta especial (ou null) numa lista já montada por buildFolderList. */

@@ -336,11 +336,27 @@ textarea.input { resize: vertical; min-height: 96px; line-height: 1.5; }
 .folder.on .name { color: var(--teal-text); font-weight: 600; }
 .folder.on .count { background: var(--teal); color: var(--on-teal); }
 .folder.noselect { opacity: 0.55; cursor: default; }
+/* Pasta que só agrupa subpastas (\Noselect: "[Gmail]", mãe implícita): título, não botão */
+.folder-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 30px;
+  padding: 0 10px 0 calc(10px + var(--level, 0) * 14px);
+  color: var(--faint);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: default;
+  user-select: none;
+}
+.folder-group .ico { width: 15px; height: 15px; }
+.folder-group .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .folder.skeleton { pointer-events: none; }
 .folder.skeleton .sk-line { height: 9px; width: 60%; }
 .folders-label { margin: 14px 10px 4px; color: var(--faint); font-size: 10.5px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; }
 .folders-error, .folders-empty { padding: 12px 10px; color: var(--muted); font-size: 12px; }
 .folders-error p { margin: 0 0 10px; }
+.folders-error .folders-error-detail { margin-top: -6px; color: var(--faint); font-size: 11.5px; line-height: 1.45; }
 #drawer-backdrop { position: absolute; inset: 0; z-index: 19; background: var(--backdrop); }
 
 /* ---------- lista ---------- */
@@ -407,6 +423,7 @@ textarea.input { resize: vertical; min-height: 96px; line-height: 1.5; }
 .msg.skeleton .msg-main { gap: 8px; }
 .list-foot { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 48px; padding: 12px; color: var(--faint); font-size: 12px; }
 .list-foot:empty { min-height: 24px; }
+.list-skipped { color: var(--muted); }
 .list-state { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 56px 28px; text-align: center; color: var(--muted); }
 .list-state b { color: var(--heading); font-size: 14px; font-weight: 600; }
 .list-state p { margin: 0 0 6px; font-size: 12.5px; line-height: 1.5; max-width: 280px; }

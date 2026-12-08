@@ -233,6 +233,16 @@ Content-Transfer-Encoding: quoted-printable
 {qp(html)}''')
 
 
+# Pastas comuns semeadas na caixa da ana (seed.py): count mensagens cada, a 1ª não lida
+SEEDED_FOLDERS = [
+    {'path': 'Clientes/2026', 'key': 'clientes', 'count': 3, 'unseen': 1},
+    {'path': 'Orçamentos', 'key': 'orcamentos', 'count': 2, 'unseen': 1},
+    {'path': 'P&D', 'key': 'pd', 'count': 2, 'unseen': 1},
+    {'path': 'Recibos & Notas/2026', 'key': 'recibos', 'count': 2, 'unseen': 1},
+    {'path': '[Projetos]', 'key': 'projetos', 'count': 1, 'unseen': 1},
+]
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     for old in os.listdir(OUT):
@@ -255,7 +265,15 @@ def main():
         'inbox': {'total': fillers + len(fixtures), 'unseen': filler_unseen + len([f for f in fixtures if not f['seen']])},
         'fixtures': fixtures,
         'tracker': {'base': TRACKER, 'imagePaths': IMAGE_PATHS, 'forbiddenPaths': FORBIDDEN_PATHS},
-        'folders': {'special': {'Drafts': 'drafts', 'Sent': 'sent', 'Trash': 'trash', 'Junk': 'junk', 'Archive': 'archive'}, 'other': ['Clientes/2026'], 'delimiter': '/'},
+        'folders': {
+            'special': {'Drafts': 'drafts', 'Sent': 'sent', 'Trash': 'trash', 'Junk': 'junk', 'Archive': 'archive'},
+            'other': [f['path'] for f in SEEDED_FOLDERS],
+            'delimiter': '/',
+            # Pastas comuns da ana com mensagens (seed.py): acento, "&", colchetes, subpasta e mãe implícita
+            'seeded': SEEDED_FOLDERS,
+            'implicitParents': ['Recibos & Notas'],
+            'subject': 'Mensagem semeada {key} {n:02d}',
+        },
     }
     with open(os.path.join(OUT, 'manifest.json'), 'w', encoding='utf-8') as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)

@@ -30,6 +30,8 @@ const FIXTURES = {
   honestHref: 'https://www.exemplo.com.br/ok',
   linkBlock: 140, // altura de cada bloco de link no e-mail; o enganoso é o primeiro elemento do corpo
   filler: (n) => `Mensagem de enchimento ${String(n).padStart(3, '0')}`,
+  // Pasta comum com mensagens (folders.seeded do manifest): abrir uma pasta comum não pode dar "Não foi possível carregar"
+  folder: { path: 'Clientes/2026', total: 3, subject: /^Mensagem semeada clientes \d\d$/ },
 };
 const TRACKER_PORT = 18080;
 const IMAGE_PATHS = new Set(['img', 'srcset', 'picture', 'background', 'css-url', 'css-style-url', 'poster', 'svg-image', 'input-image']);
@@ -539,6 +541,15 @@ async function smokeMail({ result, dir, manager, mail, win, shellJs, delay, shot
     ok('foldersPortuguese', names.inbox === 'Entrada' && names.sent === 'Enviados' && names.drafts === 'Rascunhos' && names.trash === 'Lixeira' && names.junk === 'Spam' && names.archive === 'Arquivo', names);
     ok('foldersInboxFirst', !!folders[0] && folders[0].special === 'inbox');
     ok('foldersCustom', folders.some((f) => f.path === 'Clientes/2026'));
+    // Mãe implícita (folders.implicitParents do manifest): título no painel (role=heading), nunca botão que abre e dá
+    // "não existe"; a filha continua botão
+    const pane = await view.js(`(() => ({
+      titulos: Array.from(document.querySelectorAll('#folders .folder-group'), (n) => ({ texto: n.textContent.trim(), role: n.getAttribute('role') })),
+      botaoMae: !!document.querySelector('#folders button.folder[data-path="Recibos & Notas"]'),
+      filha: !!document.querySelector('#folders button.folder[data-path="Recibos & Notas/2026"]'),
+    }))()`);
+    details.folderGroups = pane;
+    ok('foldersImplicitParentHeading', !!pane && pane.titulos.some((t) => t.texto === 'Recibos & Notas' && t.role === 'heading') && !pane.botaoMae && pane.filha, pane);
     ok('folderInboxUnseen', (folders.find((f) => f.special === 'inbox') || {}).unseen === FIXTURES.inbox.unseen);
     ok('badgeSeeded', !!(await waitFor(() => unread() === FIXTURES.inbox.unseen, 15000)), unread());
     const railBadge = await shellJs(`(() => { const b = document.querySelector('.acc[data-id="${id}"] .badge'); return b ? b.textContent : null; })()`);
@@ -560,6 +571,27 @@ async function smokeMail({ result, dir, manager, mail, win, shellJs, delay, shot
     const p2 = await engine('list', { folder: 'INBOX', limit: 50, cursor: p1.nextCursor });
     const uids = [...p1.messages, ...p2.messages].map((m) => m.uid);
     ok('enginePagination', p1.total === FIXTURES.inbox.total && p1.messages.length === 50 && p2.messages.length === 50 && new Set(uids).size === 100 && uids.every((u, i) => i === 0 || uids[i - 1] > u), { total: p1.total, p1: p1.messages.length, p2: p2.messages.length });
+  });
+
+  // ---------- 3b. Pasta comum com mensagens: abre e lista (sem o estado de erro) e volta para a Entrada ----------
+  await step('pasta comum', async () => {
+    const target = FIXTURES.folder;
+    ok('customFolderListed', folders.some((f) => f.path === target.path));
+    const opened = await openFolder(target.path);
+    const shown = opened
+      ? await waitFor(async () => {
+          const dom = await view.js(`(() => { const l = document.getElementById('list'); if (!l || l.getAttribute('aria-busy') === 'true') return null; return { rows: l.querySelectorAll('.msg:not(.skeleton)').length, error: !!l.querySelector('.list-state.error'), state: (l.querySelector('.list-state') || {}).textContent || '' }; })()`);
+          return dom && (dom.rows > 0 || dom.error || dom.state) ? dom : null;
+        }, 15000, 300)
+      : null;
+    details.customFolder = shown;
+    const s = await view.state();
+    ok('customFolderRows', !!shown && shown.rows === target.total && !shown.error && !!s && s.folder === target.path && s.messages.every((m) => target.subject.test(m.subject)), shown);
+    await openFolder('INBOX');
+    ok('customFolderBackToInbox', !!(await waitFor(async () => {
+      const now = await view.state();
+      return now && now.folder === 'INBOX' && !now.loading && now.messages.some((m) => m.subject === FIXTURES.link);
+    }, 15000, 300)));
   });
 
   // ---------- 4. E-mail com rastreio: iframe isolado, nada sai antes de "Mostrar imagens", depois só imagens ----------

@@ -6,10 +6,11 @@
 //   MAIL_EDGE_ONLY=2,5   roda só os casos com esses números
 //   MAIL_ENGINE=<engine.js>   outro motor (ex.: uma cópia antiga, para ver as conferências falharem; NODE_PATH=node_modules);
 //                             o caso 0 usa o errors.js da mesma pasta
-// Conferências (regressões da revisão da 1.5.0):
+// Conferências (regressões da revisão da 1.5.0 e da 1.5.1):
 //   1. Mensagem "envenenada": o servidor recusa o FETCH de um UID (tagged NO, como o "Some messages could not be
 //      FETCHed" do Gmail) → a seguinte ainda vira 'new', a marca passa dela e a reconexão chega a 'online'. A queda da
-//      conexão no meio do FETCH continua sem perder a mensagem (vem na reconexão, catchUp).
+//      conexão no meio do FETCH continua sem perder a mensagem (vem na reconexão, catchUp). A lista e a busca da pasta
+//      respondem ok sem ela (skipped), a paginação (limit 2 e 1) passa por ela e o log leva só códigos.
 //   2. Cópia em Enviados numa conexão própria: com o APPEND demorando, marcar como lida responde na hora. Prazo do
 //      main já vencido = recusa sem tocar no servidor; prazo que não é número = pedido inválido.
 //   3. Servidor com limite de conexões: (a) a conexão própria da cópia é recusada → a cópia vai pela fila da tela;
@@ -30,6 +31,24 @@
 //      enviou não vai para a caixa nova (avisa 'offline').
 //  11/12. Dois envios e a configuração muda no MESMO servidor (só a senha; só o SMTP) durante a 1ª cópia: as duas vão
 //      para Enviados da mesma caixa, sem aviso.
+//  13. O servidor manda BYE no FETCH da lista (Dovecot 2.3 com o arquivo da mensagem corrompido): uma repetição só e
+//      'protocol' com o motivo (não "sem conexão"), log distinto, a conta segue online e outra pasta abre.
+//  14. Servidor sem LIST-STATUS, 150 pastas e STATUS de 400 ms: folders responde em < 15 s com a contagem da Entrada e
+//      null nas que não couberam; nome listado fora do mUTF-7 ("P&D" cru) aparece sem abrir, "Orçamentos" abre.
+//  15. Isolar as recusadas nos três jeitos de servidor (entrega as boas e NO no fim, como o Gmail; para na 1ª
+//      recusada; NO sem linha nenhuma), com 1, 10 e 40 recusadas e a página inteira recusada: a 1ª página só com boas
+//      e das mais novas, dentro do limite de comandos; a paginação (limit 50 e 7) mostra cada boa uma vez e conta
+//      cada recusada uma vez (as não tentadas ficam para a próxima página, nunca somem); a busca também; log sem a
+//      enxurrada de avisos do imapflow.
+//  16. O servidor recusa até o FETCH só de UID da mensagem danificada (com e sem SEARCH por número de sequência):
+//      o cursor da página segue (limit 1, 2 e 4), sem parar no meio nem perder mensagem.
+//  17. Recusa do comando inteiro ([NONEXISTENT], limite de banda do Gmail, [THROTTLED], NO sem código até no FETCH
+//      só de UID): erro (not-found/protocol) em poucos FETCH, nunca "mensagens que o servidor não entregou".
+//  18. Nomes listados fora do mUTF-7: "P&D" cru aparece e não abre (nem abre a "P" no lugar), "Relatórios" em 8 bits
+//      crus aparece e é tentado (o servidor que não aceita dá not-found), as comuns têm contagem.
+//  19. BYE na busca (SEARCH): uma repetição só e 'protocol' com o motivo; a lista da pasta continua abrindo.
+//  20. LIST-STATUS anunciado e o RETURN recusado (BAD): a listagem cai no LIST simples, a conta lembra e a conexão
+//      seguinte não manda RETURN de novo (contagens pelo STATUS com limite de tempo).
 // As operações da tela vão como o main manda (screen(): prazo = agora + o que o main espera − 2 s; o main desiste no
 // tempo dele). Imprime PASS/FAIL por conferência; código de saída ≠ 0 se alguma falhar. Leva cerca de 2 min.
 const { execFileSync } = require('node:child_process');
@@ -74,6 +93,15 @@ function makeCert() {
 // loginReplies[n] = resposta (NO …) para o n-ésimo LOGIN (contando todos, a partir de 1), uma vez só,
 // appendPlan[i] = { delay, mode } para o i-ésimo APPEND: 'ok' (grava e responde OK depois de delay), 'commit-drop'
 // (grava e derruba sem OK), 'drop' (derruba sem gravar).
+// Sem LIST-STATUS (o imapflow faria um STATUS por pasta): extraFolders = mais pastas comuns, com o nome como vai na
+// linha do LIST (ex.: "P&D" sem o escape do mUTF-7), statusDelay = ms antes de cada resposta de STATUS. byeOnFetchUid =
+// FETCH (com ENVELOPE) que inclui esse UID manda BYE e fecha a conexão (Dovecot 2.3 com o arquivo da mensagem corrompido).
+// Recusas (1.5.1): poisonUids = vários UIDs recusados; poisonMode = 'stream' (entrega as boas e responde NO no fim, como
+// o Gmail), 'abort' (para na 1ª recusada) ou 'silent' (NO sem nenhuma linha); refuseUidOnly = recusa até o FETCH só de
+// UID; seqSearch = entende SEARCH por número de sequência (sem ele, o conjunto é ignorado e vêm todas); fetchReply =
+// resposta (NO …) a todo FETCH com ENVELOPE (recusa do comando inteiro), e a todo FETCH com fetchReplyAll; byeOnSearch =
+// SEARCH por assunto manda BYE; caps = capacidades; listReturnBad = LIST com RETURN (o LIST-STATUS) → BAD. O LIST com um
+// nome exato (o imapflow confere assim se a pasta existe) só devolve essa.
 const CAPS = 'IMAP4rev1 IDLE MOVE UIDPLUS';
 
 function quote(s) {
@@ -98,10 +126,15 @@ const GMAIL_LIMIT = 'NO [UNAVAILABLE] Too many simultaneous connections. (Failur
 const DOVECOT_LIMIT = 'NO [UNAVAILABLE] Maximum number of connections from user+IP exceeded (mail_max_userip_connections=2)';
 const DOVECOT_TEMPFAIL = 'NO [UNAVAILABLE] Temporary authentication failure. [mail.palette.test:2026-12-05 10:00:00]';
 
-function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, maxConnections = 0, limitReply = GMAIL_LIMIT, loginReplies = {}, appendPlan = [], loginDelays = {} } = {}) {
+function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, maxConnections = 0, limitReply = GMAIL_LIMIT, loginReplies = {}, appendPlan = [], loginDelays = {}, extraFolders = [], statusDelay = 0, byeOnFetchUid = null, poisonUids = null, poisonMode = 'stream', refuseUidOnly = false, seqSearch = false, fetchReply = null, fetchReplyAll = false, byeOnSearch = false, caps = CAPS, listReturnBad = false } = {}) {
+  const CAPS = caps;
+  const poisonSet = new Set(poisonUids || (poisonUid ? [poisonUid] : []));
   const folders = new Map();
   for (const [name, special] of [['INBOX', null], ['Sent', '\\Sent'], ['Archive', '\\Archive']]) folders.set(name, { name, special, uidNext: 1, msgs: [] });
-  const srv = { folders, log: [], conns: new Set(), appends: 0, appendsDone: 0, fetchRefused: 0, refusedLogins: 0, server: null, port: 0 };
+  for (const name of extraFolders) folders.set(name, { name, special: null, uidNext: 1, msgs: [] });
+  const srv = { folders, log: [], conns: new Set(), appends: 0, appendsDone: 0, fetchRefused: 0, refusedLogins: 0, byes: 0, server: null, port: 0 };
+  /** FETCH e UID FETCH recebidos até agora. */
+  srv.fetches = () => srv.log.filter((e) => e.cmd === 'FETCH' || e.cmd === 'UID FETCH').length;
   let nextConn = 0;
   let logins = 0;
   let dropArmed = dropFetchOnce;
@@ -193,6 +226,8 @@ function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, m
     const f = folders.get(c.selected);
     const max = f.msgs.length ? f.msgs[f.msgs.length - 1].uid : 0;
     let list = f.msgs.slice();
+    const bareSeq = /^\s*([\d:*,]+)\s*$/.exec(crit);
+    if (seqSearch && bareSeq) list = list.filter((m) => inSet(f.msgs.indexOf(m) + 1, bareSeq[1], f.msgs.length));
     const uidRange = /\bUID\s+([\d:*,]+)/i.exec(crit);
     if (uidRange) list = list.filter((m) => inSet(m.uid, uidRange[1], max));
     if (/\bUNSEEN\b/i.test(crit)) list = list.filter((m) => !m.flags.has('\\Seen'));
@@ -253,25 +288,38 @@ function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, m
         return;
       case 'LIST':
       case 'LSUB':
+        if (listReturnBad && /\bRETURN\b/i.test(rest)) {
+          c.write(`${tag} BAD opções de LIST desconhecidas`);
+          return;
+        }
         if (/""\s+""\s*$/.test(rest)) {
           // LIST "" "": só o delimitador e a raiz (o imapflow sem NAMESPACE deduz o prefixo daqui)
           c.write(`* ${cmd} (\\Noselect) "/" ""`);
           c.write(`${tag} OK`);
           return;
         }
-        for (const x of folders.values()) c.write(`* ${cmd} (\\HasNoChildren${x.special ? ` ${x.special}` : ''}) "/" ${x.name}`);
+        {
+          // Nome exato (sem curinga): só essa pasta, se existir com esse nome como vai na linha
+          const pattern = unquote((/^("(?:[^"\\]|\\.)*"|\S+)\s+("(?:[^"\\]|\\.)*"|\S+)/.exec(rest) || [])[2]);
+          const exact = pattern && !/[*%]/.test(pattern);
+          for (const x of folders.values()) if (!exact || x.name === pattern) c.write(`* ${cmd} (\\HasNoChildren${x.special ? ` ${x.special}` : ''}) "/" ${x.name}`);
+        }
         c.write(`${tag} OK`);
         return;
       case 'STATUS': {
         const name = unquote((/^("(?:[^"\\]|\\.)*"|\S+)/.exec(rest) || [])[1]);
         const x = folders.get(name);
-        if (!x) {
-          c.write(`${tag} NO [NONEXISTENT] não existe`);
-          return;
-        }
-        const unseen = x.msgs.filter((y) => !y.flags.has('\\Seen')).length;
-        c.write(`* STATUS ${x.name} (MESSAGES ${x.msgs.length} UNSEEN ${unseen} UIDNEXT ${x.uidNext} UIDVALIDITY 7)`);
-        c.write(`${tag} OK`);
+        const reply = () => {
+          if (!x) {
+            c.write(`${tag} NO [NONEXISTENT] não existe`);
+            return;
+          }
+          const unseen = x.msgs.filter((y) => !y.flags.has('\\Seen')).length;
+          c.write(`* STATUS ${quote(x.name)} (MESSAGES ${x.msgs.length} UNSEEN ${unseen} UIDNEXT ${x.uidNext} UIDVALIDITY 7)`);
+          c.write(`${tag} OK`);
+        };
+        if (statusDelay) setTimeout(reply, statusDelay);
+        else reply();
         return;
       }
       case 'SELECT':
@@ -303,6 +351,13 @@ function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, m
           c.write(`${tag} BAD sem pasta`);
           return;
         }
+        if (byeOnSearch && /SUBJECT/i.test(rest)) {
+          srv.byes++;
+          srv.log.push({ at: Date.now(), conn: c.id, cmd: 'SEARCH-BYE', line: '' });
+          c.write('* BYE Internal error occurred. Refer to server log for more information.');
+          c.sock.end();
+          return;
+        }
         c.write(`* SEARCH${search(c, rest, byUid).map((n) => ` ${n}`).join('')}`);
         c.write(`${tag} OK`);
         return;
@@ -316,16 +371,40 @@ function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, m
         const max = byUid ? (f.msgs.length ? f.msgs[f.msgs.length - 1].uid : 0) : f.msgs.length;
         const rows = f.msgs.filter((x, i) => inSet(byUid ? x.uid : i + 1, set, max));
         const wantsEnvelope = /ENVELOPE/i.test(rest);
+        if (byeOnFetchUid && wantsEnvelope && rows.some((x) => x.uid === byeOnFetchUid)) {
+          // As linhas antes da mensagem danificada saem; nela o servidor desiste da sessão
+          for (const x of rows) {
+            if (x.uid === byeOnFetchUid) break;
+            c.write(`* ${f.msgs.indexOf(x) + 1} FETCH (UID ${x.uid} FLAGS ${flagList(x)} ENVELOPE ${envelope(x)})`);
+          }
+          srv.byes++;
+          srv.log.push({ at: Date.now(), conn: c.id, cmd: 'FETCH-BYE', line: '' });
+          c.write('* BYE Internal error occurred. Refer to server log for more information.');
+          c.sock.end();
+          return;
+        }
         if (dropArmed && wantsEnvelope && rows.some((x) => x.uid === dropArmed)) {
           dropArmed = null;
           srv.log.push({ at: Date.now(), conn: c.id, cmd: 'FETCH-DERRUBADO', line: '' });
           c.sock.destroy();
           return;
         }
+        if (fetchReply && (wantsEnvelope || fetchReplyAll)) {
+          srv.fetchRefused++;
+          c.write(`${tag} ${fetchReply}`);
+          return;
+        }
+        const refusedHere = (x) => poisonSet.has(x.uid) && (wantsEnvelope || refuseUidOnly);
+        if (poisonMode === 'silent' && rows.some(refusedHere)) {
+          srv.fetchRefused++;
+          c.write(`${tag} NO Some messages could not be FETCHed (Failure)`);
+          return;
+        }
         let poisoned = false;
         for (const x of rows) {
-          if (poisonUid && x.uid === poisonUid && wantsEnvelope) {
+          if (refusedHere(x)) {
             poisoned = true;
+            if (poisonMode === 'abort') break;
             continue;
           }
           const parts = [`UID ${x.uid}`];
@@ -635,6 +714,295 @@ async function poisonCase(cert) {
   const caught = await waitFor(() => eventsOf(A, 'new', mark).find((e) => e.data.messages.some((m) => m.uid === 8)), 15000);
   check('queda no FETCH: a mensagem vem na reconexão (catchUp)', !!caught && caught.data.catchUp === true && imap.cmds('FETCH-DERRUBADO').length === 1, { new: caught && caught.data, estados: statesOf(A, mark) });
   check('e a conta volta a online', !!(await waitFor(() => eventsOf(A, 'state', mark).find((e) => e.data.state === 'online'), 10000)), statesOf(A, mark));
+  // A mesma mensagem recusada não derruba a lista nem a busca da pasta (1.5.1: "Não foi possível carregar" ao abrir a
+  // pasta): a página vem sem ela, com skipped, e a paginação passa por ela
+  mark = events.length;
+  const fetchesBefore = imap.cmds('FETCH').length + imap.cmds('UID FETCH').length;
+  const all = await screen('list', { account: A, folder: 'INBOX', limit: 50 });
+  const uidsOf = (res) => (res && res.ok ? res.value.messages.map((m) => m.uid) : null);
+  const fetches = imap.cmds('FETCH').length + imap.cmds('UID FETCH').length - fetchesBefore;
+  check(
+    'lista da pasta com a recusada: ok, sem ela, skipped 1, fim sem cursor',
+    all.ok && uidsOf(all).join(',') === '8,7,6,4,3,2,1' && all.value.skipped === 1 && all.value.nextCursor == null && all.value.total === 8,
+    all.ok ? { uids: uidsOf(all), skipped: all.value.skipped, cursor: all.value.nextCursor } : describe(all),
+  );
+  check('isolar a recusada custa poucos comandos (o que chegou antes do NO fica)', all.ok && fetches <= 3, { ok: all.ok, fetches });
+  const walk = async (limit) => {
+    const seen = [];
+    let cursor = null;
+    let skipped = 0;
+    let pages = 0;
+    for (; pages < 12; pages++) {
+      const res = await screen('list', { account: A, folder: 'INBOX', limit, cursor });
+      if (!res.ok) return { erro: describe(res), seen, pages };
+      seen.push(...uidsOf(res));
+      skipped += res.value.skipped || 0;
+      cursor = res.value.nextCursor;
+      if (!cursor) break;
+    }
+    return { seen, skipped, pages: pages + 1, fim: !cursor };
+  };
+  for (const limit of [2, 1]) {
+    const w = await walk(limit);
+    check(`paginação com limit ${limit} atravessa a recusada (${limit === 1 ? 'página inteira pulada mantém o cursor' : 'página pela metade'})`, !w.erro && w.fim && (w.seen || []).join(',') === '8,7,6,4,3,2,1' && w.skipped === 1, w);
+  }
+  const found = await screen('search', { account: A, folder: 'INBOX', query: 'a', limit: 50 });
+  check('busca que acha a recusada: ok sem ela (skipped 1)', found.ok && uidsOf(found).join(',') === '8,7,6,4,3,2,1' && found.value.skipped === 1, found.ok ? { uids: uidsOf(found), skipped: found.value.skipped } : describe(found));
+  const listLogs = logsOf(A, mark).filter((l) => /^(lista|busca):/.test(l));
+  const skipLines = listLogs.filter((l) => /recusada\(s\) pelo servidor e pulada\(s\)/.test(l));
+  check(
+    'log da lista/busca: pulada(s) só com códigos e o tipo da pasta',
+    skipLines.length >= 2 && skipLines.every((l) => /\(NO; pasta especial; \d+ comandos\)/.test(l)) && !listLogs.some((l) => /Envenenada|FETCHed|fulano|Failure/i.test(l)),
+    listLogs.slice(0, 4),
+  );
+  await call('forget', { account: A });
+  imap.close();
+}
+
+// ---------- 13. BYE no meio da lista (Dovecot 2.3 com o arquivo da mensagem corrompido) ----------
+async function byeCase(cert) {
+  console.log('== 13. o servidor encerra a conexão (BYE) ao buscar uma mensagem da lista');
+  const imap = createImapServer({ ...cert, byeOnFetchUid: 3 });
+  await imap.listen();
+  for (let i = 1; i <= 5; i++) imap.add('INBOX', { subject: `Pasta com mensagem danificada ${i}`, seen: true });
+  imap.add('Archive', { subject: 'Arquivada', seen: true });
+  const A = 'borda-bye';
+  check('vigia online', await startAccount(A, accountConfig(cert, imap, null)), statesOf(A));
+  const mark = events.length;
+  const t = Date.now();
+  const res = await screen('list', { account: A, folder: 'INBOX', limit: 50 });
+  check(
+    'lista: erro com o motivo (protocol), não "sem conexão"',
+    !res.ok && res.error.code === 'protocol' && /encerrou a conexão/.test(res.error.message),
+    `${describe(res)} em ${secs(Date.now() - t)}`,
+  );
+  await delay(1500);
+  check('uma repetição só, sem laço de reconexões (2 BYE)', imap.byes === 2, { byes: imap.byes });
+  const byeLogs = logsOf(A, mark).filter((l) => /BYE|repetição/.test(l));
+  check('log distinto do BYE (sem o texto do servidor)', byeLogs.some((l) => /\(BYE\)/.test(l)) && byeLogs.some((l) => /de novo na repetição; sem nova tentativa/.test(l)) && !byeLogs.some((l) => /Internal error|danificada/i.test(l)), byeLogs);
+  check('a conta continua online (o vigia não caiu)', !/offline|error/.test(statesOf(A, mark)), statesOf(A, mark));
+  const other = await screen('list', { account: A, folder: 'Archive', limit: 50 });
+  check('outra pasta abre normalmente depois', other.ok && other.value.messages.length === 1, describe(other));
+  await call('forget', { account: A });
+  imap.close();
+}
+
+// ---------- 14. Servidor sem LIST-STATUS, com muitas pastas e STATUS lento ----------
+async function noListStatusCase(cert) {
+  console.log('== 14. pastas sem LIST-STATUS: 150 pastas, STATUS lento');
+  const extra = Array.from({ length: 150 }, (_, i) => `Etiqueta-${String(i).padStart(3, '0')}`);
+  // "P&D" listada crua (sem o escape do mUTF-7: o imapflow pediria "P"); "Orçamentos" em mUTF-7 certo
+  const imap = createImapServer({ ...cert, extraFolders: ['P&D', 'Or&AOc-amentos', ...extra], statusDelay: 400 });
+  await imap.listen();
+  for (let i = 1; i <= 3; i++) imap.add('INBOX', { subject: `Entrada ${i}`, seen: i > 1 });
+  imap.add('Or&AOc-amentos', { subject: 'Orçamento 1', seen: true });
+  const A = 'borda-sem-list-status';
+  check('vigia online', await startAccount(A, accountConfig(cert, imap, null)), statesOf(A));
+  const t = Date.now();
+  const res = await screen('folders', { account: A });
+  const ms = Date.now() - t;
+  const list = res.ok ? res.value : [];
+  const inbox = list.find((f) => f.special === 'inbox');
+  const etiquetas = list.filter((f) => /^Etiqueta-/.test(f.path));
+  const nulls = etiquetas.filter((f) => f.total === null).length;
+  check('folders responde em menos de 15 s', res.ok && ms < 15000, `${describe(res)} em ${secs(ms)}`);
+  check('contagem da Entrada (STATUS dela primeiro)', !!inbox && inbox.total === 3 && inbox.unseen === 1, inbox);
+  const specials = list.filter((f) => f.special === 'sent' || f.special === 'archive');
+  check('especiais com contagem; a maioria das outras sem número (null)', specials.length === 2 && specials.every((f) => f.total === 0) && etiquetas.length === 150 && nulls >= 100, { especiais: specials.map((f) => [f.path, f.total]), nulls, etiquetas: etiquetas.length });
+  const pd = list.find((f) => f.name === 'P&D');
+  check('nome fora do padrão ("P&D" sem escape): aparece, mas não abre', !!pd && pd.noselect === true && pd.unreachable === true && pd.path === 'P&D' && !list.some((f) => f.path === 'P' && !f.noselect), pd || list.slice(0, 8).map((f) => f.path));
+  const orc = list.find((f) => f.path === 'Orçamentos');
+  const opened = orc ? await screen('list', { account: A, folder: orc.path, limit: 50 }) : null;
+  check('nome em mUTF-7 certo ("Orçamentos") abre e lista', !!orc && !orc.noselect && !!opened && opened.ok && opened.value.messages.length === 1, opened ? describe(opened) : list.slice(0, 8).map((f) => f.path));
+  await call('forget', { account: A });
+  imap.close();
+}
+
+// ---------- 15. isolar as recusadas: servidores que param na 1ª, que não mandam nada, muitas recusadas ----------
+const uidsOfPage = (res) => (res && res.ok ? res.value.messages.map((m) => m.uid) : null);
+async function walkList(A, folder, limit, maxPages = 80) {
+  const seen = [];
+  let cursor = null;
+  let skipped = 0;
+  let pages = 0;
+  let lost = false;
+  for (; pages < maxPages; pages++) {
+    const res = await screen('list', { account: A, folder, limit, cursor });
+    if (!res.ok) return { erro: describe(res), seen, pages, skipped };
+    seen.push(...uidsOfPage(res));
+    skipped += res.value.skipped || 0;
+    lost = lost || !!res.value.cursorLost;
+    cursor = res.value.nextCursor;
+    if (!cursor) break;
+  }
+  return { seen, skipped, pages: pages + 1, fim: !cursor, lost };
+}
+const descending = (n, refused) => Array.from({ length: n }, (_, i) => n - i).filter((u) => !refused.has(u));
+
+async function isolationScenario(cert, { label, mode, total, refused, limits = [50], firstMaxFetches = null }) {
+  const imap = createImapServer({ ...cert, poisonUids: [...refused], poisonMode: mode });
+  await imap.listen();
+  for (let i = 1; i <= total; i++) imap.add('INBOX', { subject: `Pagina ${i}`, seen: true });
+  const A = `borda-isolar-${mode}-${refused.size}`;
+  check(`${label}: vigia online`, await startAccount(A, accountConfig(cert, imap, null)), statesOf(A));
+  const mark = events.length;
+  const want = descending(total, refused);
+  const f0 = imap.fetches();
+  const first = await screen('list', { account: A, folder: 'INBOX', limit: 50 });
+  const fetches = imap.fetches() - f0;
+  const top = Array.from({ length: Math.min(50, total) }, (_, i) => total - i);
+  if (firstMaxFetches) {
+    check(
+      `${label}: 1ª página ok sem as recusadas, em até ${firstMaxFetches} FETCH`,
+      first.ok && uidsOfPage(first).join(',') === top.filter((u) => !refused.has(u)).join(',') && first.value.skipped === top.filter((u) => refused.has(u)).length && fetches <= firstMaxFetches,
+      first.ok ? { n: uidsOfPage(first).length, skipped: first.value.skipped, fetches } : describe(first),
+    );
+  } else {
+    // Muitas recusadas: o limite de comandos chega; a página para acima das não tentadas (nenhuma boa some). Com a
+    // página inteira recusada, a 1ª vem vazia, com as puladas contadas e o cursor para seguir
+    const shown = first.ok ? uidsOfPage(first) : [];
+    const progress = first.ok && (shown.length > 0 || (first.value.skipped > 0 && !!first.value.nextCursor));
+    check(`${label}: 1ª página ok, só mensagens boas e das mais novas (ou só puladas e o cursor), em até 41 FETCH`, progress && shown.every((u) => !refused.has(u)) && shown.join(',') === want.slice(0, shown.length).join(',') && fetches <= 41, first.ok ? { n: shown.length, skipped: first.value.skipped, cursor: !!first.value.nextCursor, fetches } : describe(first));
+  }
+  for (const limit of limits) {
+    const w = await walkList(A, 'INBOX', limit);
+    check(
+      `${label}: paginação (limit ${limit}) até o fim mostra todas as boas, uma vez, e conta cada recusada uma vez`,
+      !w.erro && w.fim && !w.lost && w.seen.join(',') === want.join(',') && w.skipped === refused.size,
+      { ...w, seen: w.seen.length, want: want.length, falta: want.filter((u) => !w.seen.includes(u)).slice(0, 8) },
+    );
+  }
+  const found = await screen('search', { account: A, folder: 'INBOX', query: 'Pagina', limit: 50 });
+  const searched = found.ok ? uidsOfPage(found) : [];
+  check(`${label}: busca ok, só boas (o que não veio conta em skipped)`, found.ok && searched.every((u) => !refused.has(u)) && searched.length + found.value.skipped === Math.min(50, total), found.ok ? { n: searched.length, skipped: found.value.skipped } : describe(found));
+  const lines = logsOf(A, mark);
+  check(`${label}: log sem a enxurrada de avisos do imapflow (um por FETCH recusado)`, lines.filter((l) => /^imap aviso: comando recusado/.test(l)).length === 0 && lines.some((l) => /recusada\(s\) pelo servidor e pulada\(s\) \(NO; pasta especial; \d+ comandos\)/.test(l)), lines.slice(0, 5));
+  await call('forget', { account: A });
+  imap.close();
+}
+
+async function isolationCase(cert) {
+  console.log('== 15. isolar as recusadas (para na 1ª, NO sem linhas, muitas recusadas)');
+  await isolationScenario(cert, { label: 'entrega as boas e NO no fim, 10 em 50', mode: 'stream', total: 60, refused: new Set([13, 18, 23, 28, 33, 38, 43, 48, 53, 58]), limits: [50, 7], firstMaxFetches: 1 });
+  await isolationScenario(cert, { label: 'NO sem linhas, 1 recusada', mode: 'silent', total: 60, refused: new Set([37]), limits: [50, 7], firstMaxFetches: 15 });
+  await isolationScenario(cert, { label: 'para na 1ª recusada, 1 recusada', mode: 'abort', total: 60, refused: new Set([37]), limits: [50, 7], firstMaxFetches: 5 });
+  await isolationScenario(cert, { label: 'para na 1ª recusada, 10 em 50', mode: 'abort', total: 50, refused: new Set([3, 8, 13, 18, 23, 28, 33, 38, 43, 48]), firstMaxFetches: 36 });
+  await isolationScenario(cert, { label: 'NO sem linhas, 40 de 50 recusadas', mode: 'silent', total: 60, refused: new Set(Array.from({ length: 50 }, (_, i) => i + 11).filter((u) => u % 5 !== 0)) });
+  await isolationScenario(cert, { label: 'NO sem linhas, página inteira recusada', mode: 'silent', total: 60, refused: new Set(Array.from({ length: 50 }, (_, i) => i + 11)) });
+}
+
+// ---------- 16. cursor quando o servidor recusa até a UID da mensagem ----------
+async function cursorFallbackCase(cert) {
+  console.log('== 16. cursor: o servidor recusa até o FETCH só de UID da mensagem danificada');
+  for (const seqSearch of [true, false]) {
+    const imap = createImapServer({ ...cert, poisonUids: [5], refuseUidOnly: true, seqSearch });
+    await imap.listen();
+    for (let i = 1; i <= 8; i++) imap.add('INBOX', { subject: `Cursor ${i}`, seen: true });
+    const A = `borda-cursor-${seqSearch ? 'com' : 'sem'}-seq`;
+    check(`vigia online (${seqSearch ? 'com' : 'sem'} SEARCH por número)`, await startAccount(A, accountConfig(cert, imap, null)), statesOf(A));
+    for (const limit of [2, 1, 4]) {
+      const w = await walkList(A, 'INBOX', limit);
+      check(
+        `${seqSearch ? 'com' : 'sem'} SEARCH por número, limit ${limit}: todas as boas, a recusada contada uma vez, sem parar no meio`,
+        !w.erro && w.fim && !w.lost && w.seen.join(',') === '8,7,6,4,3,2,1' && w.skipped === 1,
+        w,
+      );
+    }
+    await call('forget', { account: A });
+    imap.close();
+  }
+}
+
+// ---------- 17. recusa do comando inteiro: não isola ----------
+async function commandRefusalCase(cert) {
+  console.log('== 17. recusa do comando inteiro (pasta que sumiu, limite, comando quebrado): erro, sem isolar');
+  const scenarios = [
+    { label: 'NO [NONEXISTENT] em todo FETCH', fetchReply: 'NO [NONEXISTENT] Mailbox gone', code: 'not-found', max: 1 },
+    { label: 'Gmail "Account exceeded command or bandwidth limits"', fetchReply: 'NO [ALERT] Account exceeded command or bandwidth limits. (Failure)', code: 'protocol', max: 1 },
+    { label: 'NO [THROTTLED]', fetchReply: 'NO [THROTTLED] Slow down', code: 'protocol', max: 1 },
+    { label: 'NO sem código em todo FETCH, até no só de UID', fetchReply: 'NO Server error', fetchReplyAll: true, code: 'protocol', max: 4 },
+  ];
+  for (const sc of scenarios) {
+    const imap = createImapServer({ ...cert, fetchReply: sc.fetchReply, fetchReplyAll: !!sc.fetchReplyAll });
+    await imap.listen();
+    for (let i = 1; i <= 12; i++) imap.add('INBOX', { subject: `Tudo recusado ${i}`, seen: true });
+    const A = `borda-comando-${sc.code}-${sc.max}-${scenarios.indexOf(sc)}`;
+    check(`${sc.label}: vigia online`, await startAccount(A, accountConfig(cert, imap, null)), statesOf(A));
+    const f0 = imap.fetches();
+    const res = await screen('list', { account: A, folder: 'INBOX', limit: 50 });
+    const fetches = imap.fetches() - f0;
+    // withWork repete uma vez só na queda de conexão; recusa não repete
+    check(`${sc.label}: erro ${sc.code} (não "mensagens que o servidor não entregou"), em até ${sc.max} FETCH`, !res.ok && res.error.code === sc.code && fetches <= sc.max, { res: describe(res), fetches });
+    await call('forget', { account: A });
+    imap.close();
+  }
+}
+
+// ---------- 18. nomes fora do mUTF-7 com STATUS rápido (sem o orçamento de tempo no meio) ----------
+async function rawNameCase(cert) {
+  console.log('== 18. nomes listados fora do mUTF-7 ("P&D" cru, "Relatórios" em 8 bits), STATUS rápido');
+  const imap = createImapServer({ ...cert, extraFolders: ['P&D', 'Or&AOc-amentos', 'Normal', 'Relatórios'] });
+  await imap.listen();
+  imap.add('Or&AOc-amentos', { subject: 'Orçamento 1', seen: true });
+  const A = 'borda-nomes-crus';
+  check('vigia online', await startAccount(A, accountConfig(cert, imap, null)), statesOf(A));
+  const res = await screen('folders', { account: A });
+  const list = res.ok ? res.value : [];
+  const pd = list.find((f) => f.path === 'P&D');
+  check('"P&D" cru: aparece, não abre, e nada abre a pasta "P" no lugar dela', res.ok && !!pd && pd.noselect && pd.unreachable && !list.some((f) => f.path === 'P'), list.map((f) => [f.path, f.noselect, f.unreachable]));
+  const normal = list.find((f) => f.path === 'Normal');
+  check('as comuns têm contagem quando o STATUS cabe no tempo', !!normal && normal.total === 0, normal);
+  const orc = list.find((f) => f.path === 'Orçamentos');
+  const opened = orc ? await screen('list', { account: A, folder: 'Orçamentos', limit: 50 }) : null;
+  check('"Orçamentos" em mUTF-7 certo abre', !!orc && !orc.noselect && !!opened && opened.ok && opened.value.messages.length === 1, opened ? describe(opened) : null);
+  // 8 bits crus sem "&": vai como o mUTF-7 do mesmo nome (como na 1.5.0); este servidor não aceita → not-found
+  // (a tela marca a pasta), nunca 'protocol' nem outra pasta
+  const raw = list.find((f) => f.path === 'Relatórios');
+  const tried = raw ? await screen('list', { account: A, folder: 'Relatórios', limit: 50 }) : null;
+  check('"Relatórios" em 8 bits crus: aparece para abrir; o servidor que não aceita mUTF-7 dá not-found', !!raw && !raw.noselect && !raw.unreachable && !!tried && !tried.ok && tried.error.code === 'not-found', { raw, tried: tried && describe(tried) });
+  await call('forget', { account: A });
+  imap.close();
+}
+
+// ---------- 19. BYE na busca ----------
+async function byeSearchCase(cert) {
+  console.log('== 19. o servidor encerra a conexão (BYE) na busca');
+  const imap = createImapServer({ ...cert, byeOnSearch: true });
+  await imap.listen();
+  for (let i = 1; i <= 5; i++) imap.add('INBOX', { subject: `Busca ${i}`, seen: true });
+  const A = 'borda-bye-busca';
+  check('vigia online', await startAccount(A, accountConfig(cert, imap, null)), statesOf(A));
+  const mark = events.length;
+  const res = await screen('search', { account: A, folder: 'INBOX', query: 'Busca', limit: 50 });
+  check('busca: protocol com o motivo, depois de uma repetição só', !res.ok && res.error.code === 'protocol' && imap.byes === 2, { res: describe(res), byes: imap.byes });
+  check('log: BYE da busca e "de novo na repetição"', logsOf(A, mark).some((l) => /^busca: o servidor encerrou a conexão \(BYE\)$/.test(l)) && logsOf(A, mark).some((l) => /^busca: .*de novo na repetição; sem nova tentativa/.test(l)), logsOf(A, mark).filter((l) => /^busca/.test(l)));
+  const list = await screen('list', { account: A, folder: 'INBOX', limit: 50 });
+  check('a lista da mesma pasta continua abrindo', list.ok && list.value.messages.length === 5, describe(list));
+  await call('forget', { account: A });
+  imap.close();
+}
+
+// ---------- 20. LIST-STATUS anunciado, RETURN (STATUS) recusado ----------
+async function listStatusRefusedCase(cert) {
+  console.log('== 20. LIST-STATUS anunciado e recusado: a conta lembra (as próximas conexões vão pelo orçamento)');
+  const extra = Array.from({ length: 30 }, (_, i) => `Etiqueta-${String(i).padStart(3, '0')}`);
+  const imap = createImapServer({ ...cert, caps: `${CAPS} LIST-STATUS`, listReturnBad: true, extraFolders: extra, statusDelay: 50 });
+  await imap.listen();
+  imap.add('INBOX', { subject: 'Uma', seen: false });
+  const A = 'borda-list-status-recusado';
+  check('vigia online', await startAccount(A, accountConfig(cert, imap, null)), statesOf(A));
+  const mark = events.length;
+  const first = await screen('folders', { account: A });
+  const inbox1 = first.ok ? first.value.find((f) => f.special === 'inbox') : null;
+  check('1ª listagem ok (o imapflow cai no LIST simples) com a contagem da Entrada', first.ok && !!inbox1 && inbox1.total === 1, describe(first));
+  check('a conta registra que o LIST-STATUS foi recusado', logsOf(A, mark).some((l) => /recusou o LIST-STATUS anunciado/.test(l)), logsOf(A, mark).filter((l) => /^pastas/.test(l)));
+  const returns = () => imap.log.filter((e) => e.cmd === 'LIST' && /\bRETURN\b/i.test(e.line)).length;
+  const before = returns();
+  await call('reconnect', { account: A });
+  await waitFor(() => eventsOf(A, 'state', mark).some((e) => e.data.state === 'online'), 10000);
+  const second = await screen('folders', { account: A });
+  const inbox2 = second.ok ? second.value.find((f) => f.special === 'inbox') : null;
+  check('conexão nova: nenhum LIST com RETURN de novo, contagens pelo orçamento', second.ok && !!inbox2 && inbox2.total === 1 && returns() === before, { res: describe(second), returns: returns() - before });
   await call('forget', { account: A });
   imap.close();
 }
@@ -1059,20 +1427,20 @@ async function main() {
   unitChecks();
   // MAIL_EDGE_ONLY=2,5 roda só esses casos (depuração)
   const only = (process.env.MAIL_EDGE_ONLY || '').split(',').filter(Boolean);
-  const cases = [poisonCase, ownConnectionCase, connectionLimitCase, appendDropCase, answeredOrderCase, tempFailCase, copyLoginTempFailCase, copyAfterReconfigureCase, queuedCopyAfterReconfigureCase, reconfigureDuringSmtpCase, (c) => sameServerReconfigureCase(c, 'senha'), (c) => sameServerReconfigureCase(c, 'smtp')];
+  const cases = [poisonCase, ownConnectionCase, connectionLimitCase, appendDropCase, answeredOrderCase, tempFailCase, copyLoginTempFailCase, copyAfterReconfigureCase, queuedCopyAfterReconfigureCase, reconfigureDuringSmtpCase, (c) => sameServerReconfigureCase(c, 'senha'), (c) => sameServerReconfigureCase(c, 'smtp'), byeCase, noListStatusCase, isolationCase, cursorFallbackCase, commandRefusalCase, rawNameCase, byeSearchCase, listStatusRefusedCase];
   for (const [i, fn] of cases.entries()) if (!only.length || only.includes(String(i + 1))) await fn(cert);
   // Privacidade: nada de senha, assunto ou texto nos logs do motor
   const logs = events.filter((e) => e.name === 'log').map((e) => String(e.data && e.data.message));
-  const leaks = logs.filter((l) => /senha-de-teste|Envenenada|Cópia lenta|Cópia passageira|Cópia trocada|Cópia mesmo|Original|Texto do teste|Linha comprida|bruno@|fulano@|Temporary|Maximum number/i.test(l));
+  const leaks = logs.filter((l) => /senha-de-teste|Envenenada|Cópia lenta|Cópia passageira|Cópia trocada|Cópia mesmo|Original|Texto do teste|Linha comprida|bruno@|fulano@|Temporary|Maximum number|Internal error|danificada|Orçamento|Relatórios|Etiqueta-|P&D|Pagina|Cursor \d|Tudo recusado|Busca \d/i.test(l));
   check('logs do motor sem senha nem conteúdo', leaks.length === 0, leaks.slice(0, 3));
   const r = await call('shutdown', {}, 5000);
   check('shutdown', r.ok, describe(r));
 }
 
 const watchdog = setTimeout(() => {
-  console.log('FAIL tempo total estourado (4 min)');
+  console.log('FAIL tempo total estourado (8 min)');
   process.exit(3);
-}, 4 * 60 * 1000);
+}, 8 * 60 * 1000);
 main()
   .catch((e) => check('exceção no teste', false, e.stack))
   .finally(() => {

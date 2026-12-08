@@ -483,6 +483,37 @@ async function main() {
   strict('folders: contagens da Entrada', bySpecial.inbox && bySpecial.inbox.total === MANIFEST.inbox.total && bySpecial.inbox.unseen === MANIFEST.inbox.unseen, bySpecial.inbox && { total: bySpecial.inbox.total, unseen: bySpecial.inbox.unseen });
   const P = Object.fromEntries(Object.keys(expectNames).map((k) => [k, bySpecial[k] ? bySpecial[k].path : k]));
 
+  // 4b. Pastas comuns semeadas (acento, "&", colchetes, subpasta, mãe implícita) e toda pasta que abre: a lista responde
+  // ok com o total que o servidor dá no STATUS. Cobertura, não regressão: o Dovecot do contêiner não reproduz o
+  // "Não foi possível carregar" da 1.5.0 (recusa de FETCH, BYE, servidor sem LIST-STATUS) — isso fica com os casos
+  // 1, 13, 14 e 15–20 do engine-edge-test.js
+  console.log('== pastas comuns');
+  const seeded = (MANIFEST.folders && MANIFEST.folders.seeded) || [];
+  const missingSeeded = seeded.filter((s) => !folders.some((f) => f.path === s.path && !f.noselect)).map((s) => s.path);
+  strict('folders: pastas comuns semeadas, todas selecionáveis', !missingSeeded.length, missingSeeded.length ? { faltam: missingSeeded, pastas: names } : seeded.map((s) => s.path));
+  for (const parent of (MANIFEST.folders && MANIFEST.folders.implicitParents) || []) {
+    const f = folders.find((x) => x.path === parent);
+    strict(`folders: mãe implícita "${parent}" como título (\\Noselect)`, !!f && f.noselect === true && f.unreachable === false, f || 'ausente');
+  }
+  const wrongLists = [];
+  const selectable = folders.filter((f) => !f.noselect);
+  for (const f of selectable) {
+    const r = await call('list', { account: A, folder: f.path, limit: 50 });
+    const v = value(r);
+    const seed = seeded.find((s) => s.path === f.path);
+    const okList = !!v && typeof v.total === 'number' && (f.total == null || v.total === f.total) && v.messages.length === Math.min(v.total, 50) && !(v.skipped > 0);
+    if (!okList) wrongLists.push({ pasta: f.path, resultado: v ? { total: v.total, status: f.total, n: v.messages.length, skipped: v.skipped } : describe(r) });
+    else if (seed && v.total !== seed.count) wrongLists.push({ pasta: f.path, total: v.total, semeadas: seed.count });
+  }
+  check(`list: as ${selectable.length} pastas que abrem respondem ok com o total do servidor`, !wrongLists.length, wrongLists);
+  const clientes = seeded.find((s) => s.path === 'Clientes/2026');
+  if (clientes) {
+    const v = value(await call('list', { account: A, folder: clientes.path, limit: 2 })) || { messages: [] };
+    const v2 = v.nextCursor ? value(await call('list', { account: A, folder: clientes.path, cursor: v.nextCursor, limit: 2 })) || { messages: [] } : { messages: [] };
+    const subjects = [...v.messages, ...v2.messages].map((m) => m.subject);
+    strict('list: Clientes/2026 paginada (2 + 1), assuntos semeados', v.messages.length === 2 && v2.messages.length === clientes.count - 2 && v2.nextCursor == null && subjects.every((s) => /^Mensagem semeada clientes \d\d$/.test(s)), { p1: v.messages.length, p2: v2.messages.length, fim: v2.nextCursor });
+  }
+
   // 5. Lista paginada, do mais novo para o mais antigo
   console.log('== lista');
   const p1 = value(await call('list', { account: A, folder: 'INBOX', limit: 50 })) || { messages: [] };

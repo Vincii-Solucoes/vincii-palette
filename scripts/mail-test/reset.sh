@@ -1,6 +1,7 @@
 #!/bin/bash
 # palette-mail-reset: volta as caixas do servidor de teste ao estado semeado (Entrada da ana com as fixtures e as
-# 120 mensagens de enchimento; pastas especiais vazias; Clientes/2026) e esvazia o /srv/outbox.
+# 120 mensagens de enchimento; pastas especiais vazias; Clientes/2026 em todos; na ana, as pastas comuns do manifest
+# com mensagens — Clientes/2026, Orçamentos, P&D, "Recibos & Notas/2026" e [Projetos]) e esvazia o /srv/outbox.
 # Derruba antes as sessões IMAP abertas: rode com o Palette e os testes parados.
 #   docker exec palette-mail palette-mail-reset
 set -euo pipefail

@@ -15,6 +15,14 @@ const { pipeline } = require('node:stream/promises');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { ImapFlow } = require('imapflow');
 const nodemailer = require('nodemailer');
+// Funções do próprio imapflow (as que ele usa no SELECT/STATUS): saber se o nome listado volta igual no comando e se o
+// servidor tem LIST-STATUS (contando o IMAP4rev2). Sem elas (outra versão do pacote), as duas conferências ficam de fora
+let imapTools = null;
+try {
+  imapTools = require('imapflow/lib/tools.js');
+} catch {
+  imapTools = null;
+}
 const { MailError, mailError, mapError, logCodes, networkCode, isConnectionLimit } = require('./errors');
 const { tlsOptions, probeCertificate, EHLO_NAME } = require('./tlsprobe');
 const { buildFolderList, findSpecial, personalPath, isInbox } = require('./folders');
@@ -57,6 +65,18 @@ const CACHE_MAX_MESSAGES = 3;
 const CACHE_MAX_BYTES = 80 * 1024 * 1024;
 const NEW_FETCH_MAX = 50;
 const FOLDER_CACHE_TTL = 10 * 60 * 1000;
+// Lista e busca com mensagem que o servidor se recusa a entregar: no máximo isto de comandos FETCH para isolar as
+// recusadas, e só até 3 s antes do prazo da operação (o que não deu tempo conta como pulado)
+const TOLERANT_MAX_COMMANDS = 40;
+const TOLERANT_DEADLINE_MARGIN = 3000;
+// Servidor sem LIST-STATUS: STATUS da Entrada e das especiais primeiro, das outras enquanto couber neste tempo
+const FOLDER_STATUS_BUDGET = 8000;
+// Recusa do comando inteiro, não de uma mensagem: pasta que sumiu, limite/indisponibilidade, servidor pedindo calma,
+// sem permissão (códigos da RFC 5530 e o texto do Gmail "Account exceeded command or bandwidth limits")
+const COMMAND_REFUSAL_CODES = new Set(['UNAVAILABLE', 'LIMIT', 'INUSE', 'THROTTLED', 'OVERQUOTA', 'NONEXISTENT', 'TRYCREATE', 'NOPERM']);
+const COMMAND_REFUSAL_RE = /exceeded|bandwidth|throttl|try again later|rate limit/i;
+// O servidor encerrou a conexão (BYE) de novo na repetição da operação: não é a rede
+const BYE_TEXT = 'O servidor encerrou a conexão ao ler as mensagens desta pasta — pode haver uma mensagem danificada no servidor. Tente de novo mais tarde.';
 // 1º envio: procura o Message-ID em Enviados depois de 2 s, 3,5 s e 5 s (o servidor que grava sozinho já gravou)
 const SENT_CHECK_DELAYS = [2000, 1500, 1500];
 // Servidor que recusou a conexão a mais da cópia em Enviados (limite de conexões): as cópias vão pela fila da conexão
@@ -105,6 +125,75 @@ function cleanLogText(s) {
     .replace(/"[^"]*"/g, '"…"')
     .slice(0, 160)
     .trim();
+}
+
+/** Conjunto IMAP compacto de números em ordem crescente e sem repetição: [1,2,3,5,7,8] → "1:3,5,7:8". */
+function seqSet(items) {
+  const out = [];
+  let start = null;
+  let prev = null;
+  const flush = () => out.push(start === prev ? String(start) : `${start}:${prev}`);
+  for (const n of items) {
+    if (start !== null && n === prev + 1) {
+      prev = n;
+      continue;
+    }
+    if (start !== null) flush();
+    start = n;
+    prev = n;
+  }
+  if (start !== null) flush();
+  return out.join(',');
+}
+
+/** O servidor tem a capacidade (com o IMAP4rev2, que inclui várias, quando o imapflow sabe dizer). */
+function hasCapability(client, cap) {
+  if (imapTools && typeof imapTools.hasCapability === 'function') {
+    try {
+      return !!imapTools.hasCapability(client, cap);
+    } catch {
+      // cai na conferência simples
+    }
+  }
+  return !!(client && client.capabilities && client.capabilities.has(cap));
+}
+
+/**
+ * O nome que o servidor listou não volta igual no comando: sem UTF8=ACCEPT o imapflow decodifica o mUTF-7 da lista e
+ * codifica de novo no SELECT/STATUS. Servidor fora do padrão que lista "&" sem escape ("P&D" → SELECT "P", "RH & DP" →
+ * "RH  DP") faria o comando ir para outra pasta (ou para nenhuma), e o imapflow não tem como mandar o nome cru: a pasta
+ * fica marcada e não abre (unreachable). Só o "&" muda o nome na volta; bytes de 8 bits crus sem "&" ("Orçamentos")
+ * vão como o mUTF-7 do mesmo nome ("Or&AOc-amentos", como na 1.5.0): o servidor que aceita mUTF-7 abre a pasta certa,
+ * o outro responde que ela não existe (a tela marca a pasta) — nunca abre outra.
+ */
+function unreachablePath(client, entry) {
+  if (!imapTools || typeof imapTools.encodePath !== 'function' || !entry || typeof entry.pathAsListed !== 'string') return false;
+  if (!entry.pathAsListed.includes('&')) return false;
+  try {
+    return imapTools.encodePath(client, imapTools.decodePath(client, entry.pathAsListed)) !== entry.pathAsListed;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * O NO/BAD é do comando inteiro (ver COMMAND_REFUSAL_CODES), não de uma mensagem que o servidor não consegue entregar:
+ * isolar pediria dezenas de comandos e esconderia o erro. O imapflow não põe o código da resposta no erro do FETCH: ele
+ * fica no erro (serverResponseCode) para o log e o mapError ([NONEXISTENT] → not-found).
+ */
+function commandRefusal(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (!err.serverResponseCode && imapTools && typeof imapTools.getStatusCode === 'function') {
+    try {
+      const code = imapTools.getStatusCode(err.response);
+      if (code) err.serverResponseCode = code;
+    } catch {
+      // sem código
+    }
+  }
+  if (COMMAND_REFUSAL_CODES.has(String(err.serverResponseCode || '').toUpperCase())) return true;
+  if (err.mailboxMissing || mapError(err).code === 'not-found') return true;
+  return COMMAND_REFUSAL_RE.test(typeof err.responseText === 'string' ? err.responseText.slice(0, 300) : '');
 }
 
 const capabilityList = (client) =>
@@ -221,6 +310,7 @@ function createEngine({ send, env = {} } = {}) {
       work: null,
       queue: Promise.resolve(),
       folderCache: null,
+      noListStatus: false, // o servidor anuncia LIST-STATUS mas recusa o RETURN (STATUS): contagens pelo orçamento
       changedTimers: new Map(),
       logWindow: { start: 0, count: 0, dropped: 0 },
       sentIds: new Map(), // Message-ID → quando o SMTP aceitou (24 h)
@@ -333,6 +423,9 @@ function createEngine({ send, env = {} } = {}) {
         if (entry.err) sink.lastError = entry.err;
         if (!acc) return;
         if (level === 'erro' && !entry.msg) return; // erros sem texto são os que o motor já registra ao tratar
+        // Lista/busca tolerante: cada FETCH recusado viraria uma linha (até 40) e o limite por minuto engoliria o resumo
+        // que o motor escreve no fim (com os códigos e a contagem de comandos)
+        if (sink.quiet > 0 && level === 'aviso' && !entry.msg && entry.err && /^(NO|BAD)$/.test(String(entry.err.responseStatus || ''))) return;
         const msg = cleanLogText(entry.msg || '');
         const codes = entry.err ? logCodes(entry.err) : '';
         acc.log(`imap ${level}: ${msg || 'comando recusado'}${codes ? ` (${codes})` : ''}`);
@@ -353,7 +446,7 @@ function createEngine({ send, env = {} } = {}) {
 
   function newClient(config, secret, acc, purpose, extra = {}) {
     const s = config.imap;
-    const sink = { lastError: null };
+    const sink = { lastError: null, quiet: 0 }; // quiet > 0: lista tolerante em curso (ver imapLogger)
     const options = {
       host: s.host,
       port: s.port,
@@ -902,6 +995,9 @@ function createEngine({ send, env = {} } = {}) {
    * background = trabalho de fundo (cópia em Enviados quando o servidor não aceita a conexão própria dela): o prazo dele
    * conta só desde que começa, e o tempo que ele ocupou a fila não conta no prazo de quem estava esperando atrás (até o
    * deadline de quem espera, nunca além).
+   * fn(client, until) recebe o fim do prazo (epoch ms) para repartir o tempo (lista tolerante, STATUS sem LIST-STATUS).
+   * Conexão encerrada pelo servidor (BYE) na operação e de novo na repetição: não é a rede (uma mensagem danificada no
+   * servidor, como o arquivo corrompido no Dovecot) — 'protocol' com o motivo, e não reconecta mais.
    */
   function withWork(acc, label, fn, { timeout = OP_TIMEOUT, retry = false, deadline = null, background = false } = {}) {
     const cap = Number.isFinite(deadline) ? deadline : Infinity;
@@ -926,6 +1022,7 @@ function createEngine({ send, env = {} } = {}) {
     };
     // startBy = último instante para começar (conexão pronta e primeiro comando da operação)
     const attempts = async (until, startBy) => {
+      let byes = 0;
       for (let attempt = 0; ; attempt++) {
         if (Date.now() >= startBy) {
           acc.log(`${label}: prazo esgotado antes de começar`);
@@ -947,7 +1044,7 @@ function createEngine({ send, env = {} } = {}) {
         }
         let timedOut = false;
         try {
-          return await withTimeout(fn(client), until - Date.now(), () => {
+          return await withTimeout(fn(client, until), until - Date.now(), () => {
             timedOut = true;
             acc.log(`${label}: tempo esgotado`);
             dropWork(acc);
@@ -957,8 +1054,17 @@ function createEngine({ send, env = {} } = {}) {
           if (err instanceof MailError) throw err;
           if (isConnectionLoss(client, err)) {
             dropWork(acc);
+            // BYE do servidor (não a rede): a lista tolerante já registrou o dela; o de outro comando (busca) vai aqui
+            if ((err && err.paletteBye) || client.byeReason) {
+              byes++;
+              if (!(err && err.paletteBye)) acc.log(`${label}: o servidor encerrou a conexão (BYE)`);
+            }
             if (retry && attempt === 0 && !acc.forgotten) continue;
-            acc.log(`${label}: conexão caiu (${logCodes(err)})`);
+            if (byes >= 2) {
+              acc.log(`${label}: o servidor encerrou a conexão de novo na repetição; sem nova tentativa`);
+              throw mailError('protocol', BYE_TEXT);
+            }
+            acc.log(`${label}: conexão caiu${attempt > 0 ? ' de novo na repetição' : ''} (${logCodes(err)})`);
             throw lostError();
           }
           const e = mapError(err, ctxOf(acc.config, 'imap'));
@@ -1004,17 +1110,76 @@ function createEngine({ send, env = {} } = {}) {
     }
   }
 
-  async function loadFolders(acc, client) {
-    const entries = await client.list({ statusQuery: { messages: true, unseen: true } });
+  /**
+   * Pastas com as contagens. Com LIST-STATUS, um comando só. Sem ele, o imapflow faria um STATUS por pasta, em
+   * sequência e sem limite de tempo (165 pastas num servidor lento passam do prazo da tela e o painel inteiro falha):
+   * aqui o LIST vem sem STATUS e as contagens (folderStatuses) cabem num orçamento. until = fim do prazo da operação;
+   * counts = false: só os caminhos (mover, achar Enviados), sem STATUS nenhum.
+   */
+  async function loadFolders(acc, client, { until = Infinity, counts = true } = {}) {
+    const query = { messages: true, unseen: true };
+    // A mesma condição do imapflow para mandar o STATUS no LIST: com XLIST sem SPECIAL-USE ele nunca manda, e cairia no
+    // STATUS por pasta sem limite
+    const xlist = !!(client.capabilities && client.capabilities.has('XLIST')) && !hasCapability(client, 'SPECIAL-USE');
+    const listStatus = counts && !xlist && !acc.noListStatus && hasCapability(client, 'LIST-STATUS') && !client.skipListStatusArgs;
+    let entries;
+    if (listStatus) {
+      try {
+        entries = await client.list({ statusQuery: query });
+      } finally {
+        // Anunciou LIST-STATUS e recusou o RETURN (STATUS): o imapflow lembra só nesta conexão (e fez um STATUS por
+        // pasta); a conta lembra, e as próximas conexões vão pelo orçamento
+        if (client.skipListStatusArgs && !acc.noListStatus) {
+          acc.noListStatus = true;
+          acc.log('pastas: o servidor recusou o LIST-STATUS anunciado; as contagens passam a ir pelo STATUS, com limite de tempo');
+        }
+      }
+    } else entries = await client.list();
+    let unreachable = 0;
+    for (const e of entries) {
+      if (e && unreachablePath(client, e)) {
+        e.unreachable = true;
+        unreachable++;
+      }
+    }
+    if (unreachable) acc.log(`pastas: ${unreachable} com nome fora do padrão (mUTF-7) que o comando não reproduz; ficam sem abrir`);
+    if (counts && !listStatus) await folderStatuses(acc, client, entries, query, Math.min(Date.now() + FOLDER_STATUS_BUDGET, until - TOLERANT_DEADLINE_MARGIN));
     const list = buildFolderList(entries, client.namespace);
     acc.folderCache = { list, at: Date.now() };
     return list;
   }
 
+  /**
+   * STATUS das pastas sem LIST-STATUS: Entrada e especiais primeiro, depois as outras na ordem da lista, enquanto der
+   * tempo (until; um STATUS lento pode passar um pouco dele — o prazo da operação continua valendo). As que ficam sem
+   * STATUS mostram a contagem vazia (null em buildFolderList); pasta que o servidor recusa também. Conexão caída sobe
+   * (o status() do imapflow a engole e devolve false: sem isso a lista sairia "completa" sem contagens e sem repetição).
+   */
+  async function folderStatuses(acc, client, entries, query, until) {
+    const flagsOf = (e) => new Set([...(e.flags || [])].map((f) => String(f).toLowerCase()));
+    const selectable = entries.filter((e) => e && typeof e.path === 'string' && !e.unreachable && !flagsOf(e).has('\\noselect') && !flagsOf(e).has('\\nonexistent'));
+    const rank = (e) => (isInbox(e.path) ? 0 : e.specialUse ? 1 : 2);
+    const order = selectable.map((e, i) => ({ e, i, r: rank(e) })).sort((a, b) => a.r - b.r || a.i - b.i).map((x) => x.e);
+    let done = 0;
+    for (const e of order) {
+      if (Date.now() >= until) break;
+      try {
+        const st = await client.status(e.path, query);
+        if (st && typeof st === 'object') e.status = st;
+      } catch (err) {
+        if (transientFailure(client, err)) throw err;
+      }
+      if (!client.usable) throw Object.assign(new Error('Connection not available'), { code: 'NoConnection' });
+      done++;
+    }
+    if (done < order.length) acc.log(`pastas: servidor sem LIST-STATUS; contagem de ${done} de ${order.length} pastas (as outras ficam sem número)`);
+  }
+
+  /** Caminhos das pastas (cache de 10 min), sem contagens: quem usa só quer o destino de um mover ou Enviados. */
   async function getFolders(acc, client, { fresh = false } = {}) {
     const c = acc.folderCache;
     if (!fresh && c && Date.now() - c.at < FOLDER_CACHE_TTL) return c.list;
-    return loadFolders(acc, client);
+    return loadFolders(acc, client, { counts: false });
   }
 
   const folderExists = (folders, p) => folders.some((f) => f.path === p && !f.noselect);
@@ -1116,6 +1281,7 @@ function createEngine({ send, env = {} } = {}) {
         acc.inbox = { uidValidity: null, maxSeenUid: null };
         acc.unread = null;
         acc.folderCache = null;
+        acc.noListStatus = false;
         purgeCache(id);
       }
       acc.config = config;
@@ -1222,7 +1388,7 @@ function createEngine({ send, env = {} } = {}) {
     async folders(p) {
       const acc = need(p.account);
       const deadline = callerDeadline(p);
-      return withWork(acc, 'pastas', (client) => loadFolders(acc, client), { timeout: OP_TIMEOUT_LONG, retry: true, deadline });
+      return withWork(acc, 'pastas', (client, until) => loadFolders(acc, client, { until }), { timeout: OP_TIMEOUT_LONG, retry: true, deadline });
     },
 
     async list(p) {
@@ -1234,7 +1400,7 @@ function createEngine({ send, env = {} } = {}) {
       return withWork(
         acc,
         'lista',
-        async (client) => {
+        async (client, until) => {
           // Pasta já selecionada: o lock não manda comando e o servidor só entrega EXPUNGE/EXISTS de outro aparelho com
           // um comando que permita (RFC 3501 §7.4.1) — o NOOP traz a pasta em dia antes de ler o total e a página
           const mb = client.mailbox;
@@ -1242,7 +1408,7 @@ function createEngine({ send, env = {} } = {}) {
           const lock = await lockFolder(client, folder);
           try {
             if (wasOpen) await client.noop();
-            return await listPage(acc, client, folder, cursor, limit);
+            return await listPage(acc, client, folder, cursor, limit, until);
           } finally {
             lock.release();
           }
@@ -1261,7 +1427,7 @@ function createEngine({ send, env = {} } = {}) {
       return withWork(
         acc,
         'busca',
-        async (client) => {
+        async (client, until) => {
           const lock = await lockFolder(client, folder);
           try {
             const or = [{ subject: q }, { from: q }, { to: q }];
@@ -1270,9 +1436,9 @@ function createEngine({ send, env = {} } = {}) {
             if (!Array.isArray(found)) throw mailError('protocol', 'O servidor não aceitou a busca.');
             const uids = [...new Set(found.filter((u) => Number.isInteger(u) && u > 0))].sort((a, b) => b - a);
             const pick = uids.slice(0, limit);
-            const messages = pick.length ? await summaries(client, pick) : [];
+            const got = pick.length ? await summaries(acc, client, pick, { until, kind: folderKind(acc, client, folder) }) : { messages: [], skipped: 0 };
             const unseen = await countUnseen(client);
-            return { folder, total: uids.length, unseen, messages, nextCursor: null };
+            return { folder, total: uids.length, unseen, messages: got.messages, nextCursor: null, skipped: got.skipped };
           } finally {
             lock.release();
           }
@@ -1685,29 +1851,234 @@ function createEngine({ send, env = {} } = {}) {
 
   // ---------- partes dos métodos ----------
 
-  async function summaries(client, uids) {
+  /** 'especial' ou 'comum': o log da lista e da busca diz só isso da pasta, nunca o nome. */
+  function folderKind(acc, client, folder) {
+    if (isInbox(folder) || (client.mailbox && client.mailbox.specialUse)) return 'especial';
+    const c = acc.folderCache;
+    return c && c.list.some((f) => f.path === folder && f.special) ? 'especial' : 'comum';
+  }
+
+  /** Roda fn com os avisos de comando recusado do imapflow calados nesta conexão (ver imapLogger). */
+  async function quietly(client, fn) {
+    const sink = sinks.get(client);
+    if (sink) sink.quiet++;
+    try {
+      return await fn();
+    } finally {
+      if (sink) sink.quiet--;
+    }
+  }
+
+  /**
+   * FETCH que sobrevive a mensagem que o servidor se recusa a entregar (Gmail "Some messages could not be FETCHed",
+   * Dovecot [SERVERBUG] com o arquivo danificado…): o NO de uma derruba o comando de todas. As linhas que chegaram antes
+   * do NO ficam, e o jeito como chegaram diz o que falta pedir:
+   * - chegou alguma depois da 1ª que faltou (o Gmail entrega as boas e responde NO no fim): as que faltam são as
+   *   recusadas, sem mais comandos;
+   * - chegaram em ordem e pararam (servidor que desiste na 1ª recusada): a 1ª que faltou é a suspeita e vai sozinha;
+   *   o resto, das mais novas para as mais antigas;
+   * - não chegou nada: metades, a mais nova primeiro. Se nem o índice (FETCH só de UID) da faixa vem, nem a mais nova
+   *   e a mais antiga sozinhas, numa faixa de 3 ou mais, o comando é que falhou (não as mensagens): sobe o erro do
+   *   primeiro. Com 1 ou 2 não dá para separar uma coisa da outra: contam como recusadas (a próxima página segue).
+   * No máximo TOLERANT_MAX_COMMANDS comandos e só até 3 s antes de `until`: o que não deu tempo de pedir volta em
+   * untried (as mais antigas; a lista para acima delas e a próxima página recomeça nelas). O que falta depois de um OK
+   * não é recusa (sumiu da pasta) e não conta. Recusa do comando inteiro ([NONEXISTENT], limite, servidor pedindo
+   * calma: commandRefusal) e falha passageira (conexão caiu, prazo) sobem como vieram; a de um BYE do servidor sai
+   * marcada (paletteBye: withWork decide). items: números de sequência (ou UIDs, com uid) → { rows (só as com ENVELOPE),
+   * refused, untried (crescentes), uidBySeq (o índice, se foi pedido) }. O log leva só códigos e o tipo da pasta (kind).
+   */
+  async function fetchTolerant(acc, client, items, query, { uid = false, until = Infinity, label, kind }) {
+    const all = [...new Set(items)].filter((n) => Number.isInteger(n) && n > 0).sort((a, b) => a - b);
+    const got = new Map();
+    const uidBySeq = new Map();
+    const refused = new Set();
+    const untried = new Set();
+    const keyOf = (r) => (uid ? r.uid : r.seq);
+    let commands = 0;
+    const failure = (err) => {
+      // Não é recusa de uma mensagem: sobe sem isolar (pedir de novo em pedaços só pioraria)
+      if (transientFailure(client, err) || (err && (err.code === 'ETHROTTLE' || err.code === 'NoMailboxSelected'))) {
+        if (!client.usable && client.byeReason) {
+          err.paletteBye = true;
+          acc.log(`${label}: o servidor encerrou a conexão (BYE) no meio da busca (pasta ${kind})`);
+        }
+        return err;
+      }
+      if (commandRefusal(err)) return err;
+      return null;
+    };
+    const run = async (xs) => {
+      commands++;
+      const wanted = new Set(xs);
+      try {
+        for await (const r of client.fetch(seqSet(xs), query, uid ? { uid: true } : {})) {
+          const k = r && keyOf(r);
+          if (wanted.has(k) && r.envelope && !got.has(k)) got.set(k, r);
+        }
+        return null;
+      } catch (err) {
+        const fatal = failure(err);
+        if (fatal) throw fatal;
+        return err;
+      }
+    };
+    /** Só o índice (UID) da faixa: a pasta responde, mesmo sem entregar as mensagens? */
+    const indexProbe = async (xs) => {
+      commands++;
+      try {
+        for await (const r of client.fetch(seqSet(xs), { uid: true }, uid ? { uid: true } : {})) {
+          if (r && Number.isInteger(r.seq) && Number.isInteger(r.uid)) uidBySeq.set(r.seq, r.uid);
+        }
+        return null;
+      } catch (err) {
+        const fatal = failure(err);
+        if (fatal) throw fatal;
+        return err;
+      }
+    };
+    const result = () => ({ rows: [...got.values()], refused: [...refused].sort((a, b) => a - b), untried: [...untried].sort((a, b) => a - b), uidBySeq });
+    if (!all.length) return result();
+    return quietly(client, async () => {
+      const first = await run(all);
+      if (!first) return result();
+      let codes = logCodes(first);
+      const missing = (xs) => xs.filter((x) => !got.has(x) && !refused.has(x));
+      if (!missing(all).length) {
+        acc.log(`${label}: o servidor recusou a busca, mas entregou todas (${codes}; pasta ${kind})`);
+        return result();
+      }
+      acc.log(`${label}: o servidor recusou a busca (${codes}; pasta ${kind}); isolando as recusadas`);
+      const halve = async (xs) => {
+        const mid = xs.length >> 1;
+        await go(xs.slice(mid));
+        await go(xs.slice(0, mid));
+      };
+      // xs = o que o comando que falhou pediu
+      const analyze = async (xs) => {
+        const rest = missing(xs);
+        if (!rest.length) return;
+        if (rest.length === 1) {
+          refused.add(rest[0]);
+          return;
+        }
+        const delivered = xs.filter((x) => got.has(x));
+        if (delivered.some((x) => x > rest[0])) {
+          for (const x of rest) refused.add(x);
+          return;
+        }
+        if (delivered.length) {
+          await go([rest[0]]);
+          await halve(rest.slice(1));
+          return;
+        }
+        await halve(rest);
+      };
+      const go = async (xs) => {
+        if (!xs.length) return;
+        if (commands >= TOLERANT_MAX_COMMANDS || Date.now() >= until - TOLERANT_DEADLINE_MARGIN) {
+          for (const x of xs) untried.add(x);
+          return;
+        }
+        const err = await run(xs);
+        if (!err) return;
+        codes = logCodes(err);
+        await analyze(xs);
+      };
+      if (got.size) await analyze(all);
+      else {
+        // Nada veio: todas recusadas, ou o comando é que falhou
+        if (await indexProbe(all)) {
+          await go([all[all.length - 1]]);
+          if (all.length > 1) await go([all[0]]);
+          if (!got.size && all.length > 2) {
+            acc.log(`${label}: nada veio, nem o índice; o servidor recusou o comando (${logCodes(first)}; pasta ${kind})`);
+            throw first;
+          }
+        }
+        await halve(missing(all));
+      }
+      if (refused.size || untried.size) {
+        const notTried = untried.size ? `; ${untried.size} sem tentar (limite de comandos ou prazo)` : '';
+        acc.log(`${label}: ${refused.size} mensagem(ns) recusada(s) pelo servidor e pulada(s) (${codes}; pasta ${kind}; ${commands} comandos)${notTried}`);
+      }
+      return result();
+    });
+  }
+
+  /** Resumos das UIDs (busca), do mais novo para o mais antigo; a recusada pelo servidor é pulada (e a não tentada). */
+  async function summaries(acc, client, uids, { until = Infinity, kind = 'comum' } = {}) {
     const wanted = new Set(uids);
-    const rows = await client.fetchAll(uids.join(','), SUMMARY_QUERY, { uid: true });
+    const got = await fetchTolerant(acc, client, uids, SUMMARY_QUERY, { uid: true, until, label: 'busca', kind });
     const done = new Set();
-    return rows
+    const messages = got.rows
       .filter((r) => r && wanted.has(r.uid) && r.envelope && !done.has(r.uid) && done.add(r.uid))
       .sort((a, b) => b.uid - a.uid)
       .map(P.summaryFromFetch);
+    return { messages, skipped: got.refused.length + got.untried.length };
   }
 
   /** Quantas mensagens da pasta selecionada têm UID menor que `uid` (= número de sequência do limite da página). */
   async function countBelow(client, uid) {
     if (uid <= 1) return 0;
-    const row = await client.fetchOne(String(uid), { uid: true }, { uid: true });
-    if (row && Number.isInteger(row.seq) && row.uid === uid) return row.seq - 1;
+    try {
+      const row = await client.fetchOne(String(uid), { uid: true }, { uid: true });
+      if (row && Number.isInteger(row.seq) && row.uid === uid) return row.seq - 1;
+    } catch (err) {
+      // O servidor recusou até a UID dessa mensagem (danificada): a contagem vem do SEARCH
+      if (transientFailure(client, err)) throw err;
+    }
     const r = await client.search({ uid: `1:${uid - 1}` }, { uid: true, returnOptions: ['COUNT'] });
     if (Array.isArray(r)) return r.length;
     if (r && typeof r === 'object') return Number(r.count) || 0;
     throw mailError('protocol', 'O servidor recusou a busca.');
   }
 
-  /** Página da lista: do mais novo para o mais antigo, por número de sequência (nunca FETCH 1:*). */
-  async function listPage(acc, client, folder, cursor, limit) {
+  /**
+   * UID da mensagem de número de sequência `seq`: do que já foi lido (known: seq → UID), senão um FETCH só de UID e, se
+   * o servidor recusar até isso, um SEARCH pelo número (só índice, não lê a mensagem). null = não deu para saber.
+   */
+  async function uidAtSeq(client, seq, known) {
+    if (known && Number.isInteger(known.get(seq))) return known.get(seq);
+    try {
+      const row = await client.fetchOne(String(seq), { uid: true });
+      if (row && row.seq === seq && Number.isInteger(row.uid)) return row.uid;
+    } catch (err) {
+      if (transientFailure(client, err)) throw err;
+    }
+    try {
+      const found = await client.search({ seq: String(seq) }, { uid: true });
+      if (Array.isArray(found) && found.length === 1 && Number.isInteger(found[0]) && found[0] > 0) return found[0];
+    } catch (err) {
+      if (transientFailure(client, err)) throw err;
+    }
+    return null;
+  }
+
+  /**
+   * Cursor da próxima página: começa logo abaixo da mensagem de número `floorSeq` (a mais antiga coberta por esta).
+   * Pela UID dela; se o servidor não diz nem isso, pela UID da de baixo + 1 (countBelow dá o mesmo número); por último,
+   * a mais antiga devolvida (a recusada pode ser pedida de novo). Só vale abaixo do cursor atual (a pasta pode ter mudado
+   * no meio). null = não deu para saber.
+   */
+  async function nextCursorAt(client, uidValidity, floorSeq, known, cursor, messages) {
+    const below = (u) => Number.isInteger(u) && u > 0 && (!cursor || u < cursor.uid);
+    const floor = await uidAtSeq(client, floorSeq, known);
+    if (below(floor)) return `${uidValidity}.${floor}`;
+    const under = await uidAtSeq(client, floorSeq - 1, known);
+    if (Number.isInteger(under) && below(under + 1)) return `${uidValidity}.${under + 1}`;
+    if (messages.length) return `${uidValidity}.${messages[messages.length - 1].uid}`;
+    return null;
+  }
+
+  /**
+   * Página da lista: do mais novo para o mais antigo, por número de sequência (nunca FETCH 1:*). Mensagem que o servidor
+   * se recusa a entregar não derruba a página: é pulada e contada (skipped). O cursor da próxima página sai da UID da
+   * mensagem de número `lower` — mesmo pulada, e mesmo com a página inteira pulada —, então a paginação nunca para nela.
+   * Isolamento que não terminou (limite de comandos ou prazo): a página fica só com o que está acima das não tentadas, e
+   * a próxima recomeça nelas. cursorLost = havia mais antigas, mas o servidor não disse onde continuar. uidValidity vai
+   * junto: a recarga da tela só emenda as páginas já carregadas na mesma validade.
+   */
+  async function listPage(acc, client, folder, cursor, limit, until = Infinity) {
     const mb = client.mailbox;
     const uidValidity = String(mb.uidValidity || '0');
     const total = Number(mb.exists) || 0;
@@ -1716,23 +2087,54 @@ function createEngine({ send, env = {} } = {}) {
       if (cursor.uidValidity !== uidValidity) {
         // A pasta foi recriada no servidor: a tela recarrega do começo
         emitChanged(acc, folder);
-        return { folder, total, unseen: await countUnseen(client), messages: [], nextCursor: null };
+        return { folder, total, unseen: await countUnseen(client), messages: [], nextCursor: null, skipped: 0, uidValidity };
       }
-      upper = Math.min(total, await countBelow(client, cursor.uid));
+      upper = Math.min(total, await quietly(client, () => countBelow(client, cursor.uid)));
     }
     let messages = [];
     let nextCursor = null;
+    let skipped = 0;
+    let cursorLost = false;
     if (upper > 0) {
       const lower = Math.max(1, upper - limit + 1);
-      const rows = await client.fetchAll(`${lower}:${upper}`, SUMMARY_QUERY);
+      const seqs = [];
+      for (let n = lower; n <= upper; n++) seqs.push(n);
+      const got = await fetchTolerant(acc, client, seqs, SUMMARY_QUERY, { until, label: 'lista', kind: folderKind(acc, client, folder) });
+      let floorSeq = lower;
+      let rows = got.rows;
+      let refused = got.refused;
+      if (got.untried.length) {
+        const hi = got.untried[got.untried.length - 1];
+        if (hi < upper) {
+          floorSeq = hi + 1;
+          rows = rows.filter((r) => r.seq > hi);
+          refused = refused.filter((n) => n > hi);
+          acc.log(`lista: ${got.untried.length} mensagem(ns) sem tentar ficam para a próxima página`);
+        } else {
+          // Nada resolvido acima delas: contam como puladas, senão a lista não anda
+          refused = refused.concat(got.untried);
+          acc.log(`lista: ${got.untried.length} mensagem(ns) sem tentar contam como puladas (nada acima delas)`);
+        }
+      }
+      skipped = refused.length;
       const done = new Set();
       messages = rows
         .filter((r) => r && Number.isInteger(r.uid) && r.envelope && (!cursor || r.uid < cursor.uid) && !done.has(r.uid) && done.add(r.uid))
         .sort((a, b) => b.uid - a.uid)
         .map(P.summaryFromFetch);
-      if (lower > 1 && messages.length) nextCursor = `${uidValidity}.${messages[messages.length - 1].uid}`;
+      if (floorSeq > 1) {
+        const known = new Map(got.uidBySeq);
+        for (const r of got.rows) if (r && Number.isInteger(r.seq) && Number.isInteger(r.uid)) known.set(r.seq, r.uid);
+        nextCursor = await quietly(client, () => nextCursorAt(client, uidValidity, floorSeq, known, cursor, messages));
+        if (!nextCursor) {
+          cursorLost = true;
+          acc.log('lista: sem a UID do fim da página; a paginação para aqui');
+        }
+      }
     }
-    return { folder, total, unseen: await countUnseen(client), messages, nextCursor };
+    const page = { folder, total, unseen: await countUnseen(client), messages, nextCursor, skipped, uidValidity };
+    if (cursorLost) page.cursorLost = true;
+    return page;
   }
 
   /** Mensagem > 30 MB: References do cabeçalho e as partes de texto (até 2 MB cada). */

@@ -107,8 +107,48 @@
       "Archive": "archive"
     },
     "other": [
-      "Clientes/2026"
+      "Clientes/2026",
+      "Orçamentos",
+      "P&D",
+      "Recibos & Notas/2026",
+      "[Projetos]"
     ],
-    "delimiter": "/"
+    "delimiter": "/",
+    "seeded": [
+      {
+        "path": "Clientes/2026",
+        "key": "clientes",
+        "count": 3,
+        "unseen": 1
+      },
+      {
+        "path": "Orçamentos",
+        "key": "orcamentos",
+        "count": 2,
+        "unseen": 1
+      },
+      {
+        "path": "P&D",
+        "key": "pd",
+        "count": 2,
+        "unseen": 1
+      },
+      {
+        "path": "Recibos & Notas/2026",
+        "key": "recibos",
+        "count": 2,
+        "unseen": 1
+      },
+      {
+        "path": "[Projetos]",
+        "key": "projetos",
+        "count": 1,
+        "unseen": 1
+      }
+    ],
+    "implicitParents": [
+      "Recibos & Notas"
+    ],
+    "subject": "Mensagem semeada {key} {n:02d}"
   }
 }
