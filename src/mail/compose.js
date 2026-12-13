@@ -4,6 +4,8 @@
 const crypto = require('node:crypto');
 const MailComposer = require('nodemailer/lib/mail-composer');
 const { mailError } = require('./errors');
+const sigHtml = require('./signature');
+const sigImage = require('./sigimage');
 
 const MAX_RECIPIENTS = 100;
 const MAX_ATTACHMENTS_BYTES = 25 * 1024 * 1024;
@@ -121,7 +123,74 @@ function validateOutgoing(message) {
     files,
     forward: ref(message.forward, 'encaminhar'),
     replyTo: ref(message.replyTo, 'responder'),
+    ...signatureOf(message.signature),
   };
+}
+
+// ---- assinatura rica (1.6.0) ----
+// O main põe message.signature (nunca a tela): { kind: 'image'|'html', block, text, alt, width, height, link, html,
+// images: [{ n, contentType, data }] }. Conferida de novo aqui; inválida sai da mensagem e o e-mail vai sem ela
+// (resultado 'skipped'), nunca derruba o envio.
+
+const SIG_LIMITS = Object.freeze({ block: 2200, text: 2000, alt: 300, html: 128 * 1024, images: 10, image: 1024 * 1024, total: 1.6 * 1024 * 1024, width: 800, height: 4000 });
+const SIG_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpeg', 'image/gif': 'gif', 'image/webp': 'webp' };
+
+/** message.signature → { signature: limpa | null, signatureState: 'none'|'skipped'|'ok' }. */
+function signatureOf(raw) {
+  if (raw == null) return { signature: null, signatureState: 'none' };
+  const sig = cleanSignature(raw);
+  return sig ? { signature: sig, signatureState: 'ok' } : { signature: null, signatureState: 'skipped' };
+}
+
+function cleanSignature(raw) {
+  if (!raw || typeof raw !== 'object' || (raw.kind !== 'image' && raw.kind !== 'html')) return null;
+  const { kind } = raw;
+  if (typeof raw.block !== 'string' || !raw.block.startsWith('-- \n') || raw.block.length > SIG_LIMITS.block || raw.block.includes('\0') || raw.block.includes('\r')) return null;
+  const text = raw.text == null ? '' : raw.text;
+  if (typeof text !== 'string' || text.length > SIG_LIMITS.text || text.includes('\0')) return null;
+  const alt = raw.alt == null ? '' : raw.alt;
+  if (typeof alt !== 'string' || alt.length > SIG_LIMITS.alt) return null;
+  let link = null;
+  if (raw.link != null && raw.link !== '') {
+    link = typeof raw.link === 'string' ? sigHtml.cleanHref(raw.link) : null;
+    if (!link || !/^https?:/i.test(link)) return null;
+  }
+  if (!Array.isArray(raw.images) || raw.images.length > SIG_LIMITS.images) return null;
+  const images = [];
+  const seen = new Set();
+  let total = 0;
+  for (const img of raw.images) {
+    if (!img || typeof img !== 'object' || !Number.isInteger(img.n) || img.n < 1 || img.n > SIG_LIMITS.images || seen.has(img.n)) return null;
+    if (!(img.data instanceof Uint8Array) || !img.data.length || img.data.length > SIG_LIMITS.image) return null;
+    total += img.data.length;
+    if (total > SIG_LIMITS.total) return null;
+    const type = SIG_TYPES[img.contentType];
+    const info = type && sigImage.imageInfo(img.data);
+    if (!info || info.type !== type) return null; // o tipo vem dos bytes
+    const data = sigImage.stripMetadata(img.data);
+    if (!data) return null;
+    seen.add(img.n);
+    images.push({ n: img.n, contentType: info.contentType, ext: info.ext, data, width: info.width, height: info.height });
+  }
+  if (kind === 'image') {
+    if (images.length !== 1 || images[0].n !== 1) return null;
+    const width = raw.width;
+    const height = raw.height;
+    if (!Number.isInteger(width) || width < 1 || width > SIG_LIMITS.width || !Number.isInteger(height) || height < 1 || height > SIG_LIMITS.height) return null;
+    return { kind, block: raw.block, text, alt, link, width, height, html: null, images };
+  }
+  if (typeof raw.html !== 'string' || !raw.html || Buffer.byteLength(raw.html) > SIG_LIMITS.html) return null;
+  // O HTML guardado tem de sair igual de mais uma limpeza (só cid:sig-N das imagens que vieram); senão, fica de fora
+  let cleaned;
+  try {
+    cleaned = sigHtml.clean(raw.html, { mode: 'stored', images: images.map((i) => i.n) });
+  } catch {
+    return null;
+  }
+  if (cleaned.html !== raw.html || !sigHtml.hasContent(cleaned)) return null;
+  if (cleaned.used.some((n) => !seen.has(n))) return null;
+  const used = new Set(cleaned.used);
+  return { kind, block: raw.block, text, alt, link: null, width: null, height: null, html: raw.html, images: images.filter((i) => used.has(i.n)) };
 }
 
 // ---- texto → HTML ----
@@ -434,19 +503,21 @@ const QUOTE_OPEN = '<blockquote type="cite" style="margin:0 0 0 .8ex;border-left
 // vai sem blocos de citação, com os ">" como texto. Conversas reais ficam muito abaixo.
 const QUOTE_OPEN_MAX = 4000;
 
-/** Texto do editor → HTML simples: escapado, linhas com ">" viram <blockquote>, links clicáveis. */
-function textToHtml(text) {
+/**
+ * Pedaço do texto do editor → HTML: escapado, linhas com ">" viram <blockquote>, links clicáveis. st.opened conta as
+ * aberturas de citação de todos os pedaços da mesma mensagem (o limite vale para o e-mail inteiro).
+ */
+function bodyFragment(text, st = { opened: 0 }) {
   const lines = String(text || '')
     .replace(/\r\n?/g, '\n')
     .split('\n');
   let html = '';
   let depth = 0;
-  let opened = 0;
   let pendingBreak = false;
   for (const line of lines) {
     let level = 0;
     let rest = line;
-    if (line.charCodeAt(0) === 0x3e && opened < QUOTE_OPEN_MAX) {
+    if (line.charCodeAt(0) === 0x3e && st.opened < QUOTE_OPEN_MAX) {
       // (antes, uma regex com "." para o resto da linha não casava com U+2028/U+2029 e o envio caía)
       const prefix = /^(?:>[ \t]?)*/.exec(line)[0];
       for (let i = 0; i < prefix.length && level < 20; i++) if (prefix.charCodeAt(i) === 0x3e) level++;
@@ -456,7 +527,7 @@ function textToHtml(text) {
       while (depth < level) {
         html += QUOTE_OPEN;
         depth++;
-        opened++;
+        st.opened++;
       }
       while (depth > level) {
         html += '</blockquote>';
@@ -472,7 +543,99 @@ function textToHtml(text) {
     html += '</blockquote>';
     depth--;
   }
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><div style="font-family:Arial,Helvetica,sans-serif;font-size:14px">${html}</div></body></html>`;
+  return html;
+}
+
+const htmlEnvelope = (inner) => `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><div style="font-family:Arial,Helvetica,sans-serif;font-size:14px">${inner}</div></body></html>`;
+
+/** Texto do editor → HTML simples (sem assinatura rica). */
+function textToHtml(text) {
+  return htmlEnvelope(bodyFragment(text));
+}
+
+// Onde começa a citação no texto do editor: a mesma regra do composeParts da tela (cabeçalho "Em …, Fulano escreveu:"
+// seguido de linha ">", ou o de encaminhar; sem eles, o bloco de linhas ">" que vai até o fim)
+const QUOTE_HEAD_RE = /^Em .{1,400} escreveu:$/;
+const FORWARD_HEAD = '---------- Mensagem encaminhada ----------';
+
+function quoteStart(text) {
+  let pos = 0;
+  const lines = [];
+  for (const line of text.split('\n')) {
+    lines.push({ line, at: pos });
+    pos += line.length + 1;
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const { line, at } = lines[i];
+    if (line === FORWARD_HEAD || (QUOTE_HEAD_RE.test(line) && i + 1 < lines.length && lines[i + 1].line.startsWith('>'))) return at;
+  }
+  let start = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].line.startsWith('>')) start = i;
+    else if (lines[i].line.trim()) break;
+  }
+  return start >= 0 ? lines[start].at : text.length;
+}
+
+/**
+ * Primeira ocorrência de block no texto que começa no início de uma linha, termina no fim de uma linha (ou do texto)
+ * e fica antes da citação; -1 se não há (o usuário editou ou tirou a assinatura). O(n).
+ */
+function findBlock(text, block) {
+  if (!block || typeof text !== 'string') return -1;
+  const src = text.replace(/\r\n?/g, '\n');
+  const limit = quoteStart(src);
+  for (let i = src.indexOf(block); i >= 0 && i + block.length <= limit; i = src.indexOf(block, i + 1)) {
+    const end = i + block.length;
+    if ((i === 0 || src[i - 1] === '\n') && (end === src.length || src[end] === '\n')) return i;
+  }
+  return -1;
+}
+
+const escapeAttrValue = (s) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/**
+ * A parte rica da assinatura em HTML: <div class="palette-signature"> com o texto e a imagem (com link, se houver) ou
+ * o HTML importado. srcFor(n) dá o endereço da imagem n (cid: no envio, data: na prévia). Sem a linha "-- ".
+ */
+function signatureFragment(sig, srcFor, st = { opened: 0 }) {
+  let inner;
+  if (sig.kind === 'image') {
+    const text = sig.text.replace(/\r\n?/g, '\n').replace(/^\n+|\s+$/g, '');
+    const img = `<img src="${escapeAttrValue(srcFor(1))}" alt="${escapeAttrValue(sig.alt.replace(/[\u0000-\u001f\u007f]/g, ' '))}" width="${sig.width}" height="${sig.height}" style="display:block;border:0;height:auto;max-width:100%">`;
+    inner = (text ? `${bodyFragment(text, st)}<br>` : '') + (sig.link ? `<a href="${escapeAttrValue(sig.link)}">${img}</a>` : img);
+  } else {
+    inner = sig.html.replace(/src="cid:sig-(\d+)"/g, (_m, n) => `src="${escapeAttrValue(srcFor(Number(n)))}"`);
+  }
+  return `<div class="palette-signature">${inner}</div>`;
+}
+
+/**
+ * HTML da mensagem com a assinatura rica no lugar do bloco "-- " do texto. → { html, placed } (placed false: bloco não
+ * achado, o HTML é o do texto como está).
+ */
+function messageHtml(text, sig, srcFor) {
+  const st = { opened: 0 };
+  const src = String(text || '').replace(/\r\n?/g, '\n');
+  const at = sig ? findBlock(src, sig.block) : -1;
+  if (at < 0) return { html: htmlEnvelope(bodyFragment(src, st)), placed: false };
+  const before = src.slice(0, at);
+  // a quebra que fecha a última linha do bloco vira o fim do <div> (bloco): sem ela sobraria uma linha em branco
+  const after = src.slice(at + sig.block.length).replace(/^\n/, '');
+  const html = bodyFragment(before, st) + signatureFragment(sig, srcFor, st) + bodyFragment(after, st);
+  return { html: htmlEnvelope(html), placed: true };
+}
+
+/** Prévia: o mesmo fragmento do envio, com data: no lugar dos cids. */
+function signaturePreviewHtml(raw) {
+  const sig = cleanSignature(raw);
+  if (!sig) return null;
+  const byN = new Map(sig.images.map((i) => [i.n, i]));
+  const srcFor = (n) => {
+    const img = byN.get(n);
+    return img ? `data:${img.contentType};base64,${Buffer.from(img.data).toString('base64')}` : '';
+  };
+  return signatureFragment(sig, srcFor);
 }
 
 // ---- MIME ----
@@ -486,13 +649,33 @@ function messageIdFor(email) {
 
 /**
  * Monta o MIME. msg = saída de validateOutgoing; from = { name, address }; attachments = [{ filename, content:
- * Buffer, contentType? }]. Devolve { raw (sem Bcc), rawWithBcc, messageId, envelope: { from, to } }. Message-ID: o
- * da opção, senão o que veio na mensagem (msg.messageId, o da tela), senão um novo.
+ * Buffer, contentType? }]. Devolve { raw (sem Bcc), rawWithBcc, messageId, envelope: { from, to }, signature:
+ * 'placed'|'missing'|'skipped'|'none' }. Message-ID: o da opção, senão o que veio na mensagem (msg.messageId, o da
+ * tela), senão um novo. Assinatura: a da opção, senão msg.signature (limpa pelo validateOutgoing).
  */
-async function buildMime(msg, from, attachments, { messageId, date } = {}) {
+async function buildMime(msg, from, attachments, { messageId, date, signature } = {}) {
   const id = messageId || msg.messageId || messageIdFor(from.address);
   const when = date || new Date();
   const baseBoundary = crypto.randomBytes(8).toString('hex');
+  // Assinatura rica: o bloco "-- " do texto vira a parte em HTML, com as imagens em multipart/related (cid: gerado
+  // uma vez, o mesmo no raw e no rawWithBcc). O text/plain vai como está.
+  const sig = signature === undefined ? msg.signature || null : signature;
+  const cids = new Map();
+  if (sig) {
+    const salt = crypto.randomBytes(6).toString('hex');
+    for (const img of sig.images) cids.set(img.n, `sig${img.n}.${salt}@palette.invalid`);
+  }
+  const body = messageHtml(msg.text, sig, (n) => `cid:${cids.get(n)}`);
+  const related = sig && body.placed
+    ? sig.images.map((img) => ({
+        filename: `assinatura-${img.n}.${img.ext === 'jpeg' ? 'jpg' : img.ext}`,
+        content: Buffer.from(img.data),
+        contentType: img.contentType,
+        cid: cids.get(img.n),
+        contentDisposition: 'inline',
+      }))
+    : [];
+  const state = msg.signatureState === 'skipped' ? 'skipped' : !sig ? 'none' : body.placed ? 'placed' : 'missing';
   const data = {
     from: from.name ? { name: from.name, address: from.address } : from.address,
     to: msg.to,
@@ -500,18 +683,20 @@ async function buildMime(msg, from, attachments, { messageId, date } = {}) {
     bcc: msg.bcc,
     subject: msg.subject,
     text: msg.text,
-    html: textToHtml(msg.text),
+    html: body.html,
     messageId: id,
     date: when,
     baseBoundary,
     disableFileAccess: true,
     disableUrlAccess: true,
-    attachments: attachments.map((a) => ({
-      filename: a.filename,
-      content: a.content,
-      contentType: a.contentType,
-      contentDisposition: 'attachment',
-    })),
+    attachments: attachments
+      .map((a) => ({
+        filename: a.filename,
+        content: a.content,
+        contentType: a.contentType,
+        contentDisposition: 'attachment',
+      }))
+      .concat(related),
   };
   if (msg.inReplyTo) data.inReplyTo = msg.inReplyTo;
   if (msg.references.length) data.references = msg.references;
@@ -522,13 +707,21 @@ async function buildMime(msg, from, attachments, { messageId, date } = {}) {
   };
   const raw = await build(false);
   const rawWithBcc = msg.bcc.length ? await build(true) : raw;
-  return { raw, rawWithBcc, messageId: id, envelope: { from: from.address, to: msg.recipients } };
+  return { raw, rawWithBcc, messageId: id, envelope: { from: from.address, to: msg.recipients }, signature: state };
 }
 
 module.exports = {
   validateOutgoing,
   buildMime,
   textToHtml,
+  bodyFragment,
+  findBlock,
+  quoteStart,
+  signatureFragment,
+  signaturePreviewHtml,
+  cleanSignature,
+  messageHtml,
+  SIG_LIMITS,
   isValidAddress,
   isValidMessageId,
   cleanFilename,

@@ -6,6 +6,7 @@ const path = require('node:path');
 const { mailError } = require('./errors');
 const { normalizePin } = require('./tlsprobe');
 const { isValidAddress } = require('./compose');
+const criteria = require('./criteria');
 
 const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 const HOST_RE = /^[a-z0-9.-]{1,253}$/;
@@ -95,14 +96,79 @@ function folder(value) {
   return value;
 }
 
+// Nome de pasta (criar/renomear): sem controles C0/C1, sem marcas de direção nem invisíveis (o nome apareceria
+// diferente do que é: toda a formatação Cf — ZWSP, RLO, U+2060–2064, hífen suave, ALM, U+180E… —, o CGJ U+034F, os
+// preenchedores Hangul e os separadores de linha/parágrafo) e sem os curingas do LIST (* %) nem a barra invertida
+// (escape de string IMAP em muitos servidores). O delimitador do servidor é conferido pelo motor (depende da conta).
+const FOLDER_NAME_MAX = 100;
+const FOLDER_INVISIBLE = '\\p{Cf}\\u034f\\u115f\\u1160\\u3164\\uffa0\\u2028\\u2029';
+const FOLDER_NAME_BAD_RE = new RegExp(`[\\p{Cc}${FOLDER_INVISIBLE}*%\\\\]`, 'u');
+const FOLDER_INVISIBLE_RE = new RegExp(`[${FOLDER_INVISIBLE}]`, 'gu');
+
+/**
+ * Chave de comparação de nomes de pasta (repetida?): como o nome aparece na tela — NFKC (largura, ligaduras, espaço
+ * não separável), sem invisíveis, espaços juntos — e sem caixa nem acento. "Clientes" + U+2060 bate com "Clientes".
+ */
+function folderNameKey(value) {
+  return String(value == null ? '' : value)
+    .normalize('NFKC')
+    .replace(FOLDER_INVISIBLE_RE, '')
+    .replace(/\s+/gu, ' ')
+    .normalize('NFD')
+    .replace(/\p{M}+/gu, '')
+    .toLowerCase()
+    .trim();
+}
+
+/** Nome de uma pasta (o último pedaço do caminho): NFC, aparado, de 1 a 100 caracteres. */
+function folderName(value) {
+  if (typeof value !== 'string') throw invalid('Nome de pasta inválido.');
+  const name = value.normalize('NFC').trim();
+  if (!name) throw invalid('Dê um nome à pasta.');
+  if ([...name].length > FOLDER_NAME_MAX) throw invalid(`O nome da pasta pode ter até ${FOLDER_NAME_MAX} caracteres.`);
+  if (FOLDER_NAME_BAD_RE.test(name)) throw invalid('O nome não pode ter * % \\ nem caracteres invisíveis.');
+  if (name === '.' || name === '..') throw invalid('Esse nome não serve para pasta.');
+  return name;
+}
+
+/** Pasta de cima (criar/renomear): null = no topo; senão um caminho como o de folder(). */
+function parentPath(value) {
+  if (value == null) return null;
+  return folder(value);
+}
+
+/** Contagem confirmada pela tela (apagar pasta: quantas mensagens o usuário viu): inteiro de 0 a 10^7. */
+function count(value) {
+  if (!Number.isInteger(value) || value < 0 || value > 10000000) throw invalid('Contagem inválida.');
+  return value;
+}
+
+// Apagar pasta: o que o plano mostrou ao usuário (marcador do Gmail, Lixeira, para sempre)
+const DELETE_MODES = ['labels', 'trash', 'forever'];
+
+/** Modo do plano confirmado pela tela (apagar pasta): o motor confere com o que vale agora. */
+function deleteMode(value) {
+  if (!DELETE_MODES.includes(value)) throw invalid('Pedido inválido.');
+  return value;
+}
+
 function uid(value) {
   if (!Number.isInteger(value) || value < 1 || value > MAX_UID) throw invalid('Mensagem inválida.');
   return value;
 }
 
-function uids(value) {
-  if (!Array.isArray(value) || !value.length || value.length > 500) throw invalid('Lista de mensagens inválida (1 a 500).');
+function uids(value, max = 500) {
+  if (!Array.isArray(value) || !value.length || value.length > max) throw invalid(`Lista de mensagens inválida (1 a ${max}).`);
   return [...new Set(value.map(uid))].sort((a, b) => a - b);
+}
+
+// Conversa (1.6.0): 'folder' = na própria pasta; 'related' = as respostas na pasta par (Enviados, ou a Entrada vista de
+// Enviados). A tela nunca manda ids nem texto: o motor os tira das mensagens.
+const THREAD_SCOPES = ['folder', 'related'];
+const THREAD_UIDS_MAX = 100;
+function threadScope(value) {
+  if (!THREAD_SCOPES.includes(value)) throw invalid('Pedido inválido.');
+  return value;
 }
 
 function flags(value) {
@@ -138,6 +204,33 @@ function query(value) {
   return q;
 }
 
+/** Texto da busca opcional (com filtros a busca anda sem texto): '' quando ausente; acima de 200 caracteres = erro. */
+function queryOptional(value) {
+  const q = criteria.cleanQuery(value);
+  if (q == null) throw invalid('Digite até 200 caracteres para buscar.');
+  return q;
+}
+
+/** Filtros da busca (criteria.normalizeFilters): objeto limpo; chave desconhecida ou valor fora da regra = erro. */
+function filters(value) {
+  const r = criteria.normalizeFilters(value, { isAddress: isValidAddress });
+  if (r.error) throw invalid(r.error);
+  return r.filters;
+}
+
+/** Etiqueta (palavra-chave do Palette). */
+function keyword(value) {
+  if (typeof value !== 'string' || !criteria.KEYWORD_RE.test(value)) throw invalid('Etiqueta inválida.');
+  return value;
+}
+
+/** Lista de etiquetas (até 12, sem repetir); ausente = []. */
+function keywords(value) {
+  if (value == null) return [];
+  if (!Array.isArray(value) || value.length > 12) throw invalid('Etiquetas inválidas.');
+  return [...new Set(value.map(keyword))];
+}
+
 function attachmentId(value) {
   if (typeof value !== 'string' || !ATTACHMENT_RE.test(value)) throw invalid('Anexo inválido.');
   return value;
@@ -163,10 +256,19 @@ function deadline(value, fallback) {
   return value;
 }
 
-/** Destino do move: 'trash'|'archive'|'junk'|'inbox' ou caminho de pasta. */
+/**
+ * Destino do move → { special } ou { folder }. 'trash'|'archive'|'junk'|'inbox' são as especiais; { folder: caminho } é
+ * sempre a pasta com esse nome (uma pasta comum chamada "archive" ou "Lixeira" nunca vira a especial); outro texto é o
+ * caminho de uma pasta (como até a 1.5).
+ */
 function destination(value) {
-  if (typeof value === 'string' && DESTINATIONS.includes(value)) return value;
-  return folder(value);
+  if (typeof value === 'string' && DESTINATIONS.includes(value)) return { special: value };
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const keys = Object.keys(value);
+    if (keys.length !== 1 || keys[0] !== 'folder') throw invalid('Pasta de destino inválida.');
+    return { folder: folder(value.folder) };
+  }
+  return { folder: folder(value) };
 }
 
 module.exports = {
@@ -180,11 +282,25 @@ module.exports = {
   limit,
   cursor,
   query,
+  queryOptional,
+  filters,
+  keyword,
+  keywords,
   attachmentId,
   filePath,
   destination,
+  folderName,
+  folderNameKey,
+  parentPath,
+  count,
+  deleteMode,
+  DELETE_MODES,
+  threadScope,
+  THREAD_SCOPES,
+  THREAD_UIDS_MAX,
   messageId,
   deadline,
   FLAGS,
   MESSAGE_ID_RE,
+  FOLDER_NAME_MAX,
 };

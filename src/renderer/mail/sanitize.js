@@ -115,11 +115,20 @@ const MailSanitize = (() => {
     }
   }
 
+  // Seletor do e-mail que mira o nosso "•••" (data-p-quote) ou o conteúdo de um <details> (::details-content): a regra
+  // inteira sai — o e-mail não esconde o botão da citação nem mostra o recolhido fechado (1.6.0)
+  const OUR_SELECTOR = /data-p-quote|details-content/i;
+  const selectorOf = (rule) => {
+    if (typeof rule.selectorText === 'string') return rule.selectorText;
+    if (rule.constructor.name === 'CSSScopeRule') return `${rule.start || ''} ${rule.end || ''}`;
+    return '';
+  };
+
   function cleanRules(parent) {
     const rules = parent.cssRules;
     for (let i = rules.length - 1; i >= 0; i--) {
       const rule = rules[i];
-      if (!KEEP_RULES.has(rule.constructor.name)) {
+      if (!KEEP_RULES.has(rule.constructor.name) || OUR_SELECTOR.test(selectorOf(rule))) {
         if (parent.constructor.name === 'CSSKeyframesRule') parent.deleteRule(rule.keyText);
         else parent.deleteRule(i);
         removed++;
@@ -600,6 +609,222 @@ const MailSanitize = (() => {
     return { ok: false, html: '', remote: 0, deceptive: new Map(), empty: true };
   }
 
+  // ---------- texto citado recolhido (1.6.0) ----------
+  // A citação do fim da resposta (o histórico que o programa do remetente cola embaixo) vira um <details data-p-quote>
+  // fechado, com "•••" para abrir: só acrescenta um invólucro, nada sai. Depois do cleanHtml, num documento inerte novo:
+  // o data-p-quote que o e-mail trouxe sai antes (só o nosso tem a marca e o CSS dela); só a citação do FIM, com algo
+  // visível antes, fora de link e num pai onde <details> não muda de lugar ao reinterpretar; encaminhada nunca. O
+  // resultado passa por mais um cleanOnce: sem nada a remover e com o mesmo número de invólucros (fechados, com o nosso
+  // summary), vale — e o remote e o mapa de links enganosos vêm dessa passada, que vê os links escondidos na citação
+  // (o aviso continua valendo para eles). Senão fica o HTML sem recolher.
+  const QUOTE_TITLE = 'Mostrar o texto citado';
+  const QUOTE_SCAN = 300; // nós olhados no fim do documento, no máximo
+  const QUOTE_PARENTS = new Set(['body', 'div', 'td', 'th', 'blockquote', 'section', 'article', 'main', 'center', 'li', 'dd']);
+  const QUOTE_CLASSES = ['gmail_quote', 'gmail_quote_container', 'yahoo_quoted', 'protonmail_quote'];
+  const QUOTE_HINT = /gmail_quote|yahoo_quoted|protonmail_quote|divRplyFwdMsg|moz-cite-prefix|type="cite"|escreveu|wrote|escribió|écrit|schrieb|Assunto|Subject|data-p-quote/i;
+  const ATTRIBUTION = /^(?:Em|On|El|Le|Am)\s[\s\S]{0,400}?(?:escreveu|wrote|escribió|a écrit|schrieb)\s*:$/i;
+  const FORWARD = /mensagem encaminhada|forwarded message|begin forwarded message|mensaje reenviado|message transféré|weitergeleitete nachricht|(?:assunto|subject)\s*:\s*(?:enc|fwd?|tr|wg|rv)\s*:/i;
+  const HEADER_FROM = /^(?:De|From)\s*:/i;
+  const HEADER_ALL = [/(?:^|\s)(?:Enviad[ao](?: em)?|Sent|Data|Date)\s*:/i, /(?:^|\s)(?:Para|To)\s*:/i, /(?:^|\s)(?:Assunto|Subject)\s*:/i];
+  const squash = (t) => t.replace(/\s+/g, ' ').trim();
+  // Só depois de um hasText(node) falso, que já pagou a subárvore no orçamento
+  const hasImage = (node) => node.localName === 'img' || !!node.querySelector('img');
+  // Orçamento da busca (findQuote): nós visitados por hasText e leadText (elementos também). Um e-mail montado com
+  // centenas de níveis e milhares de nós vazios no fundo fazia cada nível percorrer a subárvore inteira de novo
+  // (segundos no fio da tela a cada abertura); acima do orçamento a busca desiste e a citação fica à vista.
+  const QUOTE_WORK = 200000;
+  const OVER_BUDGET = new Error('orçamento da citação');
+  let quoteWork = 0;
+  const spend = () => {
+    if (++quoteWork > QUOTE_WORK) throw OVER_BUDGET;
+  };
+  // O texto do começo do nó (até max caracteres, sem o de <style>) e se ele tem algum texto: param cedo, sem montar o
+  // textContent inteiro de um nó grande a cada passo
+  function leadText(node, max) {
+    if (node.nodeType === 3) return node.data.slice(0, max);
+    let text = '';
+    const walker = node.ownerDocument.createTreeWalker(node, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    // Um espaço entre os textos: "<b>De:</b> Ana<br><b>Enviado:</b>" não vira "AnaEnviado:"
+    for (let t = walker.nextNode(); t && text.length < max; t = walker.nextNode()) {
+      spend();
+      if (t.nodeType === 3 && t.parentNode.localName !== 'style') text += `${t.data} `;
+    }
+    return text.slice(0, max);
+  }
+  function hasText(node) {
+    if (node.nodeType === 3) return !!node.data.trim();
+    const walker = node.ownerDocument.createTreeWalker(node, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+      spend();
+      if (t.nodeType === 3 && t.parentNode.localName !== 'style' && t.data.trim()) return true;
+    }
+    return false;
+  }
+  // Nó que não aparece como conteúdo: espaço, <br>, <style>, elemento sem texto nem imagem
+  const isFiller = (node) => {
+    if (node.nodeType === 3) return !node.data.trim();
+    if (node.nodeType !== 1) return true;
+    if (node.localName === 'br' || node.localName === 'style') return true;
+    return !hasText(node) && !hasImage(node);
+  };
+  const shownBefore = (node, body) => {
+    for (let n = node; n && n !== body; n = n.parentNode) {
+      for (let p = n.previousSibling; p; p = p.previousSibling) {
+        if (p.nodeType === 3 ? p.data.trim() : p.nodeType === 1 && p.localName !== 'style' && (hasText(p) || hasImage(p))) return true;
+      }
+    }
+    return false;
+  };
+  const prevContent = (node) => {
+    let p = node.previousSibling;
+    while (p && isFiller(p)) p = p.previousSibling;
+    return p;
+  };
+  const nextContent = (node) => {
+    let n = node.nextSibling;
+    while (n && isFiller(n)) n = n.nextSibling;
+    return n;
+  };
+  const shortText = (node) => {
+    const text = node.nodeType === 1 ? leadText(node, 601) : '';
+    return text.length <= 600 ? squash(text) : null;
+  };
+  const isAttribution = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.classList.contains('moz-cite-prefix')) return true;
+    const text = shortText(node);
+    return !!text && ATTRIBUTION.test(text);
+  };
+
+  /** O que este filho do pai é: { start (o 1º nó a recolher), last (tem de ser o último conteúdo do pai) } ou null. */
+  function quoteCandidate(node) {
+    if (node.nodeType !== 1) return null;
+    if (QUOTE_CLASSES.some((c) => node.classList.contains(c))) return { start: node, last: true };
+    if (node.id === 'divRplyFwdMsg') {
+      // Outlook: a linha (<hr>) e o #appendonsend antes do cabeçalho entram; o corpo citado vem nos irmãos seguintes
+      const prevElement = (n) => {
+        let p = n.previousSibling;
+        while (p && p.nodeType === 3 && !p.data.trim()) p = p.previousSibling;
+        return p && p.nodeType === 1 ? p : null;
+      };
+      let start = node;
+      let p = prevElement(start);
+      if (p && p.localName === 'hr') {
+        start = p;
+        p = prevElement(start);
+      }
+      if (p && p.id === 'appendonsend') start = p;
+      return { start, last: false };
+    }
+    if (node.localName === 'blockquote' && (node.getAttribute('type') || '').toLowerCase() === 'cite') {
+      const p = prevContent(node);
+      return { start: isAttribution(p) ? p : node, last: true };
+    }
+    // "Em … escreveu:" seguido de um <blockquote> que fecha o pai
+    if (isAttribution(node)) {
+      const n = nextContent(node);
+      if (n && n.nodeType === 1 && n.localName === 'blockquote' && !nextContent(n)) return { start: node, last: false };
+      return null;
+    }
+    // Bloco de cabeçalho (Outlook e outros): começa com De:/From: e tem Enviado/Data, Para e Assunto
+    const head = squash(leadText(node, 600));
+    if (HEADER_FROM.test(head) && HEADER_ALL.every((re) => re.test(head))) return { start: node, last: false };
+    return null;
+  }
+
+  /** A citação do fim do documento: { parent, start } ou null. Vale a primeira achada, de fora para dentro. */
+  function findQuote(doc) {
+    quoteWork = 0;
+    try {
+      return searchQuote(doc);
+    } catch (err) {
+      if (err === OVER_BUDGET) return null;
+      throw err;
+    }
+  }
+  function searchQuote(doc) {
+    let budget = QUOTE_SCAN;
+    let parent = doc.body;
+    while (parent && budget > 0) {
+      let content = null; // o último filho que é conteúdo (onde descer se este nível não tiver citação)
+      let found = null;
+      let trailing = true;
+      for (let node = parent.lastChild; node && budget > 0; node = node.previousSibling) {
+        budget--;
+        if (isFiller(node)) continue;
+        const candidate = quoteCandidate(node);
+        if (candidate) {
+          found = candidate.last && !trailing ? 'late' : candidate;
+          break;
+        }
+        if (!content) content = node;
+        trailing = false;
+      }
+      if (found === 'late') return null;
+      if (found) {
+        const start = found.start;
+        const okParent = QUOTE_PARENTS.has(parent.localName) && !parent.closest('a');
+        if (!okParent || !shownBefore(start, doc.body)) return null;
+        let text = '';
+        for (let n = start; n && text.length < 600; n = n.nextSibling) text += n.nodeType === 1 || n.nodeType === 3 ? leadText(n, 600) : '';
+        if (FORWARD.test(text.slice(0, 600))) return null;
+        return { parent, start };
+      }
+      parent = content && content.nodeType === 1 ? content : null;
+    }
+    return null;
+  }
+
+  function serialize(doc) {
+    const shell = doc.body.cloneNode(false);
+    return `<!doctype html><html><head>${doc.head.innerHTML}</head>${shell.outerHTML.slice(0, -'</body>'.length)}${doc.body.innerHTML}</body></html>`;
+  }
+
+  function quoteWrapper(doc) {
+    const details = doc.createElement('details');
+    details.setAttribute('data-p-quote', '');
+    const summary = doc.createElement('summary');
+    summary.setAttribute('title', QUOTE_TITLE);
+    summary.setAttribute('aria-label', QUOTE_TITLE);
+    summary.textContent = '•••';
+    details.append(summary);
+    return details;
+  }
+
+  /** Os invólucros do documento são só os nossos, fechados, com o nosso summary, e são `want`? */
+  function wrappersOk(html, want) {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const list = Array.from(doc.querySelectorAll('[data-p-quote]'));
+    return list.length === want && list.every((d) => {
+      const first = d.firstElementChild;
+      return d.localName === 'details' && !d.hasAttribute('open') && first && first.localName === 'summary' && first.getAttribute('title') === QUOTE_TITLE;
+    });
+  }
+
+  /** HTML limpo (cleanHtml ok) → { html, remote, deceptive, collapsed }. */
+  function collapseQuotes(clean) {
+    const keep = { html: clean.html, remote: clean.remote, deceptive: clean.deceptive, collapsed: false };
+    if (!QUOTE_HINT.test(clean.html)) return keep;
+    const doc = new DOMParser().parseFromString(clean.html, 'text/html');
+    if (!doc.body) return keep;
+    let stripped = 0;
+    for (const node of doc.querySelectorAll('[data-p-quote]')) {
+      node.removeAttribute('data-p-quote');
+      stripped++;
+    }
+    const found = findQuote(doc);
+    if (!found && !stripped) return keep;
+    if (found) {
+      const details = quoteWrapper(doc);
+      found.parent.insertBefore(details, found.start);
+      while (details.nextSibling) details.append(details.nextSibling);
+    }
+    const html = serialize(doc);
+    const again = cleanOnce(html);
+    if (again.removed !== 0 || !wrappersOk(html, found ? 1 : 0)) return keep;
+    return { html, remote: again.remote, deceptive: again.deceptive, collapsed: !!found };
+  }
+
   // ---------- texto puro ----------
 
   // Texto maior que isso vai só escapado, sem procurar links, com o aviso "Mensagem grande" na tela (o leitor lê
@@ -656,24 +881,53 @@ const MailSanitize = (() => {
   const TRAILING = new Set(['.', ',', ';', ':', '!', '?', ')', ']', '}', "'", '"', '»', '\u201d', '\u2019', '\u203a']);
   const QUOTED = /^\s*>/;
 
+  // Citação no fim do texto puro (1.6.0): a atribuição ("Em … escreveu:", também em duas linhas, ou "-----Original
+  // Message-----") e 3 ou mais linhas ">" até o fim, com algo antes. → a linha onde a parte recolhida começa, ou -1.
+  const TEXT_ATTRIBUTION = /^\s*(?:Em|On|El|Le|Am)\s.{0,400}?(?:escreveu|wrote|escribió|a écrit|schrieb)\s*:\s*$/i;
+  const TEXT_ATTRIBUTION_START = /^\s*(?:Em|On|El|Le|Am)\s/;
+  const TEXT_ATTRIBUTION_END = /^.{0,400}?(?:escreveu|wrote|escribió|a écrit|schrieb)\s*:\s*$/i;
+  const TEXT_ORIGINAL = /^\s*-{2,}\s*(?:Original Message|Mensagem original|Mensaje original|Message d'origine|Ursprüngliche Nachricht)\s*-{2,}\s*$/i;
+  function textQuoteStart(lines) {
+    let end = lines.length;
+    while (end > 0 && !lines[end - 1].trim()) end--;
+    let first = end;
+    while (first > 0 && QUOTED.test(lines[first - 1])) first--;
+    if (end - first < 3) return -1;
+    let at = first;
+    while (at > 0 && !lines[at - 1].trim()) at--;
+    if (at === 0) return -1;
+    const one = lines[at - 1];
+    let start = -1;
+    if (one.length <= 500 && (TEXT_ATTRIBUTION.test(one) || TEXT_ORIGINAL.test(one))) start = at - 1;
+    else if (at >= 2 && one.length <= 500 && lines[at - 2].length <= 500 && TEXT_ATTRIBUTION_END.test(one) && TEXT_ATTRIBUTION_START.test(lines[at - 2])) start = at - 2;
+    if (start < 0) return -1;
+    for (let i = 0; i < start; i++) if (lines[i].trim()) return start;
+    return -1;
+  }
+
   /**
    * Texto puro → <pre> escapado (DOM inerte), com links clicáveis e linhas citadas (">") apagadas. Link enganoso (host
    * que a tela mostra diferente do real, usuário na URL) entra em `deceptive` (ver deceptiveShown).
    */
-  function textToHtml(text, deceptive) {
+  function textToHtml(text, deceptive, info = null) {
     const doc = document.implementation.createHTMLDocument('');
     const pre = doc.createElement('pre');
     // Controles (fora tabulação e quebra de linha) viram espaço: vários têm largura zero na tela, e o endereço seguido de
     // um deles parecia emendado no que vinha depois ("contato@evil.com" + FF + ".itau.com.br")
     const lines = String(text || '').replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ' ').split('\n');
+    // Citação do fim (1.6.0): as linhas dela vão para outro <pre>, dentro do <details data-p-quote> fechado; os links
+    // dela passam pelo mesmo laço (o aviso de link enganoso continua valendo)
+    const cut = info ? textQuoteStart(lines) : -1;
+    const quote = cut >= 0 ? doc.createElement('pre') : null;
     lines.forEach((original, index) => {
+      const box = quote && index >= cut ? quote : pre;
       // Linha com link perde os controles de direção (stripBidi); sem link fica como veio (árabe e hebraico usam
       // RLE…PDF). Cada linha é um parágrafo para a direção do texto: o que uma abre não passa para a seguinte.
       const bare = stripBidi(original);
       const matches = bare.length > LONG_LINE ? [] : [...bare.matchAll(LINK_RE)];
       const line = matches.length ? bare : original;
-      const target = QUOTED.test(line) ? pre.appendChild(doc.createElement('span')) : pre;
-      if (target !== pre) target.className = 'q';
+      const target = QUOTED.test(line) ? box.appendChild(doc.createElement('span')) : box;
+      if (target !== box) target.className = 'q';
       let last = 0;
       for (const match of matches) {
         // E-mail: o que vem antes do endereço (grupo 1) fica fora do link
@@ -700,9 +954,13 @@ const MailSanitize = (() => {
         last = start + raw.length;
       }
       target.append(line.slice(last));
-      if (index < lines.length - 1) pre.append('\n');
+      if (index < lines.length - 1 && index !== cut - 1) box.append('\n');
     });
-    return pre.outerHTML;
+    if (!quote) return pre.outerHTML;
+    const details = quoteWrapper(doc);
+    details.append(quote);
+    info.collapsed = true;
+    return pre.outerHTML + details.outerHTML;
   }
 
   const escapeText = (value) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -723,9 +981,11 @@ const MailSanitize = (() => {
   /** Corpo em texto puro: com links até LARGE_TEXT; acima, só escapado e marcado `large` (a tela avisa). */
   function textBody(text) {
     const value = String(text || '');
-    if (value.length > LARGE_TEXT) return { kind: 'text', body: plainToHtml(value), remote: 0, deceptive: new Map(), large: true };
+    if (value.length > LARGE_TEXT) return { kind: 'text', body: plainToHtml(value), remote: 0, deceptive: new Map(), large: true, collapsed: false };
     const deceptive = new Map();
-    return { kind: 'text', body: textToHtml(value, deceptive), remote: 0, deceptive };
+    const info = { collapsed: false };
+    const body = textToHtml(value, deceptive, info);
+    return { kind: 'text', body, remote: 0, deceptive, collapsed: info.collapsed };
   }
 
   // ---------- documento do iframe ----------
@@ -742,6 +1002,20 @@ const MailSanitize = (() => {
     // direita: dir, <bdi> e direction/unicode-bidi do e-mail não reordenam os pedaços dele (o texto na tela fica na ordem
     // que o aviso de link enganoso lê). data-p-ltr é posto pelo cleanLinks.
     'a[data-p-ltr]{direction:ltr!important;unicode-bidi:isolate!important}a[data-p-ltr] *{direction:ltr!important;unicode-bidi:normal!important}',
+    // Citação recolhida (1.6.0): o "•••" que abre o <details data-p-quote> (só o nosso tem a marca)
+    'details[data-p-quote]{display:block!important;margin:10px 0 0!important}',
+    'details[data-p-quote]>summary{display:inline-block!important;list-style:none!important;cursor:pointer!important;margin:0 0 6px!important;padding:0 9px!important;border:1px solid #c8ccd0!important;border-radius:9px!important;background:#fff!important;color:#1f2328!important;font:700 11px/17px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif!important;letter-spacing:1px!important;opacity:1!important;visibility:visible!important}',
+    'details[data-p-quote]>summary::-webkit-details-marker{display:none!important}',
+    // As mesmas, numa camada declarada antes de qualquer CSS do e-mail: !important de camada vence !important fora dela
+    // (e de camadas declaradas depois), seja qual for a especificidade — o e-mail não esconde o "•••", não escreve nele
+    // (::before/::after) nem abre o recolhido (::details-content)
+    '@layer p-quote{',
+    'details[data-p-quote]{display:block!important;margin:10px 0 0!important;position:static!important;visibility:visible!important;opacity:1!important;transform:none!important;filter:none!important;clip-path:none!important;mask:none!important;content-visibility:visible!important}',
+    'details[data-p-quote]>summary{display:inline-block!important;position:static!important;float:none!important;list-style:none!important;cursor:pointer!important;pointer-events:auto!important;margin:0 0 6px!important;padding:0 9px!important;width:auto!important;height:auto!important;min-width:0!important;min-height:0!important;max-width:none!important;max-height:none!important;overflow:visible!important;border:1px solid #c8ccd0!important;border-radius:9px!important;background:#fff!important;color:#1f2328!important;font:700 11px/17px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif!important;letter-spacing:1px!important;text-indent:0!important;text-shadow:none!important;opacity:1!important;visibility:visible!important;transform:none!important;filter:none!important;clip-path:none!important;mask:none!important;content-visibility:visible!important}',
+    'details[data-p-quote]>summary::before,details[data-p-quote]>summary::after{content:none!important;display:none!important}',
+    'details[data-p-quote]>summary::-webkit-details-marker{display:none!important}',
+    'details[data-p-quote]:not([open])::details-content{display:block!important;content-visibility:hidden!important}',
+    '}',
   ].join('');
   const textBase = (theme) => [
     `:root{color-scheme:${theme.scheme}}`,
@@ -750,6 +1024,9 @@ const MailSanitize = (() => {
     'pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}',
     `a{color:${theme.link};unicode-bidi:isolate;direction:ltr}`,
     `.q{color:${theme.quote}}`,
+    'details[data-p-quote]{display:block;margin:10px 0 0}',
+    `details[data-p-quote]>summary{display:inline-block;list-style:none;cursor:pointer;margin:0 0 6px;padding:0 9px;border:1px solid ${theme.quote};border-radius:9px;color:${theme.quote};font:700 11px/17px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;letter-spacing:1px}`,
+    'details[data-p-quote]>summary::-webkit-details-marker{display:none}',
   ].join('');
 
   /**
@@ -769,13 +1046,17 @@ const MailSanitize = (() => {
   }
 
   /**
-   * Prepara o corpo de uma mensagem: { kind: 'html'|'text', html|body, remote, deceptive: Map, fallback, large }.
-   * large = texto puro acima de LARGE_TEXT, escapado e sem links (só no caminho do texto; o HTML não muda).
+   * Prepara o corpo de uma mensagem: { kind: 'html'|'text', html|body, remote, deceptive: Map, fallback, large,
+   * collapsed }. large = texto puro acima de LARGE_TEXT, escapado e sem links (só no caminho do texto; o HTML não muda).
+   * collapsed = a citação do fim foi recolhida num <details data-p-quote> (1.6.0).
    */
   function prepare(message) {
     if (message && typeof message.html === 'string' && message.html.trim()) {
       const clean = cleanHtml(message.html);
-      if (clean.ok && !(clean.empty && message.text && message.text.trim())) return { kind: 'html', html: clean.html, remote: clean.remote, deceptive: clean.deceptive };
+      if (clean.ok && !(clean.empty && message.text && message.text.trim())) {
+        const quoted = collapseQuotes(clean);
+        return { kind: 'html', html: quoted.html, remote: quoted.remote, deceptive: quoted.deceptive, collapsed: quoted.collapsed };
+      }
       return { ...textBody(message.text), fallback: !clean.ok };
     }
     return textBody(message ? message.text : '');

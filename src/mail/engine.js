@@ -23,11 +23,13 @@ try {
 } catch {
   imapTools = null;
 }
-const { MailError, mailError, mapError, logCodes, networkCode, isConnectionLimit } = require('./errors');
+const { MailError, mailError, mapError, mapFolderError, logCodes, networkCode, isConnectionLimit, smtpRetryHint } = require('./errors');
 const { tlsOptions, probeCertificate, EHLO_NAME } = require('./tlsprobe');
-const { buildFolderList, findSpecial, personalPath, isInbox } = require('./folders');
+const { buildFolderList, findSpecial, personalPath, subtreeOf, isInbox } = require('./folders');
+const criteria = require('./criteria');
 const P = require('./parse');
 const C = require('./compose');
+const SIG = require('./signature');
 const V = require('./validate');
 
 // Reconexão do vigia: 2 s, 10 s, 30 s, 2 min, 5 min (e 5 min dali em diante). O recuo volta ao começo depois de 1 min
@@ -64,7 +66,18 @@ const TRUNCATED_TEXT_MAX = 2 * 1024 * 1024;
 const CACHE_MAX_MESSAGES = 3;
 const CACHE_MAX_BYTES = 80 * 1024 * 1024;
 const NEW_FETCH_MAX = 50;
+// Sugestões de endereços (1.6.0): os destinatários das últimas mensagens de Enviados, uma vez por conta
+const CONTACTS_SEED_MESSAGES = 300;
+const CONTACTS_SEED_MAX = 1000;
 const FOLDER_CACHE_TTL = 10 * 60 * 1000;
+// Gerenciar pastas (1.6.0): profundidade máxima de uma pasta nova (níveis 0 a 7), quantas pastas um apagar leva no
+// máximo e por quanto tempo um CREATE sem resposta (prazo, queda) conta como "fui eu" se o servidor disser que já existe
+const FOLDER_MAX_LEVEL = 7;
+const DELETE_MAX_FOLDERS = 200;
+const RECENT_CREATE_MS = 10 * 60 * 1000;
+// Renomear: as assinaturas seguem a pasta (SUBSCRIBE/UNSUBSCRIBE) por no máximo isto depois do RENAME
+const SUBSCRIBE_BUDGET = 10 * 1000;
+const FOLDER_RESERVED = new Set(['inbox', 'entrada', '[gmail]', '[google mail]']);
 // Lista e busca com mensagem que o servidor se recusa a entregar: no máximo isto de comandos FETCH para isolar as
 // recusadas, e só até 3 s antes do prazo da operação (o que não deu tempo conta como pulado)
 const TOLERANT_MAX_COMMANDS = 40;
@@ -87,7 +100,26 @@ const SHARED_SENT_FOR = 30 * 60 * 1000;
 const YIELD_WAIT = 500;
 const LOG_PER_MINUTE = 40;
 
-const SUMMARY_QUERY = { uid: true, flags: true, envelope: true, bodyStructure: true, size: true, internalDate: true };
+// Resumo da lista e da busca: References (só esse cabeçalho) e o id de conversa do servidor (THREADID ou X-GM-THRID; o
+// imapflow só pede se o servidor tiver) para agrupar conversas na tela
+const SUMMARY_QUERY = { uid: true, flags: true, envelope: true, bodyStructure: true, size: true, internalDate: true, headers: ['references'], threadId: true };
+// Busca que o SEARCH só aproxima ("Com anexo" fora do Gmail: o Content-Type do topo; contato: "contém") e o motor confere,
+// em blocos do tamanho da página — no máximo estes blocos por página, e sem começar um bloco a menos disto do prazo
+const ATTACH_CHUNKS = 4;
+const ATTACH_DEADLINE_MARGIN = 5000;
+// Conversa (1.6.0): até tantas mensagens por pasta (as mais novas), trecho das mais novas com os primeiros bytes do
+// texto (BODY.PEEK, não marca lida) e só com folga no prazo
+const THREAD_MAX = 100;
+const THREAD_RELATED_MAX = 50;
+const THREAD_SNIPPETS = 30;
+// Candidatas examinadas (assunto, rascunho, cópia) antes do limite: até tantas vezes o limite
+const THREAD_EXAMINE_FACTOR = 3;
+const SNIPPET_BYTES = 2048;
+// Parte HTML: o <head>/<style> do Outlook e das newsletters passa fácil de 2 KB antes do texto
+const SNIPPET_BYTES_HTML = 8192;
+const SNIPPET_MIN_LEFT = 10000;
+// Fila da conta: a conversa (thread) cede a vez a operações da tela que chegaram depois dela, até tantas vezes
+const LOW_DEFER_MAX = 4;
 // O ID do IMAP leva só o nome do app (sem versão, sistema ou endereço de suporte)
 const CLIENT_INFO = { name: 'Palette', vendor: 'Vincii', version: false, 'support-url': false };
 
@@ -309,8 +341,10 @@ function createEngine({ send, env = {} } = {}) {
       unread: null,
       work: null,
       queue: Promise.resolve(),
+      waiting: 0, // operações da tela na fila que ainda não começaram (fora as de prioridade baixa)
       folderCache: null,
       noListStatus: false, // o servidor anuncia LIST-STATUS mas recusa o RETURN (STATUS): contagens pelo orçamento
+      recentCreates: new Map(), // caminho → quando o CREATE saiu sem resposta certa (ver createFolder)
       changedTimers: new Map(),
       logWindow: { start: 0, count: 0, dropped: 0 },
       sentIds: new Map(), // Message-ID → quando o SMTP aceitou (24 h)
@@ -998,8 +1032,11 @@ function createEngine({ send, env = {} } = {}) {
    * fn(client, until) recebe o fim do prazo (epoch ms) para repartir o tempo (lista tolerante, STATUS sem LIST-STATUS).
    * Conexão encerrada pelo servidor (BYE) na operação e de novo na repetição: não é a rede (uma mensagem danificada no
    * servidor, como o arquivo corrompido no Dovecot) — 'protocol' com o motivo, e não reconecta mais.
+   * low = prioridade baixa (a conversa): quando chega a vez dela e há operações da tela esperando atrás, ela volta para
+   * o fim da fila (até LOW_DEFER_MAX vezes; o prazo continua contando desde a entrada) — abrir a mensagem seguinte com
+   * j/k não espera a busca da conversa da anterior. A que já começou não é interrompida.
    */
-  function withWork(acc, label, fn, { timeout = OP_TIMEOUT, retry = false, deadline = null, background = false } = {}) {
+  function withWork(acc, label, fn, { timeout = OP_TIMEOUT, retry = false, deadline = null, background = false, low = false } = {}) {
     const cap = Number.isFinite(deadline) ? deadline : Infinity;
     const startCap = cap - DEADLINE_START_MARGIN; // Infinity sem deadline
     const enqueuedAt = Date.now();
@@ -1076,8 +1113,31 @@ function createEngine({ send, env = {} } = {}) {
         }
       }
     };
-    const p = acc.queue.then(run, run);
-    acc.queue = p.catch(() => {});
+    let settle = null;
+    const p = new Promise((resolve, reject) => {
+      settle = { resolve, reject };
+    });
+    let hops = 0;
+    const enqueue = () => {
+      if (!low) acc.waiting++;
+      const link = acc.queue.then(step, step);
+      acc.queue = link.catch(() => {});
+    };
+    // A vez desta operação na fila: o elo resolve logo (quem vem atrás não espera o adiamento) e o resultado vai por p
+    async function step() {
+      if (!low) acc.waiting = Math.max(0, acc.waiting - 1);
+      else if (!refused && acc.waiting > 0 && hops < LOW_DEFER_MAX) {
+        hops++;
+        enqueue();
+        return;
+      }
+      try {
+        settle.resolve(await run());
+      } catch (err) {
+        settle.reject(err);
+      }
+    }
+    enqueue();
     if (!Number.isFinite(startCap)) return p;
     // Com deadline, quem pediu recebe a recusa no prazo mesmo se o trabalho na frente da fila (a cópia em Enviados pela
     // conexão de trabalho, por exemplo) ainda não terminou; quando a vez dela chegar, ela não roda (refused)
@@ -1144,7 +1204,7 @@ function createEngine({ send, env = {} } = {}) {
     }
     if (unreachable) acc.log(`pastas: ${unreachable} com nome fora do padrão (mUTF-7) que o comando não reproduz; ficam sem abrir`);
     if (counts && !listStatus) await folderStatuses(acc, client, entries, query, Math.min(Date.now() + FOLDER_STATUS_BUDGET, until - TOLERANT_DEADLINE_MARGIN));
-    const list = buildFolderList(entries, client.namespace);
+    const list = buildFolderList(entries, client.namespace, { gmail: hasCapability(client, 'X-GM-EXT-1') });
     acc.folderCache = { list, at: Date.now() };
     return list;
   }
@@ -1183,6 +1243,186 @@ function createEngine({ send, env = {} } = {}) {
   }
 
   const folderExists = (folders, p) => folders.some((f) => f.path === p && !f.noselect);
+
+  // ---------- gerenciar pastas (1.6.0) ----------
+
+  /** Recusa do servidor num comando de pasta → frase da tabela (log só com códigos); rede/prazo seguem como vieram. */
+  function folderRefusal(acc, label, err) {
+    const e = mapFolderError(err);
+    if (!e) return err;
+    acc.log(`${label}: ${e.code} (${logCodes(err)})`);
+    return e;
+  }
+
+  /** Delimitador de uma pasta nova: o do pai, senão o do namespace pessoal, senão o de qualquer pasta listada. */
+  function delimiterFor(client, folders, parentEntry) {
+    if (parentEntry) return parentEntry.delimiter || '';
+    const ns = client.namespace;
+    if (ns && typeof ns.delimiter === 'string' && ns.delimiter) return ns.delimiter;
+    const listed = folders.find((f) => typeof f.delimiter === 'string' && f.delimiter && !isInbox(f.path)) || folders.find((f) => f.delimiter);
+    return listed ? listed.delimiter : '';
+  }
+
+  /** Guarda alguma pasta do sistema dentro dela ("[Gmail]", Enviados de um servidor que põe tudo numa pasta). */
+  const holdsSpecial = (folders, path) => subtreeOf(folders, path).some((f) => f.special || f.system);
+
+  /** Pasta de cima de uma pasta nova/movida: existe, é comum e aceita subpasta (null = no topo). */
+  function checkParent(folders, parent) {
+    if (parent === null) return null;
+    const entry = folders.find((f) => f.path === parent);
+    if (!entry) throw mailError('not-found', 'A pasta de cima não existe mais no servidor.');
+    if (entry.special || entry.system || isInbox(entry.path)) throw mailError('invalid', 'As pastas do sistema não recebem subpastas.');
+    if (!entry.delimiter) throw mailError('unsupported', 'Este servidor não aceita subpastas.');
+    if (entry.unreachable || entry.noinferiors) throw mailError('invalid', 'Essa pasta não aceita subpastas.');
+    if (holdsSpecial(folders, entry.path)) throw mailError('invalid', 'Essa pasta guarda pastas do sistema e não recebe subpastas.');
+    return entry;
+  }
+
+  /** Nome (já validado por V.folderName) contra o servidor: delimitador, reservados no topo e profundidade. */
+  function checkName(name, delim, level, root) {
+    if (delim && name.includes(delim)) throw mailError('invalid', `O nome não pode ter “${delim}”: é o separador de pastas deste servidor.`);
+    if (root && FOLDER_RESERVED.has(V.folderNameKey(name))) throw mailError('invalid', 'Esse nome é reservado pelo servidor.');
+    if (level > FOLDER_MAX_LEVEL) throw mailError('invalid', `As pastas podem ter até ${FOLDER_MAX_LEVEL + 1} níveis.`);
+  }
+
+  /**
+   * Já existe pasta com esse nome no mesmo lugar: o mesmo caminho ou uma irmã com o mesmo nome mostrado ("Lixeira" bate
+   * com Trash) ou o mesmo nome no servidor — comparados como aparecem na tela (V.folderNameKey: sem maiúsculas, acentos,
+   * invisíveis, com NFKC; o Dovecot diferencia, os outros programas e o olho não). parentPath = o pai de exibição (null
+   * = topo); selfPath = a pasta sendo renomeada.
+   */
+  function nameTaken(folders, parentPath, name, target, selfPath) {
+    const key = V.folderNameKey(name);
+    const whole = V.folderNameKey(target);
+    return folders.some((f) => {
+      if (selfPath && f.path === selfPath) return false;
+      if (V.folderNameKey(f.path) === whole) return true;
+      const sibling = parentPath === null ? f.parent === null && f.level === 0 : f.parent === parentPath;
+      if (!sibling) return false;
+      const last = f.delimiter ? f.path.split(f.delimiter).filter((x) => x !== '').pop() || f.path : f.path;
+      return V.folderNameKey(f.name) === key || V.folderNameKey(last) === key;
+    });
+  }
+
+  /** Mensagens da pasta (STATUS); null se o servidor não disser; 0 se ela já não existe. */
+  async function statusCount(client, folderPath) {
+    let st;
+    try {
+      st = await client.status(folderPath, { messages: true });
+    } catch (err) {
+      if (transientFailure(client, err)) throw err;
+      if (err && (err.code === 'NotFound' || mapFolderError(err)?.code === 'not-found')) return 0;
+      return null;
+    }
+    if (!client.usable) throw Object.assign(new Error('Connection not available'), { code: 'NoConnection' });
+    return st && Number.isInteger(st.messages) ? st.messages : null;
+  }
+
+  /**
+   * Leva todas as mensagens da pasta para a Lixeira antes de apagá-la (e confere que ela está vazia, mesmo a que o plano
+   * contou vazia: chega mensagem durante o apagar de uma árvore). O conjunto vai preso por UID (1:a maior que o SEARCH
+   * viu): sem MOVE no servidor, o imapflow faz COPY, STORE \Deleted e EXPUNGE, e um "1:*" seria lido de novo em cada
+   * comando — a mensagem que chegasse entre o COPY e o STORE seria apagada sem ter sido copiada. O que chega depois do
+   * SEARCH fica de fora; o NOOP traz e ele vai na rodada seguinte (uma só); se ainda sobrar, para sem apagar (nada com
+   * mensagem dentro sai do servidor). Devolve quantas foram.
+   */
+  async function emptyInto(acc, client, folderPath, trash) {
+    let moved = 0;
+    for (let round = 0; round < 2; round++) {
+      const lock = await lockFolder(client, folderPath);
+      try {
+        if (round > 0 || !client.mailbox || !Number.isInteger(client.mailbox.exists)) await client.noop();
+        if (client.mailbox && client.mailbox.exists === 0) return moved;
+        resetSink(client);
+        const found = await client.search({ all: true }, { uid: true });
+        if (!Array.isArray(found)) throw commandFailure(client, 'O servidor não conseguiu listar as mensagens da pasta.');
+        let max = 0;
+        let n = 0;
+        for (const u of found) {
+          if (!Number.isInteger(u) || u < 1) continue;
+          n++;
+          if (u > max) max = u;
+        }
+        if (n) {
+          if (round > 0) acc.log('apagar pasta: chegaram mensagens durante o mover; movendo de novo');
+          resetSink(client);
+          const r = await client.messageMove(`1:${max}`, trash, { uid: true });
+          if (!r) throw commandFailure(client, 'O servidor não conseguiu mover as mensagens para a Lixeira.');
+          moved += n;
+        }
+        await client.noop();
+        if (client.mailbox && client.mailbox.exists === 0) return moved;
+      } finally {
+        lock.release();
+      }
+    }
+    throw mailError('canceled', 'Chegaram mensagens novas na pasta enquanto ela era apagada. Ela continua no servidor — tente de novo.');
+  }
+
+  /** DELETE de uma pasta, com a Entrada selecionada (o CLOSE do imapflow apagaria as marcadas). false = já não existia. */
+  async function deleteMailbox(acc, client, folderPath) {
+    const lock = await lockFolder(client, 'INBOX');
+    try {
+      resetSink(client);
+      const r = await client.mailboxDelete(folderPath);
+      if (!r) throw commandFailure(client, 'Não foi possível apagar a pasta.');
+      return true;
+    } catch (err) {
+      if (err instanceof MailError) throw err;
+      const e = mapFolderError(err);
+      if (e && e.code === 'not-found') return false;
+      throw folderRefusal(acc, 'apagar pasta', err);
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * Assinaturas de uma pasta renomeada (SUBSCRIBE no caminho novo, UNSUBSCRIBE no velho), depois do RENAME que já deu
+   * certo: por tentativa, até SUBSCRIBE_BUDGET e nunca além de 3 s antes do prazo da operação. Erro ou demora não sobem
+   * (o RENAME não se desfaz); pendurado = a conexão de trabalho cai (tinha um comando sem resposta). → quantas seguiram.
+   */
+  async function moveSubscriptions(acc, client, moved, until) {
+    const wanted = moved.filter((m) => m.subscribed);
+    const budget = Math.min(SUBSCRIBE_BUDGET, until - Date.now() - 3000);
+    if (!wanted.length) return 0;
+    let subs = 0;
+    if (budget <= 0) {
+      acc.log(`renomear pasta: assinaturas não acompanharam (sem tempo; ${wanted.length} pendentes)`);
+      return 0;
+    }
+    try {
+      await withTimeout(
+        quietly(client, async () => {
+          for (const m of wanted) {
+            if (!client.usable) break;
+            await client.mailboxSubscribe(m.to);
+            await client.mailboxUnsubscribe(m.from);
+            subs++;
+          }
+        }),
+        budget,
+        () => dropWork(acc),
+      );
+    } catch (err) {
+      acc.log(`renomear pasta: assinaturas não acompanharam (${isTimeout(err) ? 'tempo esgotado' : logCodes(err)}; ${subs} de ${wanted.length})`);
+    }
+    return subs;
+  }
+
+  /** Depois de renomear/apagar: cache de pastas e de anexos, e a pasta de arquivo da conta segue o caminho novo. */
+  function afterFolderChange(acc, moved) {
+    acc.folderCache = null;
+    for (const m of moved) purgeCache(acc.id, m.from);
+    const arch = acc.config && acc.config.archive;
+    if (typeof arch !== 'string') return;
+    for (const m of moved) {
+      if (arch !== m.from) continue;
+      acc.config.archive = m.to;
+      event(acc.id, 'config', { archive: m.to });
+      break;
+    }
+  }
 
   // ---------- cache de anexos ----------
 
@@ -1367,6 +1607,26 @@ function createEngine({ send, env = {} } = {}) {
       return true;
     },
 
+    // Assinatura (1.6.0), só o main chama: limpa o HTML importado (o main lê o arquivo e as imagens) e monta a prévia
+    // com o mesmo código do envio (data: no lugar dos cids)
+    // keep: [n] = o HTML já limpo, só com as imagens cid:sig-N dessa lista (as que faltaram saem)
+    async signatureClean(p) {
+      const deadline = callerDeadline(p);
+      if (typeof p.html !== 'string') throw mailError('invalid', 'Assinatura inválida.');
+      if (p.keep != null && (!Array.isArray(p.keep) || p.keep.length > SIG.LIMITS.images || !p.keep.every((n) => Number.isInteger(n) && n >= 1 && n <= SIG.LIMITS.images))) throw mailError('invalid', 'Assinatura inválida.');
+      const out = p.keep ? SIG.clean(p.html, { mode: 'stored', images: p.keep }) : SIG.clean(p.html, { mode: 'import' });
+      if (deadline && Date.now() > deadline) throw mailError('offline', 'A limpeza da assinatura demorou demais.');
+      const { scripts, forms, handlers, styles, other, images, limits } = out.removed;
+      engineLog(`assinatura: HTML limpo, ${out.refs.length} imagens, ${out.links.length} sites, removidos ${scripts + forms + handlers + styles + other + images + limits}`);
+      return { html: out.html, text: out.text, refs: out.refs, links: out.links, removed: out.removed, empty: !SIG.hasContent(out) };
+    },
+
+    async signaturePreview(p) {
+      const html = C.signaturePreviewHtml(p.signature);
+      if (html == null) throw mailError('invalid', 'Não deu para mostrar esta assinatura.');
+      return { html };
+    },
+
     async shutdown() {
       await shutdownAll();
       return true;
@@ -1420,8 +1680,11 @@ function createEngine({ send, env = {} } = {}) {
     async search(p) {
       const acc = need(p.account);
       const folder = V.folder(p.folder);
-      const q = V.query(p.query);
-      const limit = V.limit(p.limit, 100, 100);
+      const q = V.queryOptional(p.query);
+      const filters = V.filters(p.filters);
+      if (!q && !criteria.hasFilters(filters)) throw mailError('invalid', 'Escolha um filtro ou digite algo para buscar.');
+      const cursor = V.cursor(p.cursor);
+      const limit = V.limit(p.limit, 50, 100);
       const body = p.body === true;
       const deadline = callerDeadline(p);
       return withWork(
@@ -1430,15 +1693,7 @@ function createEngine({ send, env = {} } = {}) {
         async (client, until) => {
           const lock = await lockFolder(client, folder);
           try {
-            const or = [{ subject: q }, { from: q }, { to: q }];
-            if (body) or.push({ body: q });
-            const found = await client.search({ or }, { uid: true });
-            if (!Array.isArray(found)) throw mailError('protocol', 'O servidor não aceitou a busca.');
-            const uids = [...new Set(found.filter((u) => Number.isInteger(u) && u > 0))].sort((a, b) => b - a);
-            const pick = uids.slice(0, limit);
-            const got = pick.length ? await summaries(acc, client, pick, { until, kind: folderKind(acc, client, folder) }) : { messages: [], skipped: 0 };
-            const unseen = await countUnseen(client);
-            return { folder, total: uids.length, unseen, messages: got.messages, nextCursor: null, skipped: got.skipped };
+            return await searchPage(acc, client, folder, { q, body, filters, cursor, limit, until });
           } finally {
             lock.release();
           }
@@ -1461,7 +1716,7 @@ function createEngine({ send, env = {} } = {}) {
           const lock = await lockFolder(client, folder);
           try {
             const uidValidity = String(client.mailbox.uidValidity || '0');
-            const meta = await client.fetchOne(String(uid), { uid: true, flags: true, size: true, envelope: true, bodyStructure: true, internalDate: true }, { uid: true });
+            const meta = await client.fetchOne(String(uid), { uid: true, flags: true, size: true, envelope: true, bodyStructure: true, internalDate: true, threadId: true }, { uid: true });
             if (!meta) throw mailError('not-found', 'A mensagem não existe mais (foi apagada ou movida).');
             let source = null;
             let truncated = null;
@@ -1481,7 +1736,7 @@ function createEngine({ send, env = {} } = {}) {
                 marked = true;
               }
             }
-            return { uidValidity, meta, source, truncated, seen, marked, flagged: flags.has('\\Flagged'), answered: flags.has('\\Answered') };
+            return { uidValidity, meta, source, truncated, seen, marked, flagged: flags.has('\\Flagged'), answered: flags.has('\\Answered'), canTag: canTagOf(client), tagKeywords: tagKeywordsOf(client) };
           } finally {
             lock.release();
           }
@@ -1527,8 +1782,158 @@ function createEngine({ send, env = {} } = {}) {
         seen: got.seen,
         flagged: got.flagged,
         answered: got.answered,
+        draft: !!(got.meta.flags && got.meta.flags.has('\\Draft')),
+        keywords: P.keywordsOf(got.meta.flags),
+        threadId: P.threadIdOf(got.meta.threadId),
+        special: specialOf(acc, folder),
+        canTag: got.canTag,
+        tagKeywords: got.tagKeywords || null,
         truncated: body.truncated,
       };
+    },
+
+    /**
+     * Conversa (1.6.0): as mensagens da conversa das UIDs dadas (as que a tela conhece nesta pasta). scope 'folder' =
+     * na própria pasta; 'related' = na pasta par (Enviados, ou a Entrada vista de Enviados; nenhuma de Todas, Spam,
+     * Lixeira e Rascunhos). O motor tira os ids das mensagens (a tela nunca manda ids nem texto): o id de conversa do
+     * servidor (X-GM-THRID/THREADID) quando há, senão o OU de Message-ID/In-Reply-To/References da raiz e das mais
+     * novas (até 12); busca recusada = de novo só com a raiz e a mais nova; recusada de novo = só as UIDs dadas e
+     * partial 'search-refused'. Pelo cabeçalho, fica só o mesmo assunto: References forjado não traz outra conversa; sem
+     * assunto ("", "Re:") só a resposta direta (In-Reply-To) de quem participa a uma mensagem da conversa. Rascunho sai;
+     * na pasta par, sai a cópia de uma mensagem que já está na pasta (mesmo Message-ID). Isso tudo decide ANTES do
+     * limite (o que cita o mesmo id e não passa não ocupa lugar da conversa; examina até 3× o limite) e as UIDs dadas
+     * sempre voltam (na própria pasta). Vai na fila da conta com prioridade baixa (cede a vez a abrir, listar…).
+     * Devolve { folder, messages (resumo + folder + snippet, da mais nova para a mais antiga; as 100 mais novas, 50 na
+     * par), total (as que passam; as não examinadas contam), capped, method ('thread-id'|'headers'|'none'), partial }.
+     */
+    async thread(p) {
+      const acc = need(p.account);
+      const folder = V.folder(p.folder);
+      const uids = V.uids(p.uids, V.THREAD_UIDS_MAX);
+      const scope = V.threadScope(p.scope);
+      const deadline = callerDeadline(p);
+      const started = Date.now();
+      const out = await withWork(
+        acc,
+        'conversa',
+        async (client, until) => {
+          // 1. As mensagens que a tela conhece, na pasta dela
+          let lock = await lockFolder(client, folder);
+          let seeds;
+          try {
+            const got = await fetchTolerant(acc, client, uids, SUMMARY_QUERY, { uid: true, until, label: 'conversa', kind: folderKind(acc, client, folder) });
+            seeds = got.rows.filter((r) => r && Number.isInteger(r.uid) && r.envelope);
+          } finally {
+            lock.release();
+          }
+          if (!seeds.length) throw mailError('not-found', 'A mensagem não existe mais (foi apagada ou movida).');
+          const seedSummaries = seeds.map(P.summaryFromFetch).sort((a, b) => a.uid - b.uid);
+          // 2. Onde buscar
+          let target = folder;
+          if (scope === 'related') {
+            target = await relatedFolder(acc, client, folder);
+            if (!target) return { folder: null, messages: [], total: 0, capped: false, method: 'none', partial: null };
+          }
+          // 3. A busca
+          const ids = [];
+          for (const m of seedSummaries) ids.push(...m.references, m.inReplyTo, m.messageId);
+          const threadIds = env.PALETTE_MAIL_NO_THREADID === '1' ? [] : [...new Set(seedSummaries.map((m) => m.threadId).filter(Boolean))];
+          const threadId = threadIds.length ? seedSummaries.filter((m) => m.threadId).pop().threadId : null;
+          lock = await lockFolder(client, target);
+          try {
+            const kind = folderKind(acc, client, target);
+            let method = 'headers';
+            let found = null;
+            let partial = null;
+            if (threadId) {
+              found = await threadSearch(acc, client, criteria.threadCriteria({ threadId }), 'id');
+              if (found) method = 'thread-id';
+            }
+            if (!found) {
+              const full = criteria.threadCriteria({ ids });
+              found = full ? await threadSearch(acc, client, full, 'cabeçalhos') : [];
+              if (!found) {
+                const minimal = criteria.threadCriteria({ ids, minimal: true });
+                found = minimal ? await threadSearch(acc, client, minimal, 'cabeçalhos reduzida') : [];
+                if (!found) {
+                  partial = 'search-refused';
+                  found = [];
+                }
+              }
+            }
+            // 4. Quem é da conversa: o assunto separa conversas (menos pelo id do servidor); rascunho sai; na par, a cópia
+            // do que já está na pasta sai; na própria pasta as UIDs dadas sempre ficam
+            const seedUids = new Set(target === folder ? seedSummaries.map((m) => m.uid) : []);
+            const known = new Map();
+            for (const m of seedSummaries) if (seedUids.has(m.uid)) known.set(m.uid, m);
+            const pool = new Set(found.filter((u) => Number.isInteger(u) && u > 0));
+            for (const u of seedUids) pool.add(u);
+            const subjects = new Set(seedSummaries.map((m) => m.subjectKey).filter(Boolean));
+            const seedIds = new Set(seedSummaries.map((m) => m.messageId).filter(Boolean));
+            const convIds = new Set(ids.filter(Boolean));
+            const people = new Set();
+            for (const m of seedSummaries) for (const a of [m.from, ...(m.to || []), ...(m.cc || [])]) if (a && a.address) people.add(String(a.address).toLowerCase());
+            const own = String(acc.config.email || '').toLowerCase();
+            if (own) people.add(own);
+            const verdict = (m) => {
+              if (seedUids.has(m.uid)) return 'in';
+              if (m.draft || (target !== folder && m.messageId && seedIds.has(m.messageId))) return 'out';
+              if (method === 'thread-id') return 'in';
+              if (m.subjectKey) return subjects.has(m.subjectKey) ? 'in' : 'out';
+              return 'empty'; // sem assunto: decide depois, com os ids da conversa
+            };
+            // Resposta direta sem assunto: In-Reply-To de uma mensagem da conversa, de quem participa dela
+            const directReply = (m) => !!m.inReplyTo && convIds.has(m.inReplyTo) && !!m.from && people.has(String(m.from.address || '').toLowerCase());
+            const cap = scope === 'related' ? THREAD_RELATED_MAX : THREAD_MAX;
+            const all = [...pool].sort((a, b) => b - a);
+            const rows = new Map();
+            for (const r of seeds) rows.set(r.uid, r);
+            const inConv = new Map(); // uid → resumo
+            const empty = [];
+            let examined = 0;
+            while (examined < all.length && inConv.size < cap && examined < cap * THREAD_EXAMINE_FACTOR) {
+              if (examined > 0 && Date.now() > until - SNIPPET_MIN_LEFT) break;
+              const batch = all.slice(examined, examined + cap);
+              examined += batch.length;
+              const missing = batch.filter((u) => !known.has(u));
+              if (missing.length) {
+                const got = await fetchTolerant(acc, client, missing, SUMMARY_QUERY, { uid: true, until, label: 'conversa', kind });
+                for (const r of got.rows) if (r && Number.isInteger(r.uid) && r.envelope) {
+                  rows.set(r.uid, r);
+                  known.set(r.uid, P.summaryFromFetch(r));
+                }
+              }
+              for (const u of batch) {
+                const m = known.get(u);
+                const v = m ? verdict(m) : 'out';
+                if (v === 'in') {
+                  inConv.set(u, m);
+                  if (m.messageId) convIds.add(m.messageId);
+                } else if (v === 'empty') empty.push(m);
+              }
+            }
+            for (const m of empty) if (directReply(m)) inConv.set(m.uid, m);
+            for (const u of seedUids) if (known.has(u)) inConv.set(u, known.get(u)); // sementes mais antigas que o examinado
+            // 5. As mais novas até o limite, com as UIDs dadas sempre dentro
+            const sorted = [...inConv.values()].sort((a, b) => b.uid - a.uid);
+            const seedsIn = sorted.filter((m) => seedUids.has(m.uid));
+            const room = Math.max(0, cap - seedsIn.length);
+            const others = sorted.filter((m) => !seedUids.has(m.uid));
+            const picked = new Set([...seedsIn, ...others.slice(0, room)].map((m) => m.uid));
+            const messages = sorted.filter((m) => picked.has(m.uid));
+            const unexamined = all.slice(examined).filter((u) => !inConv.has(u)).length;
+            // 6. Trechos das mais novas
+            await threadSnippets(acc, client, messages.slice(0, THREAD_SNIPPETS), rows, until);
+            const total = sorted.length + unexamined;
+            return { folder: target, messages: messages.map((m) => ({ ...m, folder: target, snippet: m.snippet || '' })), total, capped: total > messages.length, method, partial };
+          } finally {
+            lock.release();
+          }
+        },
+        { timeout: OP_TIMEOUT_LONG, retry: true, deadline, low: true },
+      );
+      acc.log(`conversa: ${scope === 'related' ? 'par' : 'pasta'} ${out.method}${out.partial ? ` parcial=${out.partial}` : ''}, ${out.messages.length} de ${out.total}${out.capped ? ' (limite)' : ''} em ${Date.now() - started} ms`);
+      return out;
     },
 
     async saveAttachment(p) {
@@ -1603,6 +2008,221 @@ function createEngine({ send, env = {} } = {}) {
       return true;
     },
 
+    /**
+     * Etiquetas (1.6.0): palavras-chave do Palette (palette_*) postas/tiradas com STORE ±FLAGS. A pasta que diz não
+     * guardar palavras-chave (PERMANENTFLAGS sem \* nem a palavra) recusa ANTES de qualquer STORE — o imapflow tiraria a
+     * palavra calado e devolveria false. Depois do STORE confere pelo FETCH FLAGS: palavra pedida que não ficou =
+     * 'unsupported' (o Dovecot cheio de palavras some com o \*; servidor sem PERMANENTFLAGS só se sabe assim).
+     */
+    async setTags(p) {
+      const acc = need(p.account);
+      const folder = V.folder(p.folder);
+      const uids = V.uids(p.uids);
+      const add = V.keywords(p.add);
+      const remove = V.keywords(p.remove).filter((k) => !add.includes(k));
+      const deadline = callerDeadline(p);
+      if (!add.length && !remove.length) throw mailError('invalid', 'Escolha uma etiqueta.');
+      await withWork(acc, 'etiquetar', async (client) => {
+        const lock = await lockFolder(client, folder);
+        try {
+          if (add.length && !add.every((k) => canStoreKeyword(client, k))) {
+            acc.log(`etiquetas: a pasta não guarda palavras-chave (PERMANENTFLAGS sem \\*; ${add.length} pedida(s))`);
+            throw mailError('unsupported', 'Este servidor não guarda etiquetas nesta pasta.');
+          }
+          const range = uids.join(',');
+          resetSink(client);
+          if (add.length && !(await client.messageFlagsAdd(range, add, { uid: true }))) throw tagFailure(acc, client);
+          if (remove.length && !(await client.messageFlagsRemove(range, remove, { uid: true }))) throw tagFailure(acc, client);
+          if (add.length) {
+            const rows = await client.fetchAll(range, { uid: true, flags: true }, { uid: true });
+            const found = rows.filter((r) => r && uids.includes(r.uid));
+            if (!found.length) throw mailError('not-found', 'A mensagem não existe mais (foi apagada ou movida).');
+            const missing = found.filter((r) => {
+              const have = new Set([...(r.flags || [])].map((f) => String(f).toLowerCase()));
+              return add.some((k) => !have.has(k));
+            }).length;
+            if (missing) {
+              acc.log(`etiquetas: o servidor aceitou o STORE e não guardou a palavra (${missing} de ${found.length})`);
+              throw mailError('unsupported', 'O servidor não guardou a etiqueta.');
+            }
+          }
+        } finally {
+          lock.release();
+        }
+      }, { deadline });
+      emitChanged(acc, folder);
+      return true;
+    },
+
+    /**
+     * Sugestões de endereços (1.6.0), uma vez por conta: os destinatários (Para, Cc, Cco) das últimas 300 mensagens de
+     * Enviados (só o ENVELOPE). Até 1000 { address, name, count }, os mais frequentes primeiro, sem o próprio endereço.
+     * Sem pasta Enviados = []. Só o main chama (não está na tabela da tela). Log só com contagens.
+     */
+    async contactsSeed(p) {
+      const acc = need(p.account);
+      const deadline = callerDeadline(p);
+      const own = String(acc.config.email || '').toLowerCase();
+      return withWork(
+        acc,
+        'sugestões',
+        async (client, until) => {
+          let folders = await getFolders(acc, client);
+          let sent = findSpecial(folders, 'sent');
+          if (!sent) {
+            folders = await getFolders(acc, client, { fresh: true });
+            sent = findSpecial(folders, 'sent');
+          }
+          if (!sent) {
+            acc.log('sugestões: sem pasta Enviados');
+            return [];
+          }
+          const lock = await lockFolder(client, sent);
+          const seen = new Map(); // endereço → { address, name, count }
+          let rows = 0;
+          let refused = 0;
+          try {
+            const exists = Number(client.mailbox && client.mailbox.exists) || 0;
+            if (!exists) return [];
+            const from = Math.max(1, exists - CONTACTS_SEED_MESSAGES + 1);
+            const seqs = [];
+            for (let n = from; n <= exists; n++) seqs.push(n);
+            // Tolerante como a lista: a mensagem que o servidor se recusa a entregar (Gmail: "Some messages could not be
+            // FETCHed") é pulada e a semeadura vale com as outras
+            const got = await fetchTolerant(acc, client, seqs, { uid: true, envelope: true }, { until, label: 'sugestões', kind: 'especial' });
+            refused = got.refused.length + got.untried.length;
+            for (const msg of got.rows) {
+              rows++;
+              const env = msg && msg.envelope;
+              if (!env) continue;
+              for (const a of [...(env.to || []), ...(env.cc || []), ...(env.bcc || [])]) {
+                const address = typeof (a && a.address) === 'string' ? a.address.trim().toLowerCase() : '';
+                if (!address || address.length > 254 || address === own || !C.isValidAddress(address)) continue;
+                const name = typeof a.name === 'string' ? a.name.slice(0, 200) : '';
+                const hit = seen.get(address);
+                if (hit) {
+                  hit.count++;
+                  if (!hit.name && name) hit.name = name;
+                } else if (seen.size < CONTACTS_SEED_MAX * 2) seen.set(address, { address, name, count: 1 });
+              }
+            }
+          } finally {
+            lock.release();
+          }
+          const out = [...seen.values()].sort((a, b) => b.count - a.count).slice(0, CONTACTS_SEED_MAX);
+          acc.log(`sugestões: ${out.length} endereço(s) de ${rows} mensagem(ns) de Enviados${refused ? ` (${refused} não entregue(s))` : ''}`);
+          return out;
+        },
+        { timeout: OP_TIMEOUT_LONG, retry: true, deadline },
+      );
+    },
+
+    /**
+     * Enviar mais tarde (1.6.0): o envio de um agendado saiu? (o main perdeu a resposta: prazo estourado, motor
+     * reiniciado, queda do app durante o envio). Só o main chama (fora da tabela da tela). → { found: true|false|null,
+     * sentSaved, inFlight? }. true = este motor viu o SMTP aceitar (sentIds) ou a cópia está em Enviados; false = não
+     * está em Enviados; null = não dá para saber (sem pasta Enviados, busca recusada, sem conexão, prazo). inFlight = o
+     * envio ainda corre neste motor (o main confere de novo depois). Com sentSaved === true (o servidor grava a cópia
+     * sozinho, como o Gmail) a busca repete com SENT_CHECK_DELAYS: a cópia demora a aparecer. Log sem o Message-ID.
+     */
+    async findSent(p) {
+      const acc = need(p.account);
+      const messageId = V.messageId(p.messageId);
+      if (!messageId) throw mailError('invalid', 'Message-ID inválido.');
+      const deadline = callerDeadline(p);
+      const sentSaved = acc.config.sentSaved;
+      pruneSentIds(acc);
+      if (acc.sentIds.has(messageId)) {
+        acc.log('conferir envio: saiu (este motor viu o servidor aceitar)');
+        return { found: true, sentSaved };
+      }
+      if (acc.sendingIds.has(messageId)) {
+        acc.log('conferir envio: o envio ainda está em andamento');
+        return { found: null, sentSaved, inFlight: true };
+      }
+      const delays = sentSaved === true ? [0, ...SENT_CHECK_DELAYS] : [0];
+      for (const wait of delays) {
+        if (wait) await sleep(wait);
+        if (Number.isFinite(deadline) && Date.now() + 2000 > deadline) break;
+        let found;
+        try {
+          found = await withWork(
+            acc,
+            'conferir envio',
+            async (client) => {
+              let folders = await getFolders(acc, client);
+              let sent = findSpecial(folders, 'sent');
+              if (!sent) {
+                folders = await getFolders(acc, client, { fresh: true });
+                sent = findSpecial(folders, 'sent');
+              }
+              if (!sent) return null;
+              return inFolder(client, sent, messageId);
+            },
+            { timeout: OP_TIMEOUT, retry: true, deadline },
+          );
+        } catch (err) {
+          acc.log(`conferir envio: sem resposta (${err instanceof MailError ? err.code : logCodes(err)})`);
+          return { found: null, sentSaved };
+        }
+        if (found === null) {
+          acc.log('conferir envio: sem pasta Enviados');
+          return { found: null, sentSaved };
+        }
+        if (found) {
+          acc.log('conferir envio: está em Enviados');
+          return { found: true, sentSaved };
+        }
+      }
+      if (sentSaved === true && Number.isFinite(deadline) && Date.now() + 2000 > deadline) return { found: null, sentSaved };
+      acc.log('conferir envio: não está em Enviados');
+      return { found: false, sentSaved };
+    },
+
+    /**
+     * Enviar mais tarde (1.6.0): copia os anexos do original de um encaminhamento agendado para a pasta do agendado
+     * (dir, escolhida pelo main) na hora de agendar — arquivar o original muda a UID dele. Os anexos que fazem parte do
+     * corpo (inline) ficam de fora, como no envio. Arquivos a<first>, a<first+1>… (0600, sem sobrescrever). → { files:
+     * [{ file, filename, contentType, size }] }. Mais que maxBytes (até 25 MB) = too-large; UID que sumiu = not-found.
+     * Só o main chama. Log só com contagens.
+     */
+    async stageForward(p) {
+      const acc = need(p.account);
+      const folder = V.folder(p.folder);
+      const uid = V.uid(p.uid);
+      const dir = V.filePath(p.dir);
+      const first = Number.isInteger(p.first) && p.first >= 1 && p.first <= 999 ? p.first : null;
+      const maxBytes = Number.isInteger(p.maxBytes) && p.maxBytes >= 0 && p.maxBytes <= C.MAX_ATTACHMENTS_BYTES ? p.maxBytes : C.MAX_ATTACHMENTS_BYTES;
+      if (first === null) throw mailError('invalid', 'Pedido inválido.');
+      const deadline = callerDeadline(p);
+      const tooLarge = () => mailError('too-large', 'Os anexos passam de 25 MB (contando os do original).');
+      const got = await withWork(acc, 'encaminhar depois', (client) => fetchAttachments(acc, client, folder, uid, { tooLarge }), { timeout: OP_TIMEOUT_LONG, retry: true, deadline });
+      const original = (await attachmentsFrom(acc, folder, uid, got)).filter((a) => a && !a.inline && a.content);
+      let total = 0;
+      for (const a of original) total += a.content.length;
+      if (total > maxBytes) throw tooLarge();
+      if (first + original.length - 1 > 999) throw mailError('invalid', 'Anexos demais.');
+      const written = [];
+      const files = [];
+      try {
+        let n = first;
+        for (const a of original) {
+          const file = `a${n++}`;
+          const target = path.join(dir, file);
+          await fsp.writeFile(target, a.content, { flag: 'wx', mode: 0o600 });
+          written.push(target);
+          files.push({ file, filename: C.cleanFilename(a.filename || 'anexo'), contentType: C.cleanContentType(a.contentType) || 'application/octet-stream', size: a.content.length });
+        }
+      } catch (err) {
+        for (const f of written) await fsp.unlink(f).catch(() => {});
+        acc.log(`encaminhar depois: anexos não copiados (${err instanceof MailError ? err.code : logCodes(err)})`);
+        const fe = fileError(err);
+        throw fe || err;
+      }
+      acc.log(`encaminhar depois: ${files.length} anexo(s) copiado(s)`);
+      return { files };
+    },
+
     async move(p) {
       const acc = need(p.account);
       const folder = V.folder(p.folder);
@@ -1621,11 +2241,11 @@ function createEngine({ send, env = {} } = {}) {
           }
           return hit;
         };
-        if (to === 'inbox') dest = 'INBOX';
-        else if (to === 'trash' || to === 'junk') {
-          dest = await special(to);
-          if (!dest) throw mailError('not-found', to === 'trash' ? 'Não há pasta Lixeira neste servidor.' : 'Não há pasta de Spam neste servidor.');
-        } else if (to === 'archive') {
+        if (to.special === 'inbox') dest = 'INBOX';
+        else if (to.special === 'trash' || to.special === 'junk') {
+          dest = await special(to.special);
+          if (!dest) throw mailError('not-found', to.special === 'trash' ? 'Não há pasta Lixeira neste servidor.' : 'Não há pasta de Spam neste servidor.');
+        } else if (to.special === 'archive') {
           dest = (await special('archive')) || findSpecial(folders, 'all');
           if (!dest && acc.config.archive && folderExists(folders, acc.config.archive)) dest = acc.config.archive;
           if (!dest) {
@@ -1640,14 +2260,15 @@ function createEngine({ send, env = {} } = {}) {
             acc.log(`pasta de arquivo ${r.created ? 'criada' : 'já existia'}`);
           }
         } else {
-          dest = to;
+          // Pasta pelo caminho ({ folder }): mesmo com o nome "archive" ou "Lixeira", é ela, não a especial
+          dest = to.folder;
           if (!isInbox(dest) && !folderExists(folders, dest)) {
             folders = await getFolders(acc, client, { fresh: true });
             if (!folderExists(folders, dest)) throw mailError('not-found', 'A pasta de destino não existe mais.');
           }
         }
         if (dest === folder || (isInbox(dest) && isInbox(folder))) {
-          throw mailError('invalid', to === 'trash' ? 'A mensagem já está na Lixeira.' : 'A mensagem já está nessa pasta.');
+          throw mailError('invalid', to.special === 'trash' ? 'A mensagem já está na Lixeira.' : 'A mensagem já está nessa pasta.');
         }
         const lock = await lockFolder(client, folder);
         try {
@@ -1690,6 +2311,238 @@ function createEngine({ send, env = {} } = {}) {
       return true;
     },
 
+    /**
+     * Pasta nova { name, parent|null } → { path }. O nome é o último pedaço; o caminho sai do pai (com o delimitador
+     * dele) ou do namespace pessoal (personalPath: 'INBOX.Nome' no cPanel/Courier). Nada vai ao servidor se o nome não
+     * serve (delimitador, reservado, fundo demais, repetido). CREATE repetido depois de um prazo estourado: se o
+     * servidor diz que já existe e foi este app que pediu há pouco, é a mesma pasta (não "já existe").
+     */
+    async createFolder(p) {
+      const acc = need(p.account);
+      const name = V.folderName(p.name);
+      const parent = V.parentPath(p.parent);
+      const deadline = callerDeadline(p);
+      const out = await withWork(acc, 'criar pasta', async (client) => {
+        const folders = await getFolders(acc, client, { fresh: true });
+        const parentEntry = checkParent(folders, parent);
+        const delim = delimiterFor(client, folders, parentEntry);
+        const level = parentEntry ? parentEntry.level + 1 : 0;
+        checkName(name, delim, level, !parentEntry);
+        const target = parentEntry ? parentEntry.path + delim + name : personalPath(client.namespace, folders, name);
+        if (target.length > 1000) throw mailError('invalid', 'O caminho da pasta ficou longo demais.');
+        const pending = acc.recentCreates.get(target);
+        const justAsked = !!pending && Date.now() - pending < RECENT_CREATE_MS;
+        if (nameTaken(folders, parentEntry ? parentEntry.path : null, name, target, null)) {
+          if (justAsked && folders.some((f) => f.path === target)) {
+            acc.recentCreates.delete(target);
+            acc.log('criar pasta: o pedido anterior (sem resposta) tinha criado a pasta');
+            return { path: target, level };
+          }
+          throw mailError('invalid', 'Já existe uma pasta com esse nome.');
+        }
+        acc.recentCreates.set(target, Date.now());
+        resetSink(client);
+        let r;
+        try {
+          r = await client.mailboxCreate(target);
+        } catch (err) {
+          const e = folderRefusal(acc, 'criar pasta', err);
+          if (e instanceof MailError) acc.recentCreates.delete(target);
+          throw e;
+        }
+        if (!r || !r.path) throw commandFailure(client, 'Não foi possível criar a pasta.');
+        acc.recentCreates.delete(target);
+        if (r.created === false && !justAsked) throw mailError('invalid', 'Já existe uma pasta com esse nome.');
+        return { path: r.path, level };
+      }, { deadline });
+      acc.folderCache = null;
+      acc.log(`pasta criada nível=${out.level}`);
+      return { path: out.path };
+    },
+
+    /**
+     * Renomeia e/ou muda de lugar { folder, name, parent? } → { path, from, moved:[{from,to}] }. parent ausente = fica
+     * onde está; null = no topo. Entrada, especiais, pastas que só agrupam (\Noselect) e pastas que guardam especiais não
+     * mudam; para dentro de si mesma não. A Entrada é selecionada antes (o imapflow fecharia a pasta com CLOSE, que
+     * apaga as marcadas). Depois do RENAME a pasta já mudou no servidor: cache, pasta de arquivo e o resultado (moved)
+     * seguem na hora; as assinaturas vêm depois, por tentativa (o Dovecot leva junto; o Courier não) e num prazo curto
+     * próprio — falhar ou pendurar ali não vira erro (com o comando pendurado, a conexão de trabalho é refeita).
+     */
+    async renameFolder(p) {
+      const acc = need(p.account);
+      const folder = V.folder(p.folder);
+      const name = V.folderName(p.name);
+      const keepParent = p.parent === undefined;
+      const parent = keepParent ? null : V.parentPath(p.parent);
+      const deadline = callerDeadline(p);
+      const out = await withWork(acc, 'renomear pasta', async (client, until) => {
+        const folders = await getFolders(acc, client, { fresh: true });
+        const entry = folders.find((f) => f.path === folder);
+        if (!entry) throw mailError('not-found', 'A pasta não existe mais no servidor.');
+        if (isInbox(folder) || entry.special || entry.system) throw mailError('invalid', 'As pastas do sistema não podem ser renomeadas.');
+        if (entry.unreachable) throw mailError('invalid', 'O nome desta pasta não volta igual do servidor; renomeie em outro programa de e-mail.');
+        if (entry.noselect) throw mailError('invalid', 'Esta pasta só agrupa outras no servidor; mexa nas subpastas dela.');
+        if (holdsSpecial(folders, folder)) throw mailError('invalid', 'Esta pasta guarda pastas do sistema e não pode ser renomeada.');
+        const delim = entry.delimiter || '';
+        if (parent !== null && (parent === folder || (delim && parent.startsWith(folder + delim)))) throw mailError('invalid', 'Uma pasta não pode ir para dentro dela mesma.');
+        const tree = subtreeOf(folders, folder);
+        const below = tree.reduce((m, f) => Math.max(m, (f.level || 0) - (entry.level || 0)), 0);
+        let target;
+        let level;
+        let siblingsOf;
+        if (keepParent) {
+          const cut = delim ? folder.lastIndexOf(delim) : -1;
+          target = (cut >= 0 ? folder.slice(0, cut + 1) : '') + name;
+          level = entry.level || 0;
+          siblingsOf = entry.parent;
+          checkName(name, delim, level + below, !entry.parent);
+        } else {
+          const parentEntry = checkParent(folders, parent);
+          const d = parentEntry ? parentEntry.delimiter : delim || delimiterFor(client, folders, null);
+          level = parentEntry ? parentEntry.level + 1 : 0;
+          siblingsOf = parentEntry ? parentEntry.path : null;
+          checkName(name, d, level + below, !parentEntry);
+          target = parentEntry ? parentEntry.path + d + name : personalPath(client.namespace, folders, name);
+        }
+        if (target.length > 1000) throw mailError('invalid', 'O caminho da pasta ficou longo demais.');
+        if (target === folder) return { path: folder, moved: [], placed: false };
+        if (nameTaken(folders, siblingsOf, name, target, folder)) throw mailError('invalid', 'Já existe uma pasta com esse nome.');
+        const lock = await lockFolder(client, 'INBOX');
+        let r;
+        try {
+          resetSink(client);
+          r = await client.mailboxRename(folder, target);
+        } catch (err) {
+          throw folderRefusal(acc, 'renomear pasta', err);
+        } finally {
+          lock.release();
+        }
+        if (!r) throw commandFailure(client, 'Não foi possível renomear a pasta.');
+        const to = typeof r.newPath === 'string' && r.newPath ? r.newPath : target;
+        // Só o que mora pelo caminho (a filha com nome cru, ligada pela cadeia de pais, não tem caminho novo conhecido;
+        // a lista recarregada a traz)
+        const moved = tree.filter((f) => f.path === folder || (delim && f.path.startsWith(folder + delim))).map((f) => ({ from: f.path, to: to + f.path.slice(folder.length), subscribed: f.subscribed }));
+        const plain = moved.map(({ from, to: t }) => ({ from, to: t }));
+        afterFolderChange(acc, plain);
+        const subs = await moveSubscriptions(acc, client, moved, until);
+        return { path: to, moved: plain, placed: !keepParent, subs };
+      }, { timeout: OP_TIMEOUT_LONG, deadline });
+      if (out.moved.length) acc.log(`pasta renomeada subpastas=${out.moved.length - 1}${out.placed ? ' lugar=escolhido' : ''} assinaturas=${out.subs}`);
+      return { path: out.path, from: folder, moved: out.moved.slice(0, 500) };
+    },
+
+    /**
+     * Apaga a pasta e as subpastas { folder, dryRun, expect, mode }. Plano: Gmail (X-GM-EXT-1 e "Todos os e-mails" na
+     * lista) = só o marcador sai ('labels'; as mensagens continuam em Todos os e-mails; mover para a Lixeira tiraria da
+     * Entrada as que também estão lá); com Lixeira fora da pasta = as mensagens vão para lá antes ('trash'); senão o
+     * DELETE as leva ('forever'). dryRun → { mode, messages, subfolders } sem mexer em nada; sem dryRun, expect = quantas
+     * mensagens o usuário confirmou (mais que isso = chegaram novas: cancela) e mode = o modo que ele viu (outro agora —
+     * a Lixeira sumiu ou deixou de ser \Trash — cancela: "para sempre" pede o nome digitado). Da mais funda para a raiz
+     * (o Dovecot não apaga pasta com filhas); no modo 'trash', cada pasta é esvaziada e conferida antes do DELETE (a que
+     * não esvazia fica). Tentar de novo continua de onde parou. Erro no meio leva em detail.moved o que já saiu.
+     */
+    async deleteFolder(p) {
+      const acc = need(p.account);
+      const folder = V.folder(p.folder);
+      const dryRun = p.dryRun === true;
+      const expect = dryRun ? null : V.count(p.expect);
+      const confirmed = dryRun ? null : V.deleteMode(p.mode);
+      const deadline = callerDeadline(p);
+      const gone = [];
+      let out;
+      try {
+        out = await withWork(acc, dryRun ? 'apagar pasta (plano)' : 'apagar pasta', async (client, until) => {
+          const folders = await getFolders(acc, client, { fresh: true });
+          const entry = folders.find((f) => f.path === folder);
+          if (!entry) throw mailError('not-found', 'A pasta não existe mais no servidor.');
+          if (isInbox(folder) || entry.special || entry.system) throw mailError('invalid', 'As pastas do sistema não podem ser apagadas.');
+          if (entry.unreachable) throw mailError('invalid', 'O nome desta pasta não volta igual do servidor; apague em outro programa de e-mail.');
+          if (entry.noselect) throw mailError('invalid', 'Esta pasta só agrupa outras no servidor; mexa nas subpastas dela.');
+          const tree = subtreeOf(folders, folder);
+          if (tree.some((f) => f.special || f.system)) throw mailError('invalid', 'Esta pasta guarda pastas do sistema e não pode ser apagada.');
+          // Subpasta que não abre pelo nome: as mensagens dela não dá para contar nem levar para a Lixeira
+          if (tree.some((f) => f.unreachable)) throw mailError('invalid', 'Uma subpasta desta pasta tem um nome que o Palette não consegue abrir; apague em outro programa de e-mail.');
+          if (tree.length > DELETE_MAX_FOLDERS) throw mailError('invalid', `Esta pasta tem subpastas demais para apagar pelo Palette (mais de ${DELETE_MAX_FOLDERS}).`);
+          // Marcador do Gmail só com "Todos os e-mails" à vista: um servidor que anuncia X-GM-EXT-1 sem ela apagaria as
+          // mensagens de verdade
+          const gmail = hasCapability(client, 'X-GM-EXT-1') && !!findSpecial(folders, 'all');
+          const trash = gmail ? null : findSpecial(folders, 'trash');
+          const mode = gmail ? 'labels' : trash && !tree.some((f) => f.path === trash) ? 'trash' : 'forever';
+          if (confirmed && mode !== confirmed) {
+            acc.log(`apagar pasta: o modo mudou desde a confirmação (${confirmed} → ${mode}); nada apagado`);
+            throw mailError('canceled', mode === 'forever' ? 'A Lixeira não está mais disponível: as mensagens seriam apagadas para sempre. Confira e tente de novo.' : 'O servidor mudou desde a confirmação. Confira e tente de novo.');
+          }
+          const counts = new Map();
+          for (const f of tree) {
+            if (f.noselect) continue;
+            if (Date.now() > until - 2000) throw tooSlow();
+            const n = await statusCount(client, f.path);
+            if (n === null) throw mailError('protocol', 'O servidor não informou quantas mensagens a pasta tem. Tente de novo.');
+            counts.set(f.path, n);
+          }
+          const messages = [...counts.values()].reduce((a, b) => a + b, 0);
+          if (dryRun) return { mode, messages, subfolders: tree.length - 1 };
+          if (messages > expect) throw mailError('canceled', 'Chegaram mensagens novas nesta pasta. Confira e tente de novo.');
+          let moved = 0;
+          for (const f of tree) {
+            // Prazo perto do fim: para entre uma pasta e outra (o que já saiu, saiu; tentar de novo continua)
+            if (Date.now() > until - 4000) throw mailError('offline', 'O servidor demorou demais; parte da pasta ainda não foi apagada. Tente de novo para continuar.');
+            const n = counts.get(f.path) || 0;
+            // Lixeira: esvazia e confere toda pasta, mesmo a contada vazia (pode ter chegado mensagem nela)
+            if (!f.noselect && mode === 'trash') moved += await emptyInto(acc, client, f.path, trash);
+            else if (!f.noselect && mode === 'forever') {
+              const now = await statusCount(client, f.path);
+              if (now === null) throw mailError('protocol', 'O servidor não informou quantas mensagens a pasta tem. Tente de novo.');
+              if (now > n) throw mailError('canceled', 'Chegaram mensagens novas nesta pasta. Confira e tente de novo.');
+            }
+            await deleteMailbox(acc, client, f.path);
+            gone.push(f.path);
+            if (f.subscribed) await quietly(client, () => client.mailboxUnsubscribe(f.path));
+          }
+          return { mode, messages: mode === 'trash' ? moved : messages, subfolders: tree.length - 1, trash: moved ? trash : null };
+        }, { timeout: OP_TIMEOUT_SAVE, deadline });
+      } catch (err) {
+        // O que já saiu do servidor vai junto do erro: o main avisa quem guarda caminhos (folder-changed)
+        if (gone.length && err instanceof MailError) err.detail = { ...(err.detail && typeof err.detail === 'object' ? err.detail : {}), moved: gone.slice(0, 500).map((from) => ({ from, to: null })) };
+        throw err;
+      } finally {
+        // Mesmo com erro no meio, o que já saiu do servidor sai do cache e da configuração
+        if (gone.length) afterFolderChange(acc, gone.map((from) => ({ from, to: null })));
+      }
+      if (dryRun) return out;
+      if (out.trash) emitChanged(acc, out.trash);
+      acc.log(`pasta apagada subpastas=${out.subfolders} mensagens=${out.messages} modo=${out.mode}`);
+      return { mode: out.mode, messages: out.messages, subfolders: out.subfolders, moved: gone.slice(0, 500).map((from) => ({ from, to: null })) };
+    },
+
+    /** Marca como lidas todas as mensagens da pasta { folder } → { count } (quantas estavam não lidas). */
+    async markFolderRead(p) {
+      const acc = need(p.account);
+      const folder = V.folder(p.folder);
+      const deadline = callerDeadline(p);
+      const count = await withWork(acc, 'marcar pasta como lida', async (client) => {
+        const lock = await lockFolder(client, folder);
+        try {
+          resetSink(client);
+          const found = await client.search({ seen: false }, { uid: true });
+          if (!Array.isArray(found)) throw commandFailure(client, 'O servidor não conseguiu procurar as não lidas.');
+          const uids = [...new Set(found)].filter((u) => Number.isInteger(u) && u > 0).sort((a, b) => a - b);
+          if (!uids.length) return 0;
+          // Um intervalo só (1:a maior não lida): a lista das não lidas espalhadas passaria do limite de linha do
+          // servidor (64 KiB no Dovecot). Marcar de novo a que já está lida não muda nada; a que chega depois do
+          // SEARCH tem UID maior e fica de fora
+          resetSink(client);
+          if (!(await client.messageFlagsAdd(`1:${uids[uids.length - 1]}`, ['\\Seen'], { uid: true, silent: true }))) throw commandFailure(client, 'O servidor não aceitou a marcação.');
+          return uids.length;
+        } finally {
+          lock.release();
+        }
+      }, { timeout: OP_TIMEOUT_LONG, deadline });
+      emitChanged(acc, folder);
+      if (isInbox(folder)) scheduleUnread(acc);
+      return { count };
+    },
+
     async send(p) {
       const acc = need(p.account);
       const deadline = V.deadline(p.deadline, Date.now() + SEND_DEFAULT_BUDGET);
@@ -1727,7 +2580,8 @@ function createEngine({ send, env = {} } = {}) {
       try {
         // 1. Anexos escolhidos pelo usuário (caminhos validados pelo main) + os do original, no encaminhar
         const attachments = [];
-        let total = 0;
+        // as imagens da assinatura contam no limite (o servidor recusa pelo tamanho da mensagem inteira)
+        let total = msg.signature ? msg.signature.images.reduce((sum, img) => sum + img.data.length, 0) : 0;
         const tooLarge = () => mailError('too-large', 'Os anexos passam de 25 MB. Remova algum anexo ou envie por um link.');
         for (const f of msg.files) {
           let st;
@@ -1780,7 +2634,11 @@ function createEngine({ send, env = {} } = {}) {
           acc.log(`envio falhou (${isTimeout(err) ? 'tempo esgotado' : logCodes(err)})`);
           // Prazo estourado no meio do SMTP: o servidor pode ter aceitado o DATA — resultado incerto
           if (isTimeout(err)) throw mailError('canceled', 'Não deu para confirmar o envio: o servidor de envio parou de responder. Confira em Enviados antes de enviar de novo.');
-          throw await classify(config, 'smtp', err);
+          const e = await classify(config, 'smtp', err);
+          // Recusa do servidor de envio: a dica (limite de envios, passageira, definitiva) vai para o agendador (1.6.0)
+          const hint = e.code === 'protocol' && e.detail == null ? smtpRetryHint(err) : null;
+          if (hint) e.detail = { smtp: hint };
+          throw e;
         } finally {
           transport.close();
         }
@@ -1788,7 +2646,8 @@ function createEngine({ send, env = {} } = {}) {
         if (messageId) acc.sendingIds.delete(messageId);
       }
       const rejected = (Array.isArray(info && info.rejected) ? info.rejected : []).map((r) => (typeof r === 'string' ? r : r && r.address)).filter((r) => typeof r === 'string');
-      acc.log(`envio ok em ${Date.now() - startedAt} ms; destinatários ${built.envelope.to.length}; recusados ${rejected.length}; anexos ${attachmentCount}`);
+      const sigLog = { placed: '; assinatura=colocada', missing: '; assinatura=editada', skipped: '; assinatura=ignorada' }[built.signature] || '';
+      acc.log(`envio ok em ${Date.now() - startedAt} ms; destinatários ${built.envelope.to.length}; recusados ${rejected.length}; anexos ${attachmentCount}${sigLog}`);
 
       // 4. \Answered no original: entra na fila da conexão de trabalho agora, antes de a resposta chegar à tela — assim
       // fica na frente de qualquer operação que a tela pedir depois (responder e já arquivar o original não perde a
@@ -1800,7 +2659,7 @@ function createEngine({ send, env = {} } = {}) {
       // Conta trocada durante o SMTP: vale o modo do servidor que enviou (o Gmail já gravou a cópia sozinho)
       const sameAccount = !!acc.config && acc.sentGen === sentGen;
       const sentSaved = sameAccount ? acc.config.sentSaved : config.sentSaved;
-      const out = { messageId: built.messageId, savedToSent: sentSaved === true ? true : null, sentSaved };
+      const out = { messageId: built.messageId, savedToSent: sentSaved === true ? true : null, sentSaved, signature: built.signature };
       if (rejected.length) out.rejected = rejected.slice(0, 100);
       if (sameAccount || sentSaved !== true) {
         setImmediate(() => {
@@ -2005,16 +2864,285 @@ function createEngine({ send, env = {} } = {}) {
     });
   }
 
-  /** Resumos das UIDs (busca), do mais novo para o mais antigo; a recusada pelo servidor é pulada (e a não tentada). */
-  async function summaries(acc, client, uids, { until = Infinity, kind = 'comum' } = {}) {
+  /**
+   * Resumos das UIDs (busca), do mais novo para o mais antigo; a recusada pelo servidor é pulada e contada (refused). O
+   * isolamento que não terminou (limite de comandos ou prazo) faz como a lista: com algo resolvido acima das não
+   * tentadas, o resultado para acima delas e resumeBelow é o cursor que recomeça nelas; sem nada acima, contam como
+   * puladas (senão a busca não anda). keep(linha do FETCH) = conferência do resultado (criteria.resultCheck, anexo): a
+   * que não passa sai e conta em dropped.
+   */
+  async function summaries(acc, client, uids, { until = Infinity, kind = 'comum', keep = null } = {}) {
     const wanted = new Set(uids);
     const got = await fetchTolerant(acc, client, uids, SUMMARY_QUERY, { uid: true, until, label: 'busca', kind });
+    let rows = got.rows;
+    let refused = got.refused;
+    let resumeBelow = null;
+    if (got.untried.length) {
+      const hi = got.untried[got.untried.length - 1];
+      if (uids.some((u) => u > hi)) {
+        resumeBelow = hi + 1;
+        rows = rows.filter((r) => r.uid > hi);
+        refused = refused.filter((u) => u > hi);
+        acc.log(`busca: ${got.untried.length} mensagem(ns) sem tentar ficam para a próxima página`);
+      } else {
+        refused = refused.concat(got.untried);
+        acc.log(`busca: ${got.untried.length} mensagem(ns) sem tentar contam como puladas (nada acima delas)`);
+      }
+    }
     const done = new Set();
-    const messages = got.rows
+    let dropped = 0;
+    const messages = rows
       .filter((r) => r && wanted.has(r.uid) && r.envelope && !done.has(r.uid) && done.add(r.uid))
+      .filter((r) => !keep || keep(r) || (dropped++, false))
       .sort((a, b) => b.uid - a.uid)
       .map(P.summaryFromFetch);
-    return { messages, skipped: got.refused.length + got.untried.length };
+    return { messages, refused, skipped: refused.length, resumeBelow, dropped };
+  }
+
+  /**
+   * Pasta par da conversa: Enviados (a Entrada quando a pasta é Enviados); null para Todas, Spam, Lixeira e Rascunhos,
+   * ou se a conta não tem Enviados.
+   */
+  async function relatedFolder(acc, client, folder) {
+    let folders = await getFolders(acc, client);
+    const kindOf = (list) => {
+      const hit = list.find((f) => f.path === folder);
+      return isInbox(folder) ? 'inbox' : (hit && hit.special) || null;
+    };
+    if (['all', 'junk', 'trash', 'drafts'].includes(kindOf(folders))) return null;
+    if (kindOf(folders) === 'sent') return 'INBOX';
+    let sent = findSpecial(folders, 'sent');
+    if (!sent) {
+      folders = await getFolders(acc, client, { fresh: true });
+      sent = findSpecial(folders, 'sent');
+    }
+    return sent && sent !== folder ? sent : null;
+  }
+
+  /**
+   * SEARCH da conversa na pasta selecionada: as UIDs, ou null se o servidor recusou (NO/BAD, ou critério que ele não
+   * tem). Conexão caída e prazo sobem. O log leva só o tipo da busca e os códigos.
+   */
+  async function threadSearch(acc, client, query, what) {
+    resetSink(client);
+    let found;
+    try {
+      found = await quietly(client, () => client.search(query, { uid: true }));
+    } catch (err) {
+      if (transientFailure(client, err)) throw err;
+      acc.log(`conversa: busca por ${what} recusada (${logCodes(err)})`);
+      return null;
+    }
+    if (Array.isArray(found)) return found;
+    if (!client.usable) throw lostError();
+    const sink = sinks.get(client);
+    acc.log(`conversa: busca por ${what} recusada (${sink && sink.lastError ? logCodes(sink.lastError) : 'sem código'})`);
+    return null;
+  }
+
+  /**
+   * Trecho (snippet) das mensagens: um FETCH por parte de texto distinta (BODY.PEEK[parte]<0.2048>, 8 KB no HTML: não
+   * marca lida),
+   * só com SNIPPET_MIN_LEFT de folga no prazo. Recusa ou falha deixa sem trecho (a conversa vem do mesmo jeito).
+   */
+  async function threadSnippets(acc, client, messages, rows, until) {
+    const byPart = new Map();
+    for (const m of messages) {
+      const row = rows.get(m.uid);
+      const src = row && P.snippetSource(row.bodyStructure);
+      if (!src) continue;
+      // Um FETCH por parte e tipo (o HTML pede mais bytes: o <head> vem antes do texto)
+      const key = `${src.part}\n${src.html ? 'h' : 't'}`;
+      if (!byPart.has(key)) byPart.set(key, []);
+      byPart.get(key).push({ m, src });
+    }
+    let failed = 0;
+    for (const list of byPart.values()) {
+      if (Date.now() > until - SNIPPET_MIN_LEFT || !client.usable) break;
+      const part = list[0].src.part;
+      const maxLength = list[0].src.html ? SNIPPET_BYTES_HTML : SNIPPET_BYTES;
+      const wanted = new Map(list.map((x) => [x.m.uid, x]));
+      try {
+        await quietly(client, async () => {
+          for await (const r of client.fetch(list.map((x) => x.m.uid).join(','), { uid: true, bodyParts: [{ key: part, maxLength }] }, { uid: true })) {
+            const x = r && wanted.get(r.uid);
+            const buf = x && r.bodyParts && r.bodyParts.get(part);
+            if (!buf) continue;
+            try {
+              x.m.snippet = P.snippetFromPart(buf, x.src);
+            } catch {
+              x.m.snippet = '';
+            }
+          }
+        });
+      } catch (err) {
+        failed++;
+        if (transientFailure(client, err)) break;
+      }
+    }
+    if (failed) acc.log(`conversa: trecho recusado pelo servidor em ${failed} parte(s)`);
+  }
+
+  /** A pasta selecionada guarda palavras-chave (etiquetas)? PERMANENTFLAGS com \* = sim; sem PERMANENTFLAGS = null. */
+  function canTagOf(client) {
+    const pf = client && client.mailbox && client.mailbox.permanentFlags;
+    if (!pf || typeof pf.has !== 'function') return null;
+    return pf.has('\\*');
+  }
+
+  /**
+   * Pasta que não aceita palavras-chave novas (canTag false: o Dovecot cheio de palavras perde o \*): as do Palette que
+   * ela ainda guarda (listadas na PERMANENTFLAGS). A tela deixa pôr só essas e tirar sempre. null fora desse caso.
+   */
+  function tagKeywordsOf(client) {
+    if (canTagOf(client) !== false) return null;
+    const out = [];
+    for (const f of client.mailbox.permanentFlags) {
+      const k = String(f).toLowerCase();
+      if (criteria.KEYWORD_RE.test(k) && !out.includes(k)) out.push(k);
+      if (out.length >= 50) break;
+    }
+    return out;
+  }
+
+  /** Esta palavra-chave fica guardada? Sem PERMANENTFLAGS (null) tenta e confere depois; com ele: \* ou a própria palavra. */
+  function canStoreKeyword(client, keyword) {
+    const pf = client && client.mailbox && client.mailbox.permanentFlags;
+    if (!pf || typeof pf.has !== 'function') return true;
+    if (pf.has('\\*')) return true;
+    for (const f of pf) if (String(f).toLowerCase() === keyword) return true;
+    return false;
+  }
+
+  /** STORE de etiqueta recusado: a conexão caiu = offline; NO/BAD do servidor = 'unsupported' (não guarda a palavra). */
+  function tagFailure(acc, client) {
+    if (!client.usable) return lostError();
+    const sink = sinks.get(client);
+    const err = sink && sink.lastError;
+    if (err) {
+      const e = mapError(err);
+      if (e.code === 'not-found') return e;
+    }
+    acc.log(`etiquetas: o servidor recusou o STORE (${err ? logCodes(err) : 'sem código'})`);
+    return mailError('unsupported', 'Este servidor não guarda etiquetas nesta pasta.');
+  }
+
+  /** Tipo especial da pasta ('inbox', 'sent', 'trash'…) pelo que a última listagem disse; null = comum ou não se sabe. */
+  function specialOf(acc, folder) {
+    if (isInbox(folder)) return 'inbox';
+    const c = acc.folderCache;
+    const hit = c && c.list.find((f) => f.path === folder);
+    return (hit && hit.special) || null;
+  }
+
+  /**
+   * Recusa do SEARCH (NO/BAD; a conexão segue boa): pasta que sumiu = not-found; conjunto de caracteres recusado
+   * ([BADCHARSET]: o texto com acento vai em UTF-8) = unsupported do texto; recusa com outro código de resposta = protocol
+   * (não é culpa da etiqueta nem do anexo); sem código, critério que o servidor pode não ter (etiqueta, anexo) =
+   * unsupported; o resto = protocol. O log leva só códigos e os tipos de critério.
+   */
+  function searchRefused(acc, client, kinds) {
+    if (!client.usable) return lostError();
+    const sink = sinks.get(client);
+    const err = sink && sink.lastError;
+    acc.log(`busca: o servidor recusou a busca (${err ? logCodes(err) : 'sem código'}; critérios ${kinds.join('+') || 'nenhum'})`);
+    if (err) {
+      const e = mapError(err);
+      if (e.code === 'not-found') return e;
+      const code = String(err.serverResponseCode || '').toUpperCase();
+      if (code === 'BADCHARSET' || /\bBADCHARSET\b/i.test(String(err.responseText || ''))) return mailError('unsupported', 'Este servidor não busca texto com acento ou símbolos.');
+      if (code) return mailError('protocol', 'O servidor não aceitou a busca.');
+    }
+    if (kinds.includes('keyword')) return mailError('unsupported', 'Este servidor não busca por etiqueta.');
+    if (kinds.includes('attachments')) return mailError('unsupported', 'Este servidor não busca por anexo.');
+    return mailError('protocol', 'O servidor não aceitou a busca.');
+  }
+
+  /**
+   * Página da busca na pasta selecionada: texto, filtros e contato num SEARCH só (criteria.buildSearch), do mais novo
+   * para o mais antigo, com o mesmo cursor da lista ("uidValidity.uid", exclusivo). A página seguinte refaz o SEARCH só
+   * abaixo do cursor (o que sumiu no meio tempo não volta). Mensagem recusada pelo servidor é pulada e contada (skipped),
+   * como na lista. Cada resultado é conferido no motor (criteria.resultCheck): o contato pelo endereço exato (o SEARCH é
+   * "contém") e as marcas pelo que veio no FETCH. total = quantas acharam, só na 1ª página e só quando o SEARCH basta
+   * (sem contato nem "Com anexo" sem Gmail, que só se sabe examinando, e sem nenhuma recusada pela conferência);
+   * unseen só na 1ª página. UIDVALIDITY nova = página vazia e 'changed' (a tela recomeça).
+   */
+  async function searchPage(acc, client, folder, { q, body, filters, cursor, limit, until }) {
+    const uidValidity = String((client.mailbox && client.mailbox.uidValidity) || '0');
+    const canTag = canTagOf(client);
+    const tagKeywords = tagKeywordsOf(client);
+    const page = (extra) => ({ folder, total: null, unseen: null, messages: [], nextCursor: null, skipped: 0, uidValidity, canTag, tagKeywords, ...extra });
+    if (cursor) {
+      if (cursor.uidValidity !== uidValidity) {
+        emitChanged(acc, folder);
+        return page({ unseen: await countUnseen(client) });
+      }
+      if (cursor.uid <= 1) return page();
+    }
+    const gmail = hasCapability(client, 'X-GM-EXT-1');
+    const built = criteria.buildSearch({ query: q, body, filters, below: cursor ? cursor.uid : null, gmail, within: hasCapability(client, 'WITHIN') });
+    let found;
+    resetSink(client);
+    try {
+      found = await client.search(built.query, { uid: true });
+    } catch (err) {
+      // Critério que o imapflow sabe que o servidor não tem (ex.: X-GM-RAW fora do Gmail): nada foi mandado
+      if (err && err.code === 'MissingServerExtension') throw searchRefused(acc, client, built.kinds);
+      throw err;
+    }
+    if (!Array.isArray(found)) throw searchRefused(acc, client, built.kinds);
+    const all = [...new Set(found.filter((u) => Number.isInteger(u) && u > 0 && (!cursor || u < cursor.uid)))].sort((a, b) => b - a);
+    const kind = folderKind(acc, client, folder);
+    const unseen = cursor ? null : await countUnseen(client);
+    const check = criteria.resultCheck(filters);
+    if (built.attachmentsCheck || (filters && filters.contact)) {
+      // O SEARCH só aproxima: os candidatos em blocos, ficando os que passam na conferência
+      const keep = built.attachmentsCheck ? (r) => (!check || check(r)) && !!r.bodyStructure && P.hasAttachments(r.bodyStructure) : check;
+      const got = await checkedPage(acc, client, all, limit, until, kind, keep);
+      if (got.dropped) acc.log(`busca: ${got.dropped} candidata(s) fora na conferência (critérios ${built.kinds.join('+') || 'nenhum'})`);
+      return page({ unseen, messages: got.messages, skipped: got.skipped, nextCursor: got.next ? `${uidValidity}.${got.next}` : null });
+    }
+    const pick = all.slice(0, limit);
+    const got = pick.length ? await summaries(acc, client, pick, { until, kind, keep: check }) : { messages: [], skipped: 0, resumeBelow: null, dropped: 0 };
+    if (got.dropped) acc.log(`busca: ${got.dropped} resultado(s) sem a marca pedida (o servidor ignorou o critério ou a marca mudou)`);
+    let nextCursor = null;
+    if (got.resumeBelow) nextCursor = `${uidValidity}.${got.resumeBelow}`;
+    else if (all.length > pick.length) nextCursor = `${uidValidity}.${pick[pick.length - 1]}`;
+    return page({ total: cursor || got.dropped ? null : all.length, unseen, messages: got.messages, skipped: got.skipped, nextCursor });
+  }
+
+  /**
+   * Busca que o SEARCH só aproxima ("Com anexo" sem o X-GM-RAW do Gmail; contato): os candidatos em blocos de `limit`,
+   * ficando só os que passam em keep (a BODYSTRUCTURE diz ter anexo; o endereço exato), até juntar `limit`,
+   * ATTACH_CHUNKS blocos ou ATTACH_DEADLINE_MARGIN antes do prazo. next = cursor exclusivo da próxima página (a última
+   * UID examinada, ou a última mostrada se a página encheu no meio de um bloco); null = acabou. dropped = quantas a
+   * conferência tirou (só para o log).
+   */
+  async function checkedPage(acc, client, all, limit, until, kind, keep) {
+    const messages = [];
+    let skipped = 0;
+    let dropped = 0;
+    let i = 0;
+    for (let chunk = 0; chunk < ATTACH_CHUNKS && i < all.length; chunk++) {
+      if (chunk > 0 && Date.now() >= until - ATTACH_DEADLINE_MARGIN) break;
+      const block = all.slice(i, i + limit);
+      const got = await summaries(acc, client, block, { until, kind, keep });
+      dropped += got.dropped || 0;
+      for (const m of got.messages) {
+        if (messages.length >= limit) {
+          // A página encheu no meio do bloco: a próxima recomeça logo abaixo da última mostrada
+          const cut = messages[messages.length - 1].uid;
+          skipped += got.refused.filter((u) => u > cut).length;
+          return { messages, skipped, next: cut, dropped };
+        }
+        messages.push(m);
+      }
+      skipped += got.refused.length;
+      if (got.resumeBelow) return { messages, skipped, next: got.resumeBelow, dropped };
+      i += block.length;
+      if (messages.length >= limit) break;
+    }
+    return { messages, skipped, next: i < all.length ? all[i - 1] : null, dropped };
   }
 
   /** Quantas mensagens da pasta selecionada têm UID menor que `uid` (= número de sequência do limite da página). */
@@ -2087,7 +3215,7 @@ function createEngine({ send, env = {} } = {}) {
       if (cursor.uidValidity !== uidValidity) {
         // A pasta foi recriada no servidor: a tela recarrega do começo
         emitChanged(acc, folder);
-        return { folder, total, unseen: await countUnseen(client), messages: [], nextCursor: null, skipped: 0, uidValidity };
+        return { folder, total, unseen: await countUnseen(client), messages: [], nextCursor: null, skipped: 0, uidValidity, canTag: canTagOf(client), tagKeywords: tagKeywordsOf(client) };
       }
       upper = Math.min(total, await quietly(client, () => countBelow(client, cursor.uid)));
     }
@@ -2132,7 +3260,7 @@ function createEngine({ send, env = {} } = {}) {
         }
       }
     }
-    const page = { folder, total, unseen: await countUnseen(client), messages, nextCursor, skipped, uidValidity };
+    const page = { folder, total, unseen: await countUnseen(client), messages, nextCursor, skipped, uidValidity, canTag: canTagOf(client), tagKeywords: tagKeywordsOf(client) };
     if (cursorLost) page.cursorLost = true;
     return page;
   }

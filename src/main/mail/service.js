@@ -9,7 +9,10 @@
 //     e-mail novo (notificação agrupada, respeitando silenciar e a conta na tela) e configuração descoberta (pasta de
 //     arquivo, Enviados gravado pelo servidor);
 //   - os canais mail:* da tela de e-mail (src/preload/mail.js), sempre com o remetente conferido (view principal de uma
-//     conta de e-mail, na página local da tela) e os parâmetros validados — a conta nunca vem da tela;
+//     conta de e-mail, na página local da tela: handleMail/onMail, num lugar só) e os parâmetros validados — a conta
+//     nunca vem da tela. Os métodos do mail:call estão numa tabela só (SCREEN: o que vai ao motor, com prazo, e o que o
+//     main resolve);
+//   - os dados por recurso em userData/mail/<recurso>/ (removeAccountData ao remover a conta, faxina na partida);
 //   - os canais shell:mail-discover/shell:mail-test do formulário da barra.
 // Diagnóstico em calls.log como `e-mail conta="X" …`: estado, host, código de erro — nunca senha, endereço de terceiros,
 // assunto ou corpo.
@@ -19,8 +22,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
 const { X509Certificate } = require('node:crypto');
-const { dialog, ipcMain, session, shell, utilityProcess, safeStorage: systemSafeStorage } = require('electron');
+const { dialog, ipcMain, net, powerSaveBlocker, session, shell, utilityProcess, safeStorage: systemSafeStorage } = require('electron');
 const { createSecrets, createFakeSafeStorage } = require('./secrets');
+const { createContacts } = require('./contacts');
+const { createSignatures, REV_RE: SIG_REV_RE } = require('./signatures');
+const { createTemplates } = require('./templates');
+const { createScheduler } = require('./scheduler');
+const { ACCOUNT_COLORS } = require('../constants');
 const autoconfig = require('./autoconfig');
 const presets = require('./presets');
 const { MAIL_HOME } = require('../accounts');
@@ -53,6 +61,8 @@ const FINGERPRINT_RE = /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/;
 const PEM_RE = /^-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*$/;
 const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 const SECURITIES = ['tls', 'starttls'];
+/** Modos de apagar pasta (o mesmo DELETE_MODES do src/mail/validate.js; o main não carrega o motor). */
+const DELETE_MODES = ['labels', 'trash', 'forever'];
 
 /** Servidor: nome DNS (com ou sem ponto, ex.: "mail" na rede do contêiner de teste) ou IPv4; sem esquema nem espaço. */
 function sanitizeHost(value) {
@@ -101,6 +111,20 @@ function sanitizePin(input) {
 const cleanLine = (value, max) => String(value == null ? '' : value).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, max);
 const cleanSignature = (value) => String(value == null ? '' : value).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').slice(0, 2000);
 const sameServer = (a, b) => !!a && !!b && a.host === b.host && a.port === b.port;
+/** sig do modal "Nome e assinatura" → { kind, alt, width, link, imageToken?, importToken? } | null (tipos e tamanhos). */
+function sigSpec(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!['text', 'image', 'html'].includes(raw.kind)) return null;
+  if (raw.alt != null && (typeof raw.alt !== 'string' || raw.alt.length > 1000)) return null;
+  if (raw.width != null && !(Number.isInteger(raw.width) && raw.width >= 1 && raw.width <= 4000)) return null;
+  if (raw.link != null && (typeof raw.link !== 'string' || raw.link.length > 2000)) return null;
+  const token = (t) => t == null || (typeof t === 'string' && /^[0-9a-f-]{36}$/.test(t));
+  if (!token(raw.imageToken) || !token(raw.importToken)) return null;
+  const out = { kind: raw.kind, alt: cleanLine(raw.alt, 300), width: raw.width == null ? null : raw.width, link: raw.link == null ? '' : raw.link.trim() };
+  if (raw.imageToken != null) out.imageToken = raw.imageToken;
+  if (raw.importToken != null) out.importToken = raw.importToken;
+  return out;
+}
 
 /**
  * Configuração de e-mail vinda da barra (shell:add, shell:update, shell:mail-test) → objeto limpo para account.mail, ou
@@ -155,7 +179,7 @@ function connectionChanged(a, b) {
 
 // ---------- erros e estados do motor ----------
 
-const ERROR_CODES = ['auth', 'tls-untrusted', 'tls-expired', 'tls-pin', 'connect', 'protocol', 'not-found', 'too-large', 'invalid', 'offline', 'canceled', 'unknown'];
+const ERROR_CODES = ['auth', 'tls-untrusted', 'tls-expired', 'tls-pin', 'connect', 'protocol', 'not-found', 'too-large', 'invalid', 'offline', 'canceled', 'unsupported', 'unknown'];
 const ERROR_TEXT = {
   auth: 'Usuário ou senha recusados.',
   'tls-untrusted': 'O certificado do servidor não é confiável.',
@@ -168,6 +192,7 @@ const ERROR_TEXT = {
   invalid: 'Pedido inválido.',
   offline: 'Sem conexão com o servidor de e-mail no momento.',
   canceled: 'A operação foi cancelada.',
+  unsupported: 'O servidor de e-mail não aceita isso.',
   unknown: 'Erro inesperado no e-mail.',
 };
 const STATES = ['connecting', 'online', 'offline', 'auth', 'tls', 'error'];
@@ -186,11 +211,26 @@ function cleanCert(cert) {
   return out;
 }
 
+/** Pastas renomeadas/apagadas ([{ from, to|null }], até 500): só textos curtos, sem controles. */
+function cleanMoved(list) {
+  if (!Array.isArray(list)) return [];
+  const ok = (v) => typeof v === 'string' && v.length > 0 && v.length <= 1000 && !CONTROL_RE.test(v);
+  return list.slice(0, 500).filter((m) => m && typeof m === 'object' && ok(m.from) && (m.to === null || ok(m.to))).map((m) => ({ from: m.from, to: m.to }));
+}
+
 function cleanError(error) {
   const e = error && typeof error === 'object' ? error : {};
   const code = ERROR_CODES.includes(e.code) ? e.code : 'unknown';
   const out = { code, message: typeof e.message === 'string' && e.message ? e.message.slice(0, 500) : ERROR_TEXT[code] };
   if (code.startsWith('tls') && e.detail) out.detail = cleanCert(e.detail);
+  // Recusa do servidor de envio (1.6.0): limite de envios, passageira ou definitiva — o agendador decide quando tentar de novo
+  if (code === 'protocol' && e.detail && typeof e.detail === 'object' && ['limit', 'later', 'refused'].includes(e.detail.smtp)) out.smtp = e.detail.smtp;
+  else if (code === 'protocol' && ['limit', 'later', 'refused'].includes(e.smtp)) out.smtp = e.smtp;
+  // Apagar pasta que parou no meio: as que já saíram do servidor vão junto do erro (a tela e o main esquecem delas)
+  if (!code.startsWith('tls') && e.detail && typeof e.detail === 'object' && Array.isArray(e.detail.moved)) {
+    const moved = cleanMoved(e.detail.moved);
+    if (moved.length) out.moved = moved;
+  }
   return out;
 }
 
@@ -212,10 +252,14 @@ const MAX_BODY = 2 * 1024 * 1024;
 const MAX_ATTACHMENTS = 50;
 const MAX_ATTACH_BYTES = 25 * 1024 * 1024;
 
-function uidList(value) {
-  if (!Array.isArray(value) || !value.length || value.length > 500 || !value.every(isUid)) return null;
+function uidList(value, max = 500) {
+  if (!Array.isArray(value) || !value.length || value.length > max || !value.every(isUid)) return null;
   return [...new Set(value)];
 }
+
+// Conversa (1.6.0): escopos e quantas UIDs a tela manda (as que ela conhece na pasta)
+const THREAD_SCOPES = ['folder', 'related'];
+const THREAD_UIDS_MAX = 100;
 
 function addressList(value) {
   if (value == null) return [];
@@ -231,6 +275,164 @@ function addressList(value) {
 }
 
 const msgRef = (value) => (value == null ? null : value && typeof value === 'object' && text(value.folder, 1000, 1) && isUid(value.uid) ? { folder: value.folder, uid: value.uid } : undefined);
+const pageLimit = (value) => (value == null ? 50 : Number.isInteger(value) && value >= 1 && value <= 100 ? value : null);
+const plainObject = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+
+// Filtros da busca (1.6.0). As regras finas (data que existe, de 1990 a amanhã, since antes de before) são do motor
+// (src/mail/criteria.js); aqui: chaves conhecidas, tipos e tamanhos, e a etiqueta tem de ser uma da conta.
+// KEYWORD_RE copiada de criteria.js (processos diferentes: o main não carrega o motor)
+const FILTER_KEYS = ['unseen', 'flagged', 'attachments', 'keyword', 'contact', 'since', 'before'];
+const KEYWORD_RE = /^palette_[a-z0-9_]{1,40}$/;
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Filtros da tela → objeto limpo ({} = sem filtros) ou null (inválido). tags = etiquetas da conta (account.mail.tags). */
+function screenFilters(raw, tags) {
+  if (raw == null) return {};
+  if (!plainObject(raw)) return null;
+  const keys = Object.keys(raw);
+  if (keys.length > FILTER_KEYS.length || !keys.every((k) => FILTER_KEYS.includes(k))) return null;
+  const out = {};
+  for (const key of ['unseen', 'flagged', 'attachments']) {
+    if (!Object.hasOwn(raw, key)) continue;
+    if (raw[key] !== true) return null;
+    out[key] = true;
+  }
+  if (Object.hasOwn(raw, 'keyword')) {
+    const keyword = raw.keyword;
+    if (typeof keyword !== 'string' || !KEYWORD_RE.test(keyword) || !Array.isArray(tags) || !tags.some((t) => t && t.keyword === keyword)) return null;
+    out.keyword = keyword;
+  }
+  if (Object.hasOwn(raw, 'contact')) {
+    const who = typeof raw.contact === 'string' && raw.contact.length <= 254 ? autoconfig.parseEmail(raw.contact) : null;
+    if (!who) return null;
+    out.contact = who.email;
+  }
+  for (const key of ['since', 'before']) {
+    if (!Object.hasOwn(raw, key)) continue;
+    if (typeof raw[key] !== 'string' || !DAY_RE.test(raw[key])) return null;
+    out[key] = raw[key];
+  }
+  return out;
+}
+
+// Etiquetas por conta (1.6.0): account.mail.tags = [{ id, keyword, name, color }], até 12, nomes sem repetir (sem
+// diferenciar maiúsculas), cor da paleta das contas (ACCOUNT_COLORS = --c1..--c8 da tela). A palavra-chave (keyword) é
+// do main: nasce do nome quando a etiqueta é criada e nunca muda (renomear mantém as marcas no servidor); a tela nunca
+// manda palavra-chave. Apagar a etiqueta não mexe nas mensagens (a tela só deixa de mostrar a marca); criar de novo
+// com o mesmo nome traz as marcas de volta. Nunca se cria etiqueta a partir de uma palavra-chave que está no servidor.
+const TAGS_MAX = 12;
+const TAG_NAME_MAX = 32;
+const TAG_ID_RE = /^[a-z0-9]{1,16}$/;
+// Controles, marcas de direção e invisíveis; o ZWJ (U+200D) só sai fora de uma sequência de emoji (👩‍💻 fica inteiro)
+const TAG_NAME_STRIP_RE = /(?!(?<=\p{Extended_Pictographic}[\p{M}\p{Emoji_Modifier}]*)\u200d(?=\p{Extended_Pictographic}))[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u034f\u115f\u1160\u3164\uffa0]/gu;
+const tagKey = (name) => name.toLocaleLowerCase('pt-BR');
+
+/** Nome de etiqueta: sem controles, marcas de direção nem invisíveis, espaços juntos, de 1 a 32 caracteres; senão null. */
+function tagName(value) {
+  if (typeof value !== 'string' || value.length > 400) return null;
+  const name = value.replace(TAG_NAME_STRIP_RE, '').replace(/\s+/g, ' ').trim();
+  const len = [...name].length;
+  return len >= 1 && len <= TAG_NAME_MAX ? name : null;
+}
+
+/** Hash curto do nome (NFKC, minúsculas): o mesmo nome dá sempre o mesmo, em qualquer máquina. */
+const nameHash = (name, size) => crypto.createHash('sha256').update(name.normalize('NFKC').toLocaleLowerCase('pt-BR')).digest('hex').slice(0, size);
+
+/**
+ * palette_ + o nome em ASCII (NFKD sem acentos, minúsculas, letras e dígitos ligados por _). Determinística: criar de
+ * novo com o mesmo nome (aqui ou em outra máquina) traz as marcas de volta. Nome sem letra latina (Работа, 日本, 🔥) =
+ * palette_t + hash do nome. Colisão com outra etiqueta (nomes que só diferem em pontuação) = sufixo do hash do nome
+ * inteiro, nunca _2/_3: um nome diferente não herda as marcas de uma etiqueta apagada.
+ */
+function tagKeyword(name, used) {
+  const slug = name
+    .normalize('NFKD')
+    .replace(/\p{M}+/gu, '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+    .join('_')
+    .slice(0, 30)
+    .replace(/_+$/, '');
+  const base = slug ? `palette_${slug}` : `palette_t${nameHash(name, 12)}`;
+  if (!used.has(base)) return base;
+  const hashed = `${base.slice(0, 31)}_${nameHash(name, 8)}`;
+  if (!used.has(hashed)) return hashed;
+  return `palette_t${crypto.randomBytes(6).toString('hex')}`;
+}
+
+/** Etiquetas guardadas (palette.json de qualquer versão) → lista limpa: o que não passa sai, nunca é consertado por cima. */
+function cleanStoredTags(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const keywords = new Set();
+  const names = new Set();
+  const ids = new Set();
+  for (const t of raw.slice(0, 50)) {
+    if (!plainObject(t)) continue;
+    const name = tagName(t.name);
+    if (!name || typeof t.keyword !== 'string' || !KEYWORD_RE.test(t.keyword) || typeof t.id !== 'string' || !TAG_ID_RE.test(t.id)) continue;
+    if (keywords.has(t.keyword) || names.has(tagKey(name)) || ids.has(t.id)) continue;
+    keywords.add(t.keyword);
+    names.add(tagKey(name));
+    ids.add(t.id);
+    out.push({ id: t.id, keyword: t.keyword, name, color: ACCOUNT_COLORS.includes(t.color) ? t.color : ACCOUNT_COLORS[ACCOUNT_COLORS.length - 1] });
+    if (out.length >= TAGS_MAX) break;
+  }
+  return out;
+}
+
+/**
+ * Lista nova de etiquetas vinda da tela ([{ id?, name, tone }], tone = 1..8 da paleta) contra as atuais → { tags } ou
+ * { error }. id conhecido = a mesma etiqueta (mantém a palavra-chave); sem id = nova (palavra-chave criada aqui). Id
+ * desconhecido, repetido, nome fora da regra ou repetido, cor fora da paleta e mais de 12 são recusados.
+ */
+function sanitizeTags(input, previous) {
+  const bad = (message) => ({ error: { code: 'invalid', message } });
+  if (!Array.isArray(input)) return bad('Etiquetas inválidas.');
+  if (input.length > TAGS_MAX) return bad('Até 12 etiquetas por conta.');
+  const prevById = new Map(previous.map((t) => [t.id, t]));
+  const items = [];
+  const names = new Set();
+  const ids = new Set();
+  for (const item of input) {
+    if (!plainObject(item)) return bad('Etiquetas inválidas.');
+    const name = tagName(item.name);
+    if (!name) return bad('O nome da etiqueta tem de ter de 1 a 32 caracteres.');
+    if (names.has(tagKey(name))) return bad('Já existe uma etiqueta com esse nome.');
+    names.add(tagKey(name));
+    if (!Number.isInteger(item.tone) || item.tone < 1 || item.tone > ACCOUNT_COLORS.length) return bad('Cor inválida.');
+    let prev = null;
+    if (item.id != null) {
+      prev = typeof item.id === 'string' ? prevById.get(item.id) : null;
+      if (!prev || ids.has(prev.id)) return bad('Etiqueta inválida.');
+      ids.add(prev.id);
+    }
+    items.push({ prev, name, color: ACCOUNT_COLORS[item.tone - 1] });
+  }
+  const used = new Set(items.filter((x) => x.prev).map((x) => x.prev.keyword));
+  const tags = items.map((x) => {
+    if (x.prev) return { id: x.prev.id, keyword: x.prev.keyword, name: x.name, color: x.color };
+    const keyword = tagKeyword(x.name, used);
+    used.add(keyword);
+    let id;
+    do id = crypto.randomBytes(5).toString('hex');
+    while (prevById.has(id) || ids.has(id));
+    ids.add(id);
+    return { id, keyword, name: x.name, color: x.color };
+  });
+  return { tags, created: items.filter((x) => !x.prev).length, removed: previous.filter((t) => !ids.has(t.id)).length };
+}
+
+/** Etiqueta como a tela vê: tone = posição da cor na paleta (--c1..--c8). */
+const tagView = (t) => ({ id: t.id, keyword: t.keyword, name: t.name, tone: Math.max(1, ACCOUNT_COLORS.indexOf(t.color) + 1) });
+
+/** Destino do mover: 'trash'|'archive'|'junk'|'inbox' ou caminho (texto), ou { folder: caminho } (sempre a pasta). */
+function moveTarget(value) {
+  if (typeof value === 'string') return text(value, 1000, 1);
+  if (plainObject(value) && Object.keys(value).length === 1 && text(value.folder, 1000, 1)) return { folder: value.folder };
+  return null;
+}
 
 /** Nome de arquivo sem separadores, controles, marcas de direção (escondem a extensão) nem só pontos. */
 function safeFilename(name) {
@@ -334,11 +536,17 @@ function moveFile(from, to) {
 
 // ---------- serviço ----------
 
-// send: acima do prazo do motor (até ~60 s antes do SMTP + 150 s de SMTP), que recebe `deadline` = agora + 235 s e
-// recusa começar o SMTP se não daria tempo — o main nunca desiste de um envio que ainda pode sair
-const TIMEOUTS = { open: 60000, list: 60000, search: 60000, folders: 60000, send: 240000, saveAttachment: 180000, test: 30000, shutdown: 2500, ping: 15000 };
-const SCREEN_METHODS = ['folders', 'list', 'search', 'open', 'setFlags', 'move', 'deleteForever', 'send', 'reconnect'];
-const NO_PROBE = ['shutdown', 'test', 'ping']; // prazo estourado nesses não dispara o vigia de travamento
+// Prazos do main para o que só o main pede ao motor; os da tela estão na tabela SCREEN (dentro do serviço). send: acima
+// do prazo do motor (até ~60 s antes do SMTP + 150 s de SMTP), que recebe `deadline` = agora + 235 s e recusa começar o
+// SMTP se não daria tempo — o main nunca desiste de um envio que ainda pode sair
+const SEND_TIMEOUT = 240000;
+const SEND_DEADLINE_MARGIN = 5000;
+const SCREEN_TIMEOUT = 60000; // lista, busca, abrir, pastas
+const QUICK_TIMEOUT = 30000; // marcar, mover, apagar (e o padrão de qualquer método sem prazo próprio)
+const FOLDER_DELETE_TIMEOUT = 180000; // apagar pasta: mover as mensagens para a Lixeira e apagar subpasta por subpasta
+const TIMEOUTS = { saveAttachment: 180000, test: 30000, shutdown: 2500, ping: 15000, contactsSeed: 60000, signatureClean: 15000, signaturePreview: 15000, findSent: 45000, stageForward: 180000 };
+const NO_PROBE = ['shutdown', 'test', 'ping'];
+const SCHEDULE_ACTIONS = ['open', 'sendNow', 'sendAnyway', 'check', 'edit', 'cancel', 'restore', 'delete', 'reschedule']; // prazo estourado nesses não dispara o vigia de travamento
 // Pedidos da tela (menos send e reconnect) e saveAttachment levam `deadline` = agora + prazo do método no main − esta
 // folga: o motor recusa o que não começou até 1 s antes dele, e nada acontece no servidor (nem arquivo aparece no disco)
 // depois que a tela já mostrou o erro
@@ -346,13 +554,17 @@ const SCREEN_DEADLINE_MARGIN = 2000;
 const SEND_TIMEOUT_TEXT = 'Não deu para confirmar o envio: o e-mail demorou demais para responder. Confira em Enviados antes de enviar de novo.';
 const SEND_RESTART_TEXT = 'O e-mail reiniciou durante o envio: a mensagem pode ter saído. Confira em Enviados antes de enviar de novo.';
 const DUPLICATE_TEXT = 'Este e-mail já está no Palette.';
+// Recursos com dados por conta em userData/mail/<recurso>/ (nome de pasta seguro) e a lista de contas removidas cuja
+// limpeza ainda não terminou (refeita na partida)
+const FEATURE_RE = /^[a-z][a-z0-9-]{0,30}$/;
+const REMOVED_FILE = 'removed.json';
 
 /** Há senha de SMTP separada de verdade? Igual à da conta não conta: o cofre descarta (`cleanSecret`). */
 const hasSeparateSmtp = (s) => !!(s && typeof s.smtpPassword === 'string' && s.smtpPassword && s.smtpPassword !== s.password);
 // A sessão da descoberta automática só fala https (inclusive nos redirecionamentos): uma vez por processo
 const guardedDiscoverSessions = new WeakSet();
 
-function createMailService({ app, store, manager, notify, showAccount, logCall, pickFiles = null, pickSave = null, getWin, isSmoke = false }) {
+function createMailService({ app, store, manager, notify, showAccount, logCall, pickFiles = null, pickSave = null, getWin, isSmoke = false, setSetting = null, isSuspended = () => false, isOnline = () => net.isOnline(), blocker = null }) {
   const userData = app.getPath('userData');
   const tmpRoot = path.join(userData, 'mail-tmp');
   const log = (message) => logCall(`e-mail ${message}`);
@@ -521,10 +733,286 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
 
   const states = new Map(); // id → { state, message?, error?, retryIn? }
   const pendingOpen = new Map(); // id → dados do 'open' esperando a tela carregar
-  const tokens = new Map(); // token → { account, path, name, size, expires } (arquivos escolhidos para anexar)
+  const tokens = new Map(); // token → { account, path, name, size, expires, job? } (arquivos para anexar; job = cópia de um agendado)
   const bursts = new Map(); // id → rajada de e-mails novos (agrupamento das notificações)
   const chains = new Map(); // id → fila de configure/start/forget da conta
   const notified = []; // smoke: notificações mostradas (ou suprimidas, com o motivo) e o clique de cada uma
+
+  // ---------- dados por recurso (userData/mail/<recurso>/) ----------
+
+  // Cada recurso com dados no disco (contatos, assinaturas, agendados, modelos: etapas seguintes da 1.6.0) se registra
+  // com registerMailData e mora em userData/mail/<recurso>/ — nunca na raiz, onde ficam as senhas (<id>.secret, do
+  // secrets.js). Remover a conta chama removeAccount(id) de cada um (padrão: apaga <recurso>/<id> e <recurso>/<id>.*);
+  // a conta removida entra antes em mail/removed.json e só sai quando todos terminaram: a partida refaz a limpeza que
+  // uma queda interrompeu. A faxina nunca apaga "o que não é de nenhuma conta" (palette.json ilegível = sem contas):
+  // só o que está nessa lista, mais o sweep(contasValidas) que o recurso definir para o lixo dele mesmo.
+  const mailRoot = path.join(userData, 'mail');
+  const mailData = new Map(); // recurso → { removeAccount(id), sweep(validIds) | null }
+  const isAccountId = (id) => typeof id === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(id);
+
+  /** Pasta de dados do recurso (criada com 0700 quando create). */
+  function dataDir(feature, { create = false } = {}) {
+    if (!FEATURE_RE.test(feature)) throw new Error('recurso inválido');
+    const dir = path.join(mailRoot, feature);
+    if (create) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  }
+
+  /** Apaga <recurso>/<id> e <recurso>/<id>.<ext> (sem seguir atalhos). */
+  function removeAccountEntries(feature, id) {
+    const dir = dataDir(feature);
+    let names;
+    try {
+      names = fs.readdirSync(dir);
+    } catch (e) {
+      if (e.code === 'ENOENT') return;
+      throw e;
+    }
+    for (const name of names) if (name === id || (name.startsWith(`${id}.`) && /^\.[a-z0-9]{1,10}$/.test(name.slice(id.length)))) fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+  }
+
+  function registerMailData(feature, { removeAccount = null, sweep = null } = {}) {
+    dataDir(feature);
+    mailData.set(feature, { removeAccount: removeAccount || ((id) => removeAccountEntries(feature, id)), sweep });
+  }
+
+  const removedFile = () => path.join(mailRoot, REMOVED_FILE);
+  function readRemoved() {
+    try {
+      const list = JSON.parse(fs.readFileSync(removedFile(), 'utf8'));
+      return Array.isArray(list) ? list.filter(isAccountId).slice(0, 1000) : [];
+    } catch {
+      return [];
+    }
+  }
+  function writeRemoved(list) {
+    try {
+      if (!list.length) {
+        fs.rmSync(removedFile(), { force: true });
+        return;
+      }
+      fs.mkdirSync(mailRoot, { recursive: true, mode: 0o700 });
+      const tmp = `${removedFile()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(list), { mode: 0o600 });
+      fs.renameSync(tmp, removedFile());
+    } catch (e) {
+      log(`dados por recurso: lista de contas removidas não gravada (${e.code || 'erro'})`);
+    }
+  }
+
+  /** Apaga os dados da conta em todos os recursos. true = tudo apagado (a conta sai da lista de pendentes). */
+  function removeAccountData(id) {
+    if (!isAccountId(id)) return false;
+    if (!mailData.size) return true; // nenhum recurso com dados ainda: nada a apagar nem a lembrar
+    const pending = readRemoved();
+    if (!pending.includes(id)) writeRemoved([...pending, id]);
+    let ok = true;
+    for (const [feature, entry] of mailData) {
+      try {
+        entry.removeAccount(id);
+      } catch (e) {
+        ok = false;
+        log(`dados por recurso: ${feature} da conta removida não apagado (${e.code || 'erro'})`);
+      }
+    }
+    if (ok) writeRemoved(readRemoved().filter((x) => x !== id));
+    return ok;
+  }
+
+  /** Faxina da partida: termina remoções interrompidas e chama o sweep de cada recurso com as contas de e-mail atuais. */
+  function sweepMailData() {
+    const valid = new Set(mailAccounts().map((a) => a.id));
+    const pending = readRemoved();
+    for (const id of pending) if (!valid.has(id) && !manager.find(id)) removeAccountData(id);
+    if (pending.length) writeRemoved(readRemoved().filter((id) => !valid.has(id) && !manager.find(id)));
+    for (const [feature, entry] of mailData) {
+      if (!entry.sweep) continue;
+      try {
+        entry.sweep(valid);
+      } catch (e) {
+        log(`dados por recurso: faxina de ${feature} falhou (${e.code || 'erro'})`);
+      }
+    }
+  }
+  setImmediate(sweepMailData);
+
+  // ---------- etiquetas e sugestões de endereços (1.6.0) ----------
+
+  /** Etiquetas da conta, sempre pela limpeza (o palette.json pode vir de qualquer versão ou ter sido editado à mão). */
+  const tagsOf = (id) => cleanStoredTags(((manager.find(id) || {}).mail || {}).tags);
+  const ownAddress = (id) => String(((manager.find(id) || {}).mail || {}).email || '').toLowerCase();
+  // Chave do servidor e usuário da conta: as sugestões de outra caixa não valem (trocou de servidor = recomeçam)
+  const contactsKey = (id) => {
+    const m = (manager.find(id) || {}).mail;
+    if (!m || !isMailAccount(id)) return null;
+    const imap = m.imap || {};
+    return crypto.createHash('sha256').update(JSON.stringify([String(m.email || '').toLowerCase(), imap.host || '', imap.user || ''])).digest('hex').slice(0, 24);
+  };
+  const contacts = createContacts({ dir: () => dataDir('contacts', { create: true }), keyOf: contactsKey, log, writeDelay: isSmoke && Number(process.env.PALETTE_MAIL_CONTACTS_WRITE_MS) > 0 ? Number(process.env.PALETTE_MAIL_CONTACTS_WRITE_MS) : undefined });
+  registerMailData('contacts', {
+    removeAccount: (id) => {
+      contacts.remove(id);
+      removeAccountEntries('contacts', id);
+    },
+  });
+  // Etiquetas gravadas fora da regra (versão futura, edição à mão): limpas em cada leitura (tagsOf) e só regravadas
+  // quando a tela muda a lista — a partida não apaga o que uma versão mais nova gravou (mais de 12, cores novas)
+
+  // Assinatura com imagem e HTML importado (1.6.0): arquivos em mail/signatures/<id>/<rev>/; a limpeza do HTML e a
+  // prévia rodam no motor (só o main chama: fora da tabela SCREEN)
+  const sigs = createSignatures({
+    root: () => dataDir('signatures', { create: true }),
+    manager,
+    rpc: (method, params) => rpc(method, { ...params, deadline: Date.now() + TIMEOUTS[method] - SCREEN_DEADLINE_MARGIN }, TIMEOUTS[method]),
+    pickOne: (spec) => pickOne(spec),
+    flush: () => store.flush(),
+    electronSession: session,
+    log,
+  });
+  registerMailData('signatures', { removeAccount: (id) => sigs.removeAccount(id), sweep: (valid) => sigs.sweep(valid) });
+
+  // Modelos (1.6.0): globais (todas as contas de e-mail) em mail/templates/templates.json, lidos uma vez e guardados em
+  // memória; cada mudança avisa as telas de e-mail abertas (evento 'templates', só a revisão: a tela pede a lista)
+  const templates = createTemplates({
+    dir: () => dataDir('templates', { create: true }),
+    addresses: addressList,
+    log,
+    onChange: (rev) => {
+      for (const a of mailAccounts()) sendToView(a.id, 'templates', { rev });
+    },
+  });
+  // Nada por conta: remover uma conta não mexe nos modelos (a remoção padrão apagaria templates/<id>*)
+  registerMailData('templates', { removeAccount: () => {} });
+
+  // Enviar mais tarde (1.6.0): agendados em mail/scheduled/<uuid>/ (scheduler.js). Saem pelo mesmo caminho do Enviar
+  // (prepareSend ao agendar; afterSendOk e as sugestões depois). A tela fala só pela tabela SCREEN (schedule, scheduled,
+  // scheduledAction); findSent e stageForward do motor só o main chama.
+  // Servidor e usuário da conta: mudou desde o agendamento = o agendado espera a pessoa (a porta não conta: corrigir a
+  // porta do SMTP não deve segurar nada)
+  const serverKey = (id) => {
+    const m = (manager.find(id) || {}).mail;
+    if (!m || !isMailAccount(id)) return null;
+    const imap = m.imap || {};
+    const smtp = m.smtp || {};
+    return crypto.createHash('sha256').update(JSON.stringify([String(m.email || '').toLowerCase(), String(imap.host || '').toLowerCase(), imap.user || '', String(smtp.host || '').toLowerCase(), smtp.user || ''])).digest('hex').slice(0, 24);
+  };
+  const scheduleMin = isSmoke && process.env.PALETTE_SCHEDULE_MIN_MS !== undefined && Number(process.env.PALETTE_SCHEDULE_MIN_MS) >= 0 ? Number(process.env.PALETTE_SCHEDULE_MIN_MS) : undefined;
+  const scheduler = createScheduler({
+    root: () => dataDir('scheduled', { create: true }),
+    isMailAccount,
+    accountOf: (id) => {
+      const a = manager.find(id);
+      return a ? { name: a.name, muted: !!a.muted } : null;
+    },
+    serverKey,
+    prepare: (id, message, opts) => prepareSend(id, message, opts),
+    checkStored: (message) => checkStored(message),
+    tokens: {
+      add: (account, file, name, size, job, ttl) => {
+        const token = crypto.randomUUID();
+        tokens.set(token, { account, path: file, name, size, job, expires: Date.now() + ttl });
+        return token;
+      },
+      dropJob: (job) => {
+        for (const [token, item] of tokens) if (item.job === job) tokens.delete(token);
+      },
+      drop: (list) => {
+        for (const token of list) tokens.delete(token);
+      },
+    },
+    sigs,
+    rpc: (method, params, ms) => rpc(method, params, ms),
+    afterSendOk: (id, params, value) => afterSendOk(id, params, value),
+    harvestSent: (id, message) => harvestSent(id, message),
+    // sem senha guardada (Linux sem chaveiro): 'password' — o agendador avisa "Digite a senha para enviar N agendados"
+    accountState: (id) => {
+      const s = states.get(id);
+      if (!s) return 'connecting';
+      if (s.state === 'auth' && !s.error && secrets.status().memoryOnly) return 'password';
+      return s.state;
+    },
+    memoryOnly: () => !!secrets.status().memoryOnly,
+    isOnline: () => isOnline(),
+    isSuspended: () => !!isSuspended(),
+    canRun: () => quitState === 'none',
+    notify: (title, body, onClick) => notify(title, body, onClick),
+    record: (entry) => record(entry),
+    openView: (id, job) => openFromNotification(id, { view: 'scheduled', id: job || null }),
+    changed: (id) => sendToView(id, 'scheduled', scheduler.summary(id)),
+    showSubject: () => settings().mailShowSubject !== false,
+    log,
+    blocker: blocker || { start: () => powerSaveBlocker.start('prevent-app-suspension'), stop: (b) => powerSaveBlocker.stop(b) },
+    freeBytes: (dir) => {
+      try {
+        const st = fs.statfsSync(dir);
+        return st.bavail * st.bsize;
+      } catch {
+        return null;
+      }
+    },
+    minLeadMs: scheduleMin,
+    // Outra versão (a 1.5.x, que não envia agendados) usou o perfil depois desta: os atrasados esperam a pessoa
+    otherVersion: () => !!(store && store.otherWriter),
+    sendTimeout: SEND_TIMEOUT,
+    sendMargin: SEND_DEADLINE_MARGIN,
+    findTimeout: TIMEOUTS.findSent,
+    stageTimeout: TIMEOUTS.stageForward,
+  });
+  registerMailData('scheduled', { removeAccount: (id) => scheduler.removeAccount(id), sweep: () => scheduler.sweep() });
+  setImmediate(() => scheduler.load());
+
+  // Semeadura das sugestões: na 1ª vez que a conta fica online nesta sessão, 30 s depois, se ainda não semeou; falhou =
+  // tenta na próxima partida. Trocar de servidor ou usuário libera de novo (a chave muda e as sugestões recomeçam).
+  const SEED_DELAY = isSmoke && Number(process.env.PALETTE_MAIL_SEED_MS) >= 0 && process.env.PALETTE_MAIL_SEED_MS !== undefined ? Number(process.env.PALETTE_MAIL_SEED_MS) : 30000;
+  const seedTried = new Set();
+  const seedTimers = new Map();
+  function scheduleSeed(id) {
+    if (seedTried.has(id) || seedTimers.has(id)) return;
+    seedTried.add(id);
+    seedTimers.set(
+      id,
+      setTimeout(async () => {
+        seedTimers.delete(id);
+        if (!isMailAccount(id) || quitState !== 'none' || !contacts.needsSeed(id)) return;
+        const key = contactsKey(id);
+        const result = await rpc('contactsSeed', { account: id, deadline: Date.now() + TIMEOUTS.contactsSeed - SCREEN_DEADLINE_MARGIN }, TIMEOUTS.contactsSeed);
+        if (!isMailAccount(id) || contactsKey(id) !== key) return; // a conta mudou (ou saiu) durante a semeadura
+        // "Apagar sugestões" durante a semeadura: a pessoa pediu para esquecer
+        if (!contacts.needsSeed(id)) return;
+        if (!result.ok) {
+          log(`conta="${nameOf(id)}" sugestões não semeadas código=${result.error && result.error.code}`);
+          return;
+        }
+        const added = contacts.seed(id, Array.isArray(result.value) ? result.value : [], ownAddress(id));
+        log(`conta="${nameOf(id)}" sugestões semeadas (${added})`);
+      }, SEED_DELAY),
+    );
+  }
+  function cancelSeed(id) {
+    clearTimeout(seedTimers.get(id));
+    seedTimers.delete(id);
+    seedTried.delete(id);
+  }
+
+  /** Endereços que a pessoa usou: enviados (Para/Cc/Cco do envio que saiu) e o remetente do que ela abriu. */
+  function harvestSent(id, message) {
+    const m = message || {};
+    contacts.add(id, [...(m.to || []), ...(m.cc || []), ...(m.bcc || [])], 'sent', ownAddress(id));
+  }
+  // Remetente aberto conta uma vez por mensagem (reabrir não soma: um golpista não sobe nas sugestões pedindo para a
+  // pessoa reabrir o e-mail dele); as últimas 500 mensagens abertas por conta, só na memória
+  const openedSeen = new Map(); // id → Set(pasta\nuid)
+  function harvestOpened(id, value, params) {
+    const v = value && typeof value === 'object' ? value : null;
+    if (!v || v.special === 'junk' || v.special === 'trash' || !v.from || typeof v.from !== 'object') return;
+    const key = `${(params && params.folder) || ''}\n${(params && params.uid) || ''}\n${v.uidValidity || ''}`;
+    let seen = openedSeen.get(id);
+    if (!seen) openedSeen.set(id, (seen = new Set()));
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (seen.size > 500) seen.delete(seen.values().next().value);
+    contacts.add(id, [{ address: v.from.address, name: v.from.name }], 'received', ownAddress(id));
+  }
 
   // ---------- motor (utilityProcess) ----------
 
@@ -590,12 +1078,15 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
    * Chama o motor: { ok: true, value } | { ok: false, error }. Prazo estourado = 'canceled' (no envio, resultado
    * incerto: a mensagem pode ter saído) e o vigia confere se o motor ainda responde.
    */
+  /** Prazo do main para o método: o da tabela da tela, o dos métodos internos ou 30 s. */
+  const timeoutOf = (method) => (Object.hasOwn(SCREEN, method) && SCREEN[method].timeout) || TIMEOUTS[method] || QUICK_TIMEOUT;
+
   function rpc(method, params = {}, timeoutMs = 0) {
     return new Promise((resolve) => {
       const w = ensureWorker();
       if (!w) return resolve(fail('unknown', 'O motor de e-mail não está disponível.'));
       const id = nextCallId++;
-      const ms = timeoutMs || TIMEOUTS[method] || 30000;
+      const ms = timeoutMs || timeoutOf(method);
       const timer = setTimeout(() => {
         pending.delete(id);
         resolve(fail('canceled', method === 'send' ? SEND_TIMEOUT_TEXT : 'O servidor de e-mail demorou demais para responder.'));
@@ -786,7 +1277,15 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
     manager.setMailState(id, clean);
     sendToView(id, 'state', clean);
     if (clean.state === 'auth') manager.setLoginState(id, false); // "!" na barra; caiu de logada → aviso "foi desconectada"
-    else if (clean.state === 'online') manager.setLoginState(id, true);
+    else if (clean.state === 'online') {
+      manager.setLoginState(id, true);
+      scheduleSeed(id);
+    }
+    if (!prev || prev.state !== clean.state) {
+      // de volta online (senha digitada, reconectou): o que esperava pela senha tenta já
+      if (clean.state === 'online') scheduler.wake(id, 'conta online');
+      else scheduler.tick('conta mudou de estado');
+    }
     if (!prev || prev.state !== clean.state || (clean.error && (!prev.error || prev.error.code !== clean.error.code))) {
       log(`conta="${nameOf(id)}" estado=${clean.state}${clean.error ? ` código=${clean.error.code}` : ''}${clean.retryIn ? ` nova tentativa em ${Math.round(clean.retryIn / 1000)}s` : ''}`);
     }
@@ -821,7 +1320,8 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
       }
       case 'config': {
         const patch = {};
-        if (data && typeof data.archive === 'string' && text(data.archive, 1000, 1)) patch.archive = data.archive;
+        // archive: caminho novo (pasta renomeada ou criada pelo Arquivar) ou null (pasta apagada)
+        if (data && Object.hasOwn(data, 'archive') && (data.archive === null || text(data.archive, 1000, 1))) patch.archive = data.archive;
         if (data && (typeof data.sentSaved === 'boolean' || data.sentSaved === null) && 'sentSaved' in data) patch.sentSaved = data.sentSaved;
         if (Object.keys(patch).length) {
           manager.updateMail(account, patch);
@@ -854,6 +1354,7 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
   }
 
   manager.on('mail-view-loaded', (id) => {
+    scheduler.viewLoaded(id); // um editor de agendado que estava aberto sumiu com a recarga: o agendado espera a pessoa
     if (!pendingOpen.has(id)) return;
     const data = pendingOpen.get(id);
     pendingOpen.delete(id);
@@ -955,12 +1456,16 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
    */
   async function onAccountUpdated(id, { mail = false, secret = null, identity = false, account = false } = {}) {
     if (!isMailAccount(id)) return;
-    if (mail) bumpGeneration(id); // servidor/usuário/certificado mudou: um teste de senha em andamento ficou velho
+    if (mail) {
+      bumpGeneration(id); // servidor/usuário/certificado mudou: um teste de senha em andamento ficou velho
+      // Sugestões: com outra chave (servidor ou usuário novo) recomeçam vazias e a semeadura volta no próximo online
+      if (contacts.needsSeed(id)) cancelSeed(id);
+    }
     if (account || identity) {
-      // A tela mostra o nome/cor da conta e usa o nome do remetente e a assinatura (modal de identidade, editor)
-      const a = manager.find(id);
-      const m = a.mail || {};
-      sendToView(id, 'account', { name: a.name, color: a.color, displayName: m.displayName || '', signature: m.signature || '' });
+      // A tela mostra o nome/cor da conta e usa o nome do remetente e a assinatura (modal de identidade, editor): o mesmo
+      // que o mail:info, menos o estado da conexão (que tem evento próprio)
+      const { state: _state, ...info } = viewInfo(id) || {};
+      sendToView(id, 'account', info);
     }
     if (secret) {
       try {
@@ -969,6 +1474,7 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
         log(`conta="${nameOf(id)}" senha não gravada: ${e.message}`);
       }
     }
+    if (mail || secret) scheduler.wake(id, 'conta editada'); // servidor, usuário ou senha novos: tenta já
     if (mail || secret) {
       if (!ensureWorker()) return;
       await enqueue(id, () => startAccount(id));
@@ -982,10 +1488,12 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
   }
 
   function onAccountRemoved(id) {
+    cancelSeed(id);
     states.delete(id);
     pendingOpen.delete(id);
     bursts.delete(id);
     for (const [token, item] of tokens) if (item.account === id) tokens.delete(token);
+    removeAccountData(id);
     enqueue(id, async () => {
       if (worker) await rpc('forget', { account: id });
       await secrets.remove(id).catch(() => {});
@@ -996,6 +1504,7 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
 
   /** Voltou do sono, desbloqueou ou a rede voltou: reconecta já (a conexão velha morreria só no socketTimeout). */
   function reconnectAll(reason) {
+    scheduler.tick(cleanLine(reason, 40)); // acordou, desbloqueou, a rede voltou: o que passou da hora sai já
     if (!worker || !mailAccounts().length || quitState !== 'none') return;
     if (Date.now() - lastReconnect < 5000) return;
     lastReconnect = Date.now();
@@ -1057,8 +1566,12 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
       return null;
     }
     quitState = 'running';
+    scheduler.stop();
     clearTimeout(restartTimer);
     clearTimeout(idleTimer);
+    for (const id of [...seedTimers.keys()]) cancelSeed(id);
+    contacts.flush(); // sugestões pendentes (2 s de espera) não se perdem ao sair
+    templates.flush(); // o "usado agora" dos modelos (2 s de espera)
     if (!worker || now) {
       quitNow();
       return null;
@@ -1142,87 +1655,367 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
     for (const [token, item] of tokens) if (item.expires < now) tokens.delete(token);
   }
 
-  /** Pedido da tela → parâmetros limpos para o motor (a conta é posta aqui), ou { error }. */
-  function screenParams(id, method, raw) {
-    const p = raw && typeof raw === 'object' ? raw : {};
-    const invalid = (message) => ({ error: { code: 'invalid', message: message || ERROR_TEXT.invalid } });
-    const folder = text(p.folder, 1000, 1);
-    switch (method) {
-      case 'folders':
-        return { params: { account: id } };
-      case 'list': {
-        const cursor = p.cursor == null ? null : text(p.cursor, 1000, 1);
-        if (!folder || (p.cursor != null && !cursor)) return invalid();
-        const limit = p.limit == null ? 50 : Number.isInteger(p.limit) && p.limit >= 1 && p.limit <= 100 ? p.limit : null;
-        return limit ? { params: { account: id, folder, cursor, limit } } : invalid();
-      }
-      case 'search': {
-        const query = text(p.query, 200, 1);
-        const limit = p.limit == null ? 100 : Number.isInteger(p.limit) && p.limit >= 1 && p.limit <= 100 ? p.limit : null;
-        if (!folder || !query || !limit) return invalid();
-        return { params: { account: id, folder, query, limit, body: p.body === true } };
-      }
-      case 'open':
-        if (!folder || !isUid(p.uid)) return invalid();
-        return { params: { account: id, folder, uid: p.uid, markSeen: p.markSeen !== false } };
-      case 'setFlags': {
-        const uids = uidList(p.uids);
-        const add = Array.isArray(p.add) ? p.add : [];
-        const remove = Array.isArray(p.remove) ? p.remove : [];
-        if (!folder || !uids || ![...add, ...remove].every((f) => FLAGS.includes(f)) || (!add.length && !remove.length)) return invalid();
-        return { params: { account: id, folder, uids, add: [...new Set(add)], remove: [...new Set(remove)] } };
-      }
-      case 'move': {
-        const uids = uidList(p.uids);
-        const to = text(p.to, 1000, 1);
-        return folder && uids && to ? { params: { account: id, folder, uids, to } } : invalid();
-      }
-      case 'deleteForever': {
-        const uids = uidList(p.uids);
-        return folder && uids ? { params: { account: id, folder, uids } } : invalid();
-      }
-      case 'send': {
-        const m = p.message && typeof p.message === 'object' ? p.message : null;
-        if (!m) return invalid();
-        const to = addressList(m.to);
-        const cc = addressList(m.cc);
-        const bcc = addressList(m.bcc);
-        if (!to || !cc || !bcc) return invalid('Há um endereço de e-mail inválido.');
-        const total = to.length + cc.length + bcc.length;
-        if (!total || total > 100) return invalid(total ? 'No máximo 100 destinatários por e-mail.' : 'Falta o destinatário.');
-        const body = typeof m.text === 'string' && m.text.length <= MAX_BODY ? m.text.replace(/\u0000/g, '') : m.text == null ? '' : null;
-        if (body == null) return invalid('O texto do e-mail é grande demais.');
-        const inReplyTo = m.inReplyTo == null || m.inReplyTo === '' ? null : text(m.inReplyTo, 1000, 1);
-        if (inReplyTo === undefined || (m.inReplyTo && !inReplyTo)) return invalid();
-        const references = m.references == null ? [] : Array.isArray(m.references) && m.references.length <= 100 && m.references.every((r) => text(r, 1000, 1)) ? m.references : null;
-        if (!references) return invalid();
-        const forward = msgRef(m.forward);
-        const replyTo = msgRef(m.replyTo);
-        if (forward === undefined || replyTo === undefined) return invalid();
-        // Message-ID estável do editor: o motor recusa reenviar o que já saiu (nunca logado)
-        const messageId = m.messageId == null || m.messageId === '' ? null : validMessageId(m.messageId) ? m.messageId : undefined;
-        if (messageId === undefined) return invalid();
-        const list = m.attachments == null ? [] : Array.isArray(m.attachments) && m.attachments.length <= MAX_ATTACHMENTS ? m.attachments : null;
-        if (!list) return invalid('Anexos demais.');
-        sweepTokens();
-        const attachments = [];
-        let bytes = 0;
-        for (const item of list) {
-          const entry = item && typeof item.token === 'string' ? tokens.get(item.token) : null;
-          if (!entry || entry.account !== id) return invalid('Um dos anexos expirou. Remova e anexe de novo.');
-          attachments.push({ path: entry.path, filename: entry.name });
-          bytes += entry.size;
-        }
-        if (bytes > MAX_ATTACH_BYTES) return { error: { code: 'too-large', message: 'Os anexos passam de 25 MB.' } };
-        return {
-          params: { account: id, message: { to, cc, bcc, subject: cleanLine(m.subject, 1000), text: body, inReplyTo, references, attachments, forward, replyTo, ...(messageId ? { messageId } : {}) } },
-          used: list.map((item) => item.token),
-        };
-      }
-      default:
-        return invalid('Operação inválida.');
-    }
+  const invalid = (message) => ({ error: { code: 'invalid', message: message || ERROR_TEXT.invalid } });
+
+  /**
+   * Mensagem a enviar (da tela; depois também do agendador) → { params: { message }, used } com os anexos já trocados
+   * pelos caminhos dos tokens (used = os tokens, que o envio que deu certo descarta), ou { error }. opts fica para o que
+   * as próximas etapas acrescentam ao que sai (a revisão da assinatura).
+   */
+  /** Os campos de uma mensagem a enviar (sem anexos nem assinatura), conferidos → { fields } | { error }. */
+  function outgoingFields(m) {
+    if (!plainObject(m)) return invalid();
+    const to = addressList(m.to);
+    const cc = addressList(m.cc);
+    const bcc = addressList(m.bcc);
+    if (!to || !cc || !bcc) return invalid('Há um endereço de e-mail inválido.');
+    const total = to.length + cc.length + bcc.length;
+    if (!total || total > 100) return invalid(total ? 'No máximo 100 destinatários por e-mail.' : 'Falta o destinatário.');
+    const body = typeof m.text === 'string' && m.text.length <= MAX_BODY ? m.text.replace(/\u0000/g, '') : m.text == null ? '' : null;
+    if (body == null) return invalid('O texto do e-mail é grande demais.');
+    const inReplyTo = m.inReplyTo == null || m.inReplyTo === '' ? null : text(m.inReplyTo, 1000, 1);
+    if (inReplyTo === undefined || (m.inReplyTo && !inReplyTo)) return invalid();
+    const references = m.references == null ? [] : Array.isArray(m.references) && m.references.length <= 100 && m.references.every((r) => text(r, 1000, 1)) ? m.references : null;
+    if (!references) return invalid();
+    const forward = msgRef(m.forward);
+    const replyTo = msgRef(m.replyTo);
+    if (forward === undefined || replyTo === undefined) return invalid();
+    // Message-ID estável do editor: o motor recusa reenviar o que já saiu (nunca logado)
+    const messageId = m.messageId == null || m.messageId === '' ? null : validMessageId(m.messageId) ? m.messageId : undefined;
+    if (messageId === undefined) return invalid();
+    return { fields: { to, cc, bcc, subject: cleanLine(m.subject, 1000), text: body, inReplyTo, references, forward, replyTo, messageId } };
   }
+
+  /** Mensagem guardada de um agendado (job.json): os mesmos campos, com Message-ID e sem anexos nem encaminhamento → limpa | null. */
+  function checkStored(m) {
+    const r = outgoingFields(m);
+    if (r.error || r.fields.forward || !r.fields.messageId || (m.attachments != null && !(Array.isArray(m.attachments) && !m.attachments.length))) return null;
+    const { to, cc, bcc, subject, text: body, inReplyTo, references, replyTo, messageId } = r.fields;
+    return { to, cc, bcc, subject, text: body, inReplyTo, references, replyTo, messageId };
+  }
+
+  /**
+   * Mensagem a enviar (da tela e do agendador) → { params: { message }, used, sigSkipped } com os anexos já trocados pelos
+   * caminhos dos tokens (used = os tokens, que o envio que deu certo descarta), ou { error }. opts.sigRev = a versão da
+   * assinatura que o editor mostrou.
+   */
+  function prepareSend(id, m, opts = {}) {
+    const checked = outgoingFields(m);
+    if (checked.error) return checked;
+    const { to, cc, bcc, subject, text: body, inReplyTo, references, forward, replyTo, messageId } = checked.fields;
+    const list = m.attachments == null ? [] : Array.isArray(m.attachments) && m.attachments.length <= MAX_ATTACHMENTS ? m.attachments : null;
+    if (!list) return invalid('Anexos demais.');
+    sweepTokens();
+    const attachments = [];
+    let bytes = 0;
+    for (const item of list) {
+      const entry = item && typeof item.token === 'string' ? tokens.get(item.token) : null;
+      if (!entry || entry.account !== id) return invalid('Um dos anexos expirou. Remova e anexe de novo.');
+      attachments.push({ path: entry.path, filename: entry.name });
+      bytes += entry.size;
+    }
+    if (bytes > MAX_ATTACH_BYTES) return { error: { code: 'too-large', message: 'Os anexos passam de 25 MB.' } };
+    // Assinatura rica: posta aqui, depois de conferido o que veio da tela (a tela só diz a versão que viu: sigRev).
+    // sigRev ausente = a atual; null = o editor começou só com texto (a parte rica não entra); arquivo sumido = 'skipped'
+    const sig = sigs.forSend(id, opts.sigRev);
+    return {
+      params: { message: { to, cc, bcc, subject, text: body, inReplyTo, references, attachments, forward, replyTo, ...(messageId ? { messageId } : {}), ...(sig.signature ? { signature: sig.signature } : {}) } },
+      used: list.map((item) => item.token),
+      sigSkipped: !!sig.skipped,
+    };
+  }
+
+  /** Envio que deu certo (ou repetido: já tinha saído): aprende se o servidor grava em Enviados e registra no log. */
+  function afterSendOk(id, params, value) {
+    const v = value && typeof value === 'object' ? value : {};
+    const sentSaved = v.sentSaved;
+    const account = manager.find(id);
+    if (account && account.mail && (sentSaved === true || sentSaved === false) && account.mail.sentSaved !== sentSaved) manager.updateMail(id, { sentSaved });
+    const rejected = Array.isArray(v.rejected) ? v.rejected.length : 0;
+    const message = (params && params.message) || {};
+    const sig = { placed: ', assinatura=colocada', missing: ', assinatura=editada', skipped: ', assinatura=ignorada' }[v.signature] || '';
+    if (v.duplicate) log(`conta="${nameOf(id)}" envio repetido ignorado`);
+    else log(`conta="${nameOf(id)}" enviado (anexos=${(message.attachments || []).length}${message.forward ? ', encaminhado' : ''}${rejected ? `, recusados=${rejected}` : ''}${sig})`);
+  }
+
+  /**
+   * Métodos que a tela pode chamar pelo mail:call, numa tabela só. kind 'engine': params(id, pedido) → { params, used? }
+   * | { error } (tipos e tamanhos; a conta e o prazo são postos aqui, nunca vêm da tela), timeout = quanto o main espera
+   * (o motor recebe deadline = agora + timeout − margin e recusa começar depois disso), after = o que o main faz com o
+   * resultado. kind 'local': run(id, pedido), resolvido no main. O que não está aqui não passa.
+   */
+  const SCREEN = Object.freeze(
+    Object.assign(Object.create(null), {
+      folders: { kind: 'engine', timeout: SCREEN_TIMEOUT, params: () => ({ params: {} }) },
+      list: {
+        kind: 'engine',
+        timeout: SCREEN_TIMEOUT,
+        params: (id, p) => {
+          const folder = text(p.folder, 1000, 1);
+          const cursor = p.cursor == null ? null : text(p.cursor, 1000, 1);
+          const limit = pageLimit(p.limit);
+          if (!folder || (p.cursor != null && !cursor) || !limit) return invalid();
+          return { params: { folder, cursor, limit } };
+        },
+      },
+      search: {
+        kind: 'engine',
+        timeout: SCREEN_TIMEOUT,
+        params: (id, p) => {
+          const folder = text(p.folder, 1000, 1);
+          const query = p.query == null || p.query === '' ? '' : text(p.query, 200, 1);
+          const cursor = p.cursor == null ? null : text(p.cursor, 1000, 1);
+          const limit = pageLimit(p.limit);
+          const filters = screenFilters(p.filters, tagsOf(id));
+          if (!folder || query === null || (p.cursor != null && !cursor) || !limit || !filters) return invalid();
+          if (!query.trim() && !Object.keys(filters).length) return invalid('Escolha um filtro ou digite algo para buscar.');
+          return { params: { folder, query, cursor, limit, body: p.body === true, ...(Object.keys(filters).length ? { filters } : {}) } };
+        },
+      },
+      open: {
+        kind: 'engine',
+        timeout: SCREEN_TIMEOUT,
+        params: (id, p) => {
+          const folder = text(p.folder, 1000, 1);
+          if (!folder || !isUid(p.uid)) return invalid();
+          return { params: { folder, uid: p.uid, markSeen: p.markSeen !== false } };
+        },
+        // Sugestões: o remetente do que a pessoa abriu (fora de Spam e Lixeira)
+        after: (id, params, result) => {
+          if (result && result.ok) harvestOpened(id, result.value, params);
+        },
+      },
+      // Conversa (1.6.0): pasta, as UIDs que a tela conhece (até 100) e o escopo; ids e texto nunca vêm da tela
+      thread: {
+        kind: 'engine',
+        timeout: SCREEN_TIMEOUT,
+        params: (id, p) => {
+          const folder = text(p.folder, 1000, 1);
+          const uids = uidList(p.uids, THREAD_UIDS_MAX);
+          if (!folder || !uids || !THREAD_SCOPES.includes(p.scope)) return invalid();
+          return { params: { folder, uids, scope: p.scope } };
+        },
+      },
+      setFlags: {
+        kind: 'engine',
+        timeout: QUICK_TIMEOUT,
+        params: (id, p) => {
+          const folder = text(p.folder, 1000, 1);
+          const uids = uidList(p.uids);
+          const add = Array.isArray(p.add) ? p.add : [];
+          const remove = Array.isArray(p.remove) ? p.remove : [];
+          if (!folder || !uids || ![...add, ...remove].every((f) => FLAGS.includes(f)) || (!add.length && !remove.length)) return invalid();
+          return { params: { folder, uids, add: [...new Set(add)], remove: [...new Set(remove)] } };
+        },
+      },
+      // Etiquetas (1.6.0): só palavras-chave das etiquetas da conta (a tela nunca inventa uma); o motor confere de novo
+      // (regra e PERMANENTFLAGS) e, depois do STORE, se ficou
+      setTags: {
+        kind: 'engine',
+        timeout: QUICK_TIMEOUT,
+        params: (id, p) => {
+          const folder = text(p.folder, 1000, 1);
+          const uids = uidList(p.uids);
+          const own = new Set(tagsOf(id).map((t) => t.keyword));
+          const list = (v) => (v == null ? [] : Array.isArray(v) && v.length <= TAGS_MAX && v.every((k) => typeof k === 'string' && own.has(k)) ? [...new Set(v)] : null);
+          const add = list(p.add);
+          const remove = list(p.remove);
+          if (!folder || !uids || !add || !remove || (!add.length && !remove.length) || add.some((k) => remove.includes(k))) return invalid();
+          return { params: { folder, uids, add, remove } };
+        },
+        after: (id, params, result) => {
+          if (!result.ok) log(`conta="${nameOf(id)}" etiquetas não aplicadas código=${result.error && result.error.code} (mensagens=${params.uids.length})`);
+        },
+      },
+      move: {
+        kind: 'engine',
+        timeout: QUICK_TIMEOUT,
+        params: (id, p) => {
+          const folder = text(p.folder, 1000, 1);
+          const uids = uidList(p.uids);
+          const to = moveTarget(p.to);
+          return folder && uids && to ? { params: { folder, uids, to } } : invalid();
+        },
+      },
+      deleteForever: {
+        kind: 'engine',
+        timeout: QUICK_TIMEOUT,
+        params: (id, p) => {
+          const folder = text(p.folder, 1000, 1);
+          const uids = uidList(p.uids);
+          return folder && uids ? { params: { folder, uids } } : invalid();
+        },
+      },
+      // Gerenciar pastas (1.6.0). O motor confere o nome contra o servidor (delimitador, repetido, reservado, níveis);
+      // aqui só tipos e tamanhos. Renomear/apagar avisam quem guarda caminhos (folderChanged, um por pasta afetada).
+      createFolder: {
+        kind: 'engine',
+        timeout: QUICK_TIMEOUT,
+        params: (id, p) => {
+          const name = text(p.name, 200, 1);
+          const parent = p.parent == null ? null : text(p.parent, 1000, 1);
+          if (!name || (p.parent != null && !parent)) return invalid();
+          return { params: { name, parent } };
+        },
+      },
+      renameFolder: {
+        kind: 'engine',
+        timeout: SCREEN_TIMEOUT,
+        params: (id, p) => {
+          const folder = text(p.folder, 1000, 1);
+          const name = text(p.name, 200, 1);
+          const hasParent = Object.hasOwn(p, 'parent');
+          const parent = !hasParent || p.parent === null ? null : text(p.parent, 1000, 1);
+          if (!folder || !name || (hasParent && p.parent !== null && !parent)) return invalid();
+          return { params: { folder, name, ...(hasParent ? { parent } : {}) } };
+        },
+        after: (id, params, result) => folderMoves(id, result),
+      },
+      deleteFolder: {
+        kind: 'engine',
+        timeout: FOLDER_DELETE_TIMEOUT,
+        params: (id, p) => {
+          const folder = text(p.folder, 1000, 1);
+          const dryRun = p.dryRun === true;
+          const expect = p.expect;
+          // O modo que a tela mostrou na confirmação (labels|trash|forever): o motor recusa se o plano mudou
+          const mode = DELETE_MODES.includes(p.mode) ? p.mode : null;
+          if (!folder || (!dryRun && (!(Number.isInteger(expect) && expect >= 0 && expect <= 10000000) || !mode))) return invalid();
+          return { params: dryRun ? { folder, dryRun: true } : { folder, expect, mode } };
+        },
+        after: (id, params, result) => folderMoves(id, result),
+      },
+      markFolderRead: {
+        kind: 'engine',
+        timeout: SCREEN_TIMEOUT,
+        params: (id, p) => {
+          const folder = text(p.folder, 1000, 1);
+          return folder ? { params: { folder } } : invalid();
+        },
+      },
+      send: {
+        kind: 'engine',
+        timeout: SEND_TIMEOUT,
+        margin: SEND_DEADLINE_MARGIN,
+        params: (id, p) => prepareSend(id, p.message, { sigRev: p.sigRev === null ? null : typeof p.sigRev === 'string' && SIG_REV_RE.test(p.sigRev) ? p.sigRev : undefined }),
+        after: (id, params, result, checked) => {
+          if (!result.ok) {
+            log(`conta="${nameOf(id)}" envio não concluído código=${result.error && result.error.code}`);
+            return;
+          }
+          // A versão da assinatura sumiu do disco: o e-mail saiu sem a parte rica e a tela avisa
+          if (checked.sigSkipped && result.value && typeof result.value === 'object' && !result.value.duplicate && (!result.value.signature || result.value.signature === 'none')) result.value.signature = 'skipped';
+          // Enviado (ou repetido) — os anexos escolhidos não servem mais; com erro, ficam para reenviar
+          for (const token of checked.used || []) tokens.delete(token);
+          afterSendOk(id, params, result.value);
+          if (!(result.value && result.value.duplicate)) harvestSent(id, params.message);
+        },
+      },
+      reconnect: { kind: 'local', run: (id) => reconnectFromScreen(id) },
+      // Modelos (1.6.0): globais — a conta da tela não entra (nem uma que viesse no pedido); só os campos do modelo
+      // passam, e o templates.js confere tipos, tamanhos, nome repetido, limite e destinatários
+      templates: { kind: 'local', run: () => ({ ok: true, value: { rev: templates.rev(), list: templates.list() } }) },
+      templateSave: { kind: 'local', run: (id, p) => templates.save({ id: p.id, name: p.name, subject: p.subject, body: p.body, to: p.to, cc: p.cc, bcc: p.bcc }) },
+      templateDelete: { kind: 'local', run: (id, p) => templates.remove(p.id) },
+      templateUse: { kind: 'local', run: (id, p) => templates.use(p.id) },
+      // Enviar mais tarde (1.6.0): o scheduler confere tudo (sendAt, o agendado ser desta conta e o estado dele); a
+      // mensagem passa pelo prepareSend (os mesmos limites do Enviar); caminhos nunca vêm da tela (só tokens)
+      schedule: {
+        kind: 'local',
+        run: (id, p) => scheduler.schedule(id, { message: p.message, sendAt: p.sendAt, jobId: typeof p.jobId === 'string' ? p.jobId : p.jobId == null ? null : '', sigRev: p.sigRev === null ? null : typeof p.sigRev === 'string' && SIG_REV_RE.test(p.sigRev) ? p.sigRev : undefined, anyway: p.anyway === true }),
+      },
+      scheduled: { kind: 'local', run: (id) => scheduler.list(id) },
+      scheduledAction: {
+        kind: 'local',
+        run: (id, p) => (typeof p.id === 'string' && SCHEDULE_ACTIONS.includes(p.action) ? scheduler.action(id, { id: p.id, action: p.action, sendAt: p.sendAt, anyway: p.anyway === true }) : fail('invalid', 'Pedido inválido.')),
+      },
+    }),
+  );
+
+  /** Pastas renomeadas/apagadas pelo motor (value.moved: [{ from, to|null }], até 500) → folderChanged de cada uma. */
+  function folderMoves(id, result) {
+    const moved = !result ? [] : result.ok ? cleanMoved(result.value && result.value.moved) : (result.error && result.error.moved) || [];
+    for (const m of moved) folderChanged(id, m.from, m.to);
+  }
+
+  /** mail:call: método da tabela, parâmetros limpos, a conta e o prazo do main, e o que o main faz depois. */
+  async function screenCall(id, method, raw) {
+    const entry = typeof method === 'string' && Object.hasOwn(SCREEN, method) ? SCREEN[method] : null;
+    if (!entry) return fail('invalid', 'Operação inválida.');
+    const p = plainObject(raw) ? raw : {};
+    if (entry.kind === 'local') return entry.run(id, p);
+    const checked = entry.params(id, p);
+    if (checked.error) return { ok: false, error: checked.error };
+    // Prazo é sempre do main (params nunca copia o da tela). Envio: o motor não começa o SMTP se o main desistiria antes.
+    // O resto: 2 s antes de o main desistir — o motor recusa começar depois disso (ex.: preso atrás da cópia em Enviados
+    // na mesma conexão), para nada acontecer no servidor depois que a tela já mostrou o erro
+    const params = { ...checked.params, account: id, deadline: Date.now() + entry.timeout - (entry.margin || SCREEN_DEADLINE_MARGIN) };
+    const result = await rpc(method, params, entry.timeout);
+    if (entry.after) entry.after(id, params, result, checked);
+    return result;
+  }
+
+  /** Configurações das telas de e-mail mudaram (Agrupar conversas): evento 'prefs' para cada conta de e-mail. */
+  function prefsChanged() {
+    const prefs = { conversations: settings().mailConversations !== false };
+    for (const a of mailAccounts()) sendToView(a.id, 'prefs', prefs);
+    log(`agrupar conversas: ${prefs.conversations ? 'ligado' : 'desligado'}`);
+  }
+
+  /** O que a tela sabe da conta (mail:info e, sem o estado, o evento 'account'). */
+  function viewInfo(id) {
+    const account = manager.find(id);
+    if (!account) return null;
+    const m = account.mail || {};
+    return {
+      id,
+      name: account.name,
+      color: account.color,
+      email: m.email || '',
+      displayName: m.displayName || '',
+      signature: m.signature || '',
+      state: states.get(id) || { state: 'connecting' },
+      platform: process.platform,
+      showSubject: settings().mailShowSubject !== false,
+      conversations: settings().mailConversations !== false,
+      tags: tagsOf(id).map(tagView),
+      contactsCount: contacts.count(id),
+      sig: sigs.summary(id),
+      sigBlock: sigs.block(id),
+      scheduled: scheduler.summary(id),
+      scheduleMinMs: scheduler.minLeadMs,
+    };
+  }
+
+  /** Etiquetas novas da tela (Gerenciar etiquetas): grava a lista limpa e avisa a tela (evento 'account'). */
+  async function updateTags(id, input) {
+    const previous = tagsOf(id);
+    const r = sanitizeTags(input, previous);
+    if (r.error) return { ok: false, error: r.error };
+    manager.updateMail(id, { tags: r.tags });
+    log(`conta="${nameOf(id)}" etiquetas: ${r.tags.length} (criadas=${r.created}, apagadas=${r.removed})`);
+    await onAccountUpdated(id, { account: true });
+    return { ok: true, tags: r.tags.map(tagView) };
+  }
+
+  /**
+   * Pasta renomeada (to) ou apagada (to null) no servidor por esta conta: evento interno 'mail-folder-changed' para quem
+   * guarda caminhos de pasta (pasta de arquivo da conta, a tela — editor, pasta aberta —, e os agendados).
+   */
+  function folderChanged(id, from, to = null) {
+    const a = text(from, 1000, 1);
+    const b = to == null ? null : text(to, 1000, 1);
+    if (!isMailAccount(id) || !a || (to != null && !b) || a === b) return false;
+    manager.emit('mail-folder-changed', id, { from: a, to: b });
+    return true;
+  }
+  manager.on('mail-folder-changed', (id, change) => {
+    if (!isMailAccount(id) || !change) return;
+    const account = manager.find(id);
+    if (account.mail && account.mail.archive === change.from) manager.updateMail(id, { archive: change.to || null });
+    scheduler.folderChanged(id, change.from, change.to); // o original de uma resposta agendada
+    sendToView(id, 'folder-changed', { from: change.from, to: change.to });
+  });
 
   async function pickPaths() {
     const win = getWin();
@@ -1234,6 +2027,23 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
     }
     manager.focusActive();
     return Array.isArray(paths) ? paths : [];
+  }
+
+  /** Um arquivo da assinatura (imagem ou HTML), pelo seletor do Palette (Linux, smoke) ou o do sistema. */
+  async function pickOne({ kind }) {
+    const image = kind === 'image';
+    const title = image ? 'Escolher imagem da assinatura' : 'Importar assinatura em HTML';
+    const extensions = image ? ['png', 'jpg', 'jpeg', 'gif', 'webp'] : ['html', 'htm'];
+    let paths = null;
+    if (pickFiles) paths = await pickFiles({ multiple: false, accept: extensions.map((e) => `.${e}`).join(','), title });
+    else {
+      const win = getWin();
+      const result = await dialog.showOpenDialog(win && !win.isDestroyed() ? win : undefined, { title, properties: ['openFile'], filters: [{ name: image ? 'Imagens' : 'Páginas HTML', extensions }] });
+      paths = result.canceled ? null : result.filePaths;
+    }
+    manager.focusActive();
+    const file = Array.isArray(paths) ? paths[0] : null;
+    return typeof file === 'string' && path.isAbsolute(file) ? file : null;
   }
 
   async function pickSavePath(filename) {
@@ -1472,56 +2282,25 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
     };
   };
 
+  /** Canal mail:* que responde: só da tela de e-mail (fromMail); fn recebe a conta, nunca vinda da tela. */
+  const handleMail = (channel, fn) =>
+    ipcMain.handle(channel, (event, ...args) => {
+      const id = fromMail(event);
+      return id ? fn(id, ...args) : null;
+    });
+  /** Canal mail:* só de ida, com a mesma conferência. */
+  const onMail = (channel, fn) =>
+    ipcMain.on(channel, (event, ...args) => {
+      const id = fromMail(event);
+      if (id) fn(id, ...args);
+    });
+
   function registerIpc(shellHandle) {
-    ipcMain.handle('mail:info', (event) => {
-      const id = fromMail(event);
-      if (!id) return null;
-      const account = manager.find(id);
-      const m = account.mail || {};
-      return {
-        id,
-        name: account.name,
-        color: account.color,
-        email: m.email || '',
-        displayName: m.displayName || '',
-        signature: m.signature || '',
-        state: states.get(id) || { state: 'connecting' },
-        platform: process.platform,
-        showSubject: settings().mailShowSubject !== false,
-      };
-    });
+    handleMail('mail:info', (id) => viewInfo(id));
 
-    ipcMain.handle('mail:call', async (event, method, params) => {
-      const id = fromMail(event);
-      if (!id) return null;
-      if (!SCREEN_METHODS.includes(method)) return fail('invalid', 'Operação inválida.');
-      if (method === 'reconnect') return reconnectFromScreen(id);
-      const checked = screenParams(id, method, params);
-      if (checked.error) return { ok: false, error: checked.error };
-      // Prazo é sempre do main (o screenParams nunca copia o da tela). Envio: o motor não começa o SMTP se o main
-      // desistiria antes. O resto: 2 s antes de o main desistir — o motor recusa começar depois disso (ex.: preso atrás
-      // da cópia em Enviados na mesma conexão), para nada acontecer no servidor depois que a tela já mostrou o erro
-      checked.params.deadline = method === 'send' ? Date.now() + TIMEOUTS.send - 5000 : Date.now() + (TIMEOUTS[method] || 30000) - SCREEN_DEADLINE_MARGIN;
-      const result = await rpc(method, checked.params);
-      if (method === 'send') {
-        if (result.ok) {
-          // Enviado (ou repetido: já tinha saído) — os anexos escolhidos não servem mais; com erro, ficam para reenviar
-          for (const token of checked.used || []) tokens.delete(token);
-          const value = result.value && typeof result.value === 'object' ? result.value : {};
-          const sentSaved = value.sentSaved;
-          const account = manager.find(id);
-          if (account && account.mail && (sentSaved === true || sentSaved === false) && account.mail.sentSaved !== sentSaved) manager.updateMail(id, { sentSaved });
-          const rejected = Array.isArray(value.rejected) ? value.rejected.length : 0;
-          if (value.duplicate) log(`conta="${nameOf(id)}" envio repetido ignorado`);
-          else log(`conta="${nameOf(id)}" enviado (anexos=${checked.params.message.attachments.length}${checked.params.message.forward ? ', encaminhado' : ''}${rejected ? `, recusados=${rejected}` : ''})`);
-        } else log(`conta="${nameOf(id)}" envio não concluído código=${result.error && result.error.code}`);
-      }
-      return result;
-    });
+    handleMail('mail:call', (id, method, params) => screenCall(id, method, params));
 
-    ipcMain.handle('mail:pick-files', async (event) => {
-      const id = fromMail(event);
-      if (!id) return null;
+    handleMail('mail:pick-files', async (id) => {
       sweepTokens();
       const out = [];
       for (const file of (await pickPaths()).slice(0, MAX_ATTACHMENTS)) {
@@ -1540,9 +2319,7 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
       return out;
     });
 
-    ipcMain.handle('mail:save-attachment', async (event, p) => {
-      const id = fromMail(event);
-      if (!id) return null;
+    handleMail('mail:save-attachment', async (id, p) => {
       const a = attachmentParams(p);
       if (!a) return fail('invalid');
       const target = await pickSavePath(a.filename);
@@ -1554,9 +2331,7 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
       return { ok: true, path: target };
     });
 
-    ipcMain.handle('mail:open-attachment', async (event, p) => {
-      const id = fromMail(event);
-      if (!id) return null;
+    handleMail('mail:open-attachment', async (id, p) => {
       const a = attachmentParams(p);
       if (!a) return fail('invalid');
       if (!canOpen(a.filename)) return fail('invalid', 'Este tipo de arquivo não abre direto pelo Palette. Use Salvar.');
@@ -1586,32 +2361,90 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
       return problem ? fail('unknown', 'Nenhum aplicativo abriu este arquivo.') : { ok: true };
     });
 
-    ipcMain.on('mail:open-link', (event, url) => {
-      if (!fromMail(event)) return;
+    onMail('mail:open-link', (_id, url) => {
       const target = String(url || '');
       if (target.length <= 4000 && /^https?:\/\//i.test(target)) shell.openExternal(target);
     });
 
-    ipcMain.on('mail:remote-images', (event, allow) => {
-      const id = fromMail(event);
-      if (id) manager.setMailRemoteImages(id, allow === true);
+    onMail('mail:remote-images', (id, allow) => manager.setMailRemoteImages(id, allow === true));
+
+    handleMail('mail:set-password', (id, p) => setPassword(id, p));
+
+    // Etiquetas e sugestões de endereços (1.6.0)
+    handleMail('mail:update-tags', (id, list) => updateTags(id, list));
+    // "Agrupar conversas" (1.6.0): configuração do app inteiro, gravada pelo main (setSetting) e avisada a todas as telas
+    handleMail('mail:set-conversations', (_id, on) => {
+      if (typeof on !== 'boolean' || typeof setSetting !== 'function') return false;
+      setSetting('mailConversations', on);
+      return settings().mailConversations !== false;
+    });
+    handleMail('mail:contacts', (id, p) => {
+      const o = plainObject(p) ? p : {};
+      const query = typeof o.query === 'string' && o.query.length <= 100 ? o.query : null;
+      const limit = o.limit == null ? 8 : Number.isInteger(o.limit) && o.limit >= 1 && o.limit <= 8 ? o.limit : null;
+      if (query == null || limit == null) return [];
+      return contacts.suggest(id, query, limit);
+    });
+    handleMail('mail:contact-forget', (id, address) => (typeof address === 'string' && address.length <= 254 ? contacts.forget(id, address) : false));
+    handleMail('mail:contacts-clear', async (id) => {
+      const ok = contacts.clear(id);
+      if (ok) {
+        log(`conta="${nameOf(id)}" sugestões apagadas`);
+        await onAccountUpdated(id, { account: true });
+      }
+      return ok;
     });
 
-    ipcMain.handle('mail:set-password', async (event, p) => {
-      const id = fromMail(event);
-      if (!id) return null;
-      return setPassword(id, p);
+    // Assinatura com imagem ou HTML (1.6.0): escolher, importar e baixar guardam o arquivo num token desta conta (10
+    // min) até o Salvar; a prévia sai do motor com o mesmo código do envio
+    handleMail('mail:signature-pick-image', (id) => sigs.pickImage(id));
+    handleMail('mail:signature-import', (id) => sigs.importHtml(id));
+    handleMail('mail:signature-fetch', (id, token) => (typeof token === 'string' && token.length <= 64 ? sigs.fetchRemote(id, token) : fail('invalid')));
+    handleMail('mail:signature-preview', (id, p) => {
+      if (p == null) return sigs.preview(id, null);
+      const o = plainObject(p) ? p : null;
+      const spec = o && sigSpec(o.sig);
+      if (!spec || (o.text != null && typeof o.text !== 'string')) return fail('invalid', 'Assinatura inválida.');
+      if (spec.kind === 'text') return { ok: true, rev: null, html: '' };
+      return sigs.preview(id, spec, cleanSignature(o.text));
     });
 
-    ipcMain.handle('mail:update-identity', async (event, p) => {
-      const id = fromMail(event);
-      if (!id) return null;
-      const o = p && typeof p === 'object' ? p : {};
+    handleMail('mail:update-identity', async (id, p) => {
+      const o = plainObject(p) ? p : {};
       const patch = {};
       if (o.displayName !== undefined) patch.displayName = cleanLine(o.displayName, 100);
       if (o.signature !== undefined) patch.signature = cleanSignature(o.signature);
-      if (!Object.keys(patch).length) return true;
+      const account = manager.find(id);
+      const current = account && account.mail && account.mail.sig && typeof account.mail.sig === 'object' ? account.mail.sig : null;
+      // sig gravado por uma versão mais nova (tipo que esta não conhece): a tela o mostra como "Só texto" e manda isso de
+      // volta ao salvar o nome — não é um pedido para apagá-lo (a pasta dele fica para quando a versão nova voltar)
+      const known = !!current && (current.kind === 'image' || current.kind === 'html') && SIG_REV_RE.test(String(current.rev));
+      const currentText = cleanSignature(account && account.mail ? account.mail.signature : '');
+      const text = patch.signature !== undefined ? patch.signature : currentText;
+      let spec = null;
+      if (o.sig !== undefined) {
+        spec = sigSpec(o.sig);
+        if (!spec) return fail('invalid', 'Assinatura inválida.');
+        if (current && !known && spec.kind === 'text') spec = null;
+      } else if (known && patch.signature !== undefined && patch.signature !== currentText) {
+        // texto novo por um caminho sem o sig (tela antiga): a parte rica segue, numa versão com o texto novo
+        spec = { kind: current.kind, alt: current.alt || '', width: current.width || null, link: current.link || '' };
+      }
+      // Nada mudou na parte rica (só o nome do remetente, por exemplo): a versão fica — o editor aberto não fica "Desatualizado"
+      if (spec && current && spec.kind === current.kind && spec.imageToken == null && spec.importToken == null && text === currentText) {
+        const same = spec.kind === 'html' || (cleanLine(spec.alt, 300) === (current.alt || '') && (spec.width == null || spec.width === current.width) && (spec.link || '') === (current.link || ''));
+        if (same) spec = null;
+      }
+      if (spec && spec.kind === 'text' && !current) spec = null;
+      if (!Object.keys(patch).length && !spec) return true;
+      if (spec) {
+        const saved = await sigs.save(id, spec, text);
+        if (!saved.ok) return saved;
+        if (!manager.find(id)) return fail('not-found', 'A conta foi removida.');
+        patch.sig = saved.sig;
+      }
       manager.updateMail(id, patch);
+      if (spec) sigs.committed(id);
       await onAccountUpdated(id, { identity: true });
       return true;
     });
@@ -1645,7 +2478,34 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
     notified,
     blockedCount: (id) => manager.mailBlocked(id),
     secrets,
+    // 1.6.0 (base das próximas etapas): envio compartilhado com o agendador, dados por recurso e pasta renomeada/apagada
+    prepareSend,
+    afterSendOk,
+    viewInfo,
+    registerMailData,
+    dataDir,
+    removeAccountData,
+    folderChanged,
+    // 1.6.0, etapa 3: sugestões de endereços (o agendador e os modelos usam as mesmas) e etiquetas
+    contacts,
+    tagsOf,
+    updateTags,
+    // 1.6.0, etapa 4: "Agrupar conversas" mudou (Configurações ou a própria tela)
+    prefsChanged,
+    // 1.6.0, etapa 5: assinatura (o agendador usa forSend(id, rev), copyRev, loadSnapshot e setPinnedSource)
+    signatures: sigs,
+    // 1.6.0, etapa 6: modelos (globais)
+    templates,
+    // 1.6.0, etapa 7: enviar mais tarde (confirmRemove conta os da conta; o aviso ao sair, os que saem em 24 h)
+    scheduler,
+    scheduledCount: (id) => scheduler.count(id),
+    scheduledDue: (ms) => scheduler.dueWithin(ms),
+    // Texto do "Remover conta" (confirmRemove do main): os agendados da conta saem com ela
+    scheduledRemoveNote: (id) => {
+      const n = isMailAccount(id) ? scheduler.count(id) : 0;
+      return n ? (n === 1 ? '1 e-mail agendado será descartado.' : `${n} e-mails agendados serão descartados.`) : '';
+    },
   };
 }
 
-module.exports = { createMailService, sanitizeMailConfig, connectionChanged, safeFilename, canOpen, sanitizeHost, hasSeparateSmtp };
+module.exports = { createMailService, sanitizeMailConfig, connectionChanged, safeFilename, canOpen, sanitizeHost, hasSeparateSmtp, sanitizeTags, cleanStoredTags, tagKeyword, sigSpec };

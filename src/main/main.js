@@ -17,6 +17,7 @@ const { createTray } = require('./tray');
 const { createPicker } = require('./picker');
 const { createCallPopup } = require('./callpopup');
 const { createMailService, sanitizeMailConfig, connectionChanged, hasSeparateSmtp } = require('./mail/service');
+const { quitWarnCount } = require('./mail/scheduler');
 const { APP_NAME, APP_ID, BG, ACCOUNT_COLORS, ACCOUNT_ICON_KEYS, DEFAULT_SPELL_LANGUAGES, SPELL_LANGUAGE_OPTIONS, SERVICES, MAX_NAME_LENGTH } = require('./constants');
 
 const isMac = process.platform === 'darwin';
@@ -42,7 +43,7 @@ const DEFAULTS = {
   accounts: [],
   activeId: null,
   bounds: null,
-  settings: { startAtLogin: false, closeToTray: true, spellLanguages: DEFAULT_SPELL_LANGUAGES, theme: 'dark', switchOnCall: true, askWhereToSave: true, alwaysOnTop: false, globalShortcut: false, fileDialog: 'palette', mailShowSubject: true },
+  settings: { startAtLogin: false, closeToTray: true, spellLanguages: DEFAULT_SPELL_LANGUAGES, theme: 'dark', switchOnCall: true, askWhereToSave: true, alwaysOnTop: false, globalShortcut: false, fileDialog: 'palette', mailShowSubject: true, mailConversations: true, mailScheduleQuitWarn: true },
   // Pastas para separar as contas (trabalho, pessoal…): { id, name, icon }; activeFolder null = todas
   folders: [],
   activeFolder: null,
@@ -53,7 +54,13 @@ if (isWin) app.setAppUserModelId(APP_ID); // notificações do Windows exigem o 
 if (isLinux) app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer'); // compartilhar tela no Wayland
 
 // A loja é aberta antes do "ready" porque o seletor de arquivos do Linux é escolhido por linha de comando.
-const store = new Store(path.join(app.getPath('userData'), 'palette.json'), DEFAULTS);
+// writtenBy (1.6.0): o agendador sabe se outra versão (a 1.5.x) usou o perfil depois — os agendados atrasados esperam a pessoa.
+// Ela nem sempre grava o palette.json (encerrada à força, Windows desligando): a linha que ela deixa no calls.log ao abrir
+// também conta (lida antes do 1º logCall desta sessão)
+const store = new Store(path.join(app.getPath('userData'), 'palette.json'), DEFAULTS, {
+  stamp: { version: app.getVersion() },
+  otherLogs: ['calls.log', 'calls.log.1'].map((name) => path.join(app.getPath('userData'), name)),
+});
 
 // Seletor de arquivos no Linux (anexar/salvar): o Chromium usa o portal XDG quando a versão instalada é
 // >= --xdg-portal-required-version (padrão 3); quando o serviço do portal não responde, o diálogo nunca
@@ -96,6 +103,12 @@ let mail = null; // cliente de e-mail (src/main/mail/service.js): motor, senhas,
 let quitting = false;
 let systemShutdown = false; // o sistema está desligando/reiniciando/saindo da sessão: a saída do app não adia nada
 let mailQuitChained = false; // o app.quit() depois da saída do e-mail já está encadeado (um só, por mais will-quit que venham)
+// Aviso ao sair com e-mails agendados (1.6.0): nunca no smoke, na instalação de atualização nem com o sistema desligando
+let installingUpdate = false;
+let sessionEndingAt = 0; // Windows: a sessão vai terminar (query-session-end)
+let sigterm = false; // SIGTERM (Linux: sair da sessão, kill): sai sem o aviso dos agendados, mas com o LOGOUT do e-mail
+let quitWarnOpen = false;
+let quitWarnPassed = false;
 let pendingProtocolUrl = null;
 let lastUnreadTotal = 0;
 let menuKey = '';
@@ -202,6 +215,8 @@ function createWindow() {
     pickSave: useOwnPicker || SMOKE_DIR ? (spec) => picker.save(spec) : null,
     getWin: () => win,
     isSmoke: !!SMOKE_DIR,
+    setSetting: (key, value) => applySetting(key, value), // "Agrupar conversas" na própria tela de e-mail
+    isSuspended: () => systemSuspended, // dormindo (DarkWake): agendados não saem
   });
   mail.registerIpc(shellHandle);
   mail.start();
@@ -310,9 +325,27 @@ function createWindow() {
   win.on('close', (event) => {
     if (quitting || SMOKE_DIR) return;
     const stayAlive = isMac || (tray && store.get('settings').closeToTray !== false);
-    if (!stayAlive) return;
+    if (!stayAlive) {
+      // Fechar a janela encerra o app (sem bandeja): o mesmo aviso dos agendados de Sair
+      const n = quitWarnPassed || quitWarnOpen ? 0 : scheduledQuitCount();
+      if (n) {
+        event.preventDefault();
+        askQuitScheduled(n);
+      }
+      return;
+    }
     event.preventDefault();
     win.hide();
+  });
+  // Windows: a sessão vai terminar (desligar, sair): nada de perguntar nem segurar
+  win.on('query-session-end', () => {
+    sessionEndingAt = Date.now();
+  });
+  win.on('session-end', () => {
+    sessionEndingAt = Date.now();
+    systemShutdown = true;
+    // O Windows pode encerrar o processo sem will-quit: grava já o que está esperando (palette.json, sugestões, modelos)
+    flushPending();
   });
   win.on('closed', () => {
     win = null;
@@ -561,6 +594,12 @@ function applySetting(key, value) {
     case 'mailShowSubject':
       settings.mailShowSubject = !!value;
       break;
+    case 'mailConversations':
+      settings.mailConversations = !!value;
+      break;
+    case 'mailScheduleQuitWarn':
+      settings.mailScheduleQuitWarn = !!value;
+      break;
     case 'alwaysOnTop':
       settings.alwaysOnTop = !!value;
       if (win && !win.isDestroyed()) win.setAlwaysOnTop(settings.alwaysOnTop);
@@ -593,6 +632,7 @@ function applySetting(key, value) {
   store.set('settings', settings);
   if (key === 'theme') applyTheme();
   if (key === 'alwaysOnTop') rebuildMenu();
+  if (key === 'mailConversations' && mail) mail.prefsChanged(); // as telas de e-mail abertas reagrupam a lista
   sendState();
   return fullState();
 }
@@ -676,6 +716,12 @@ function handleProtocolUrl(raw) {
 
 // ---------- contas (IPC da barra lateral) ----------
 
+/** E-mails agendados da conta que somem com ela (texto do "Remover conta"; o service-test confere o texto). */
+function scheduledNote(id) {
+  const note = mail && manager.serviceOf(id) === 'mail' ? mail.scheduledRemoveNote(id) : '';
+  return note ? ` ${note}` : '';
+}
+
 async function confirmRemove(id) {
   const account = manager.find(id);
   if (!account) return false;
@@ -690,7 +736,7 @@ async function confirmRemove(id) {
       {
         telegram: 'Os dados do Telegram deste computador são apagados. A sessão continua em Configurações › Dispositivos no celular até você encerrá-la lá. Para usar de novo, entre outra vez.',
         outlook: 'Os dados do Outlook deste computador são apagados (os e-mails continuam na sua conta Microsoft). Para usar de novo, entre outra vez.',
-        mail: 'A senha e os dados deste computador são apagados (os e-mails continuam no servidor).',
+        mail: `A senha e os dados deste computador são apagados (os e-mails continuam no servidor).${scheduledNote(id)}`,
       }[manager.serviceOf(id)] || 'A sessão do WhatsApp deste computador é apagada (o celular continua normal). Para usar de novo, vincule outra vez pelo QR code.',
   });
   if (response !== 0) return false;
@@ -795,8 +841,10 @@ async function updateMailAccount(id, data) {
   if (next) {
     const previous = account.mail || {};
     serversChanged = connectionChanged(previous, next);
-    identity = next.displayName !== previous.displayName || next.signature !== previous.signature;
     manager.updateMail(id, next);
+    // Assinatura rica (account.mail.sig, 1.6.0) também é identidade; o formulário da barra não a manda (o merge do
+    // updateMail a preserva), então só muda pela tela de e-mail — a conferência fica para quem um dia mandar
+    identity = next.displayName !== previous.displayName || next.signature !== previous.signature || (account.mail || {}).sig !== previous.sig;
   }
   let secret = null;
   if (input.password || input.smtpPassword) {
@@ -1382,6 +1430,69 @@ async function runSmoke(dir) {
   info.shotErrors = shotErrors;
   fs.writeFileSync(path.join(dir, 'smoke.json'), JSON.stringify(info, null, 2));
   console.log('[smoke]', JSON.stringify(info, null, 2));
+}
+
+/** Grava já o que está esperando (o palette.json do debounce, as sugestões e o "usado agora" dos modelos). */
+function flushPending() {
+  try {
+    if (store) store.flush();
+  } catch {}
+  try {
+    if (mail) {
+      mail.contacts.flush();
+      mail.templates.flush();
+    }
+  } catch {}
+}
+
+/**
+ * Quantos e-mails agendados saem nas próximas 24 h (ou já deviam ter saído), para o aviso ao sair — 0 quando o aviso não
+ * vale: smoke, instalação de atualização, sistema desligando, sem janela, "Não perguntar de novo".
+ */
+function scheduledQuitCount() {
+  return quitWarnCount({
+    smoke: !!SMOKE_DIR,
+    installing: installingUpdate,
+    shutdown: systemShutdown || sigterm,
+    sessionEndingAt,
+    setting: (store.get('settings') || {}).mailScheduleQuitWarn,
+    hasWindow: !!(mail && win && !win.isDestroyed()),
+    due: () => mail.scheduledDue(24 * 60 * 60 * 1000),
+  });
+}
+
+async function askQuitScheduled(n) {
+  if (quitWarnOpen || !win || win.isDestroyed()) return;
+  quitWarnOpen = true;
+  quitting = false; // Cancelar: o app continua como estava (fechar a janela volta a esconder)
+  // A pergunta é presa à janela (no macOS, uma folha): ela precisa estar à vista, mesmo saindo pela bandeja ou pelo Dock
+  showWindow();
+  let answer = { response: 1, checkboxChecked: false };
+  try {
+    answer = await dialog.showMessageBox(win, {
+      type: 'warning',
+      buttons: ['Sair mesmo assim', 'Cancelar'],
+      defaultId: 1,
+      cancelId: 1,
+      title: 'E-mails agendados',
+      message: n === 1 ? '1 e-mail agendado ainda não saiu' : `${n} e-mails agendados ainda não saíram`,
+      detail: 'Com o Palette fechado eles não saem; saem quando você abrir de novo.',
+      checkboxLabel: 'Não perguntar de novo',
+      checkboxChecked: false,
+    });
+  } catch {
+    answer = { response: 1, checkboxChecked: false };
+  } finally {
+    quitWarnOpen = false;
+  }
+  logCall(`e-mail agendados ao sair n=${n} resposta=${answer.response === 0 ? 'sair' : 'cancelar'}${answer.checkboxChecked ? ' (não perguntar de novo)' : ''}`);
+  if (answer.checkboxChecked) applySetting('mailScheduleQuitWarn', false);
+  if (quitWarnPassed) return; // um segundo pedido de saída já passou enquanto a pergunta estava na tela
+  if (answer.response === 0) {
+    quitWarnPassed = true;
+    quitting = true;
+    app.quit();
+  } else quitting = false;
 }
 
 /** Smoke do e-mail (src/main/smoke-mail.js): erros viram result.erro; no fim o motor fecha as conexões. */
@@ -2125,9 +2236,11 @@ async function promptRestart() {
 function installUpdate() {
   if (!autoUpdater || updateState.status !== 'downloaded') return;
   quitting = true;
+  installingUpdate = true; // sem o aviso dos agendados: eles saem quando o Palette novo abrir
   // Se o app continuar aberto, a instalação não aconteceu (senha cancelada, pkexec ausente, AppImage sem permissão…)
   const guard = setTimeout(() => {
     quitting = false;
+    installingUpdate = false;
     logUpdate('instalação não concluiu em 10 s');
     setUpdateState({ status: 'error', message: 'a instalação não foi concluída (senha cancelada ou sistema sem suporte); baixe o instalador' });
   }, 10000);
@@ -2137,6 +2250,7 @@ function installUpdate() {
     clearTimeout(guard);
     logUpdate('quitAndInstall falhou:', e.message);
     quitting = false;
+    installingUpdate = false;
     setUpdateState({ status: 'error', message: e.message });
   }
 }
@@ -2161,7 +2275,18 @@ function main() {
     event.preventDefault();
     handleProtocolUrl(url);
   });
-  app.on('before-quit', () => {
+  app.on('before-quit', (event) => {
+    // E-mails agendados que saem nas próximas 24 h: pergunta antes (antes da saída do e-mail, que fecha as conexões)
+    if (quitWarnOpen) {
+      quitWarnPassed = true; // pediu para sair de novo com a pergunta na tela: sai
+    } else if (!quitWarnPassed) {
+      const n = scheduledQuitCount();
+      if (n) {
+        event.preventDefault();
+        askQuitScheduled(n);
+        return;
+      }
+    }
     quitting = true;
   });
   app.on('will-quit', (event) => {
@@ -2199,6 +2324,17 @@ function main() {
   });
 
   app.whenReady().then(async () => {
+    // SIGTERM (Linux: sair da sessão sem desligar, kill; macOS: kill): sai sem o aviso dos agendados, como no
+    // desligamento. Registrado depois do ready: antes, o tratador do Electron (que só chama o quit) ficaria por cima
+    if (process.platform !== 'win32') {
+      process.on('SIGTERM', () => {
+        // Só o aviso dos agendados fica de fora (como no desligamento); o LOGOUT do e-mail (até 2,5 s) continua, como na
+        // 1.5.1 — quem desliga de verdade manda o 'shutdown' do powerMonitor, que marca systemShutdown
+        sigterm = true;
+        logCall('sistema: SIGTERM');
+        app.quit();
+      });
+    }
     applyTheme();
     app.setAboutPanelOptions({
       applicationName: APP_NAME,

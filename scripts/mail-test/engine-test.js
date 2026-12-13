@@ -5,6 +5,7 @@
 //   PALETTE_SMOKE_MAIL=host:imaps:imap:smtps:submission   padrão 127.0.0.1:1993:1143:1465:1587 (docker run -p do README)
 //   MAIL_CONTAINER=palette-mail   contêiner para o docker exec (reset antes e depois, impressão do certificado, outbox)
 //   MAIL_NO_RESET=1               não volta as caixas ao estado semeado (as contagens viram só aviso)
+//   PALETTE_MAIL_NO_THREADID=1    a conversa ignora o id do servidor (THREADID/X-GM-THRID) e vai pelos cabeçalhos
 // A caixa da ana só é LIDA (fixtures, lista, busca, abrir sem marcar lida); tudo que escreve (envio, marcações, mover,
 // apagar) acontece na caixa do bruno com mensagens que o próprio teste mandou, e no fim o teste apaga o que criou ali.
 // Assim dá para rodar com MAIL_NO_RESET=1 sem estragar o estado semeado de quem usa o mesmo contêiner.
@@ -571,6 +572,45 @@ async function main() {
   found = value(await call('search', { account: A, folder: 'INBOX', query: 'Mensagem 042 para testar', body: true })) || { messages: [] };
   strict('search no corpo (body: true)', found.messages.length === 1, found.messages.length);
 
+  // 8b. Base da 1.6.0 num servidor de verdade (só leitura na caixa da ana): campos do resumo, canTag, filtros num
+  // SEARCH só (texto E contato com o OU aninhado, não lidas, anexo, etiqueta, período) e a busca paginada
+  console.log('== base da 1.6.0 (resumo, filtros, busca paginada)');
+  const byMid = new Map(all.map((m) => [m.messageId, m]));
+  check('resumo: Message-ID das fixtures', MANIFEST.fixtures.every((f) => byMid.has(f.messageId)), MANIFEST.fixtures.map((f) => [f.key, byMid.has(f.messageId)]));
+  const trk = byMid.get(fixture('tracking').messageId);
+  check('resumo: subjectKey, reply, draft, keywords, references', !!trk && typeof trk.subjectKey === 'string' && trk.subjectKey.length > 0 && trk.reply === false && trk.draft === false && Array.isArray(trk.keywords) && Array.isArray(trk.references), trk && { subjectKey: trk.subjectKey, reply: trk.reply, references: trk.references });
+  check('canTag = true no Dovecot (PERMANENTFLAGS com \\*)', p1.canTag === true, p1.canTag);
+  const searchAll = async (params, max = 10) => {
+    const seen = [];
+    let cursor = null;
+    let first = null;
+    for (let i = 0; i < max; i++) {
+      const r = await call('search', { account: A, folder: 'INBOX', limit: 50, cursor, ...params });
+      if (!r.ok) return { erro: describe(r), seen };
+      if (!first) first = r.value;
+      seen.push(...r.value.messages);
+      cursor = r.value.nextCursor;
+      if (!cursor) return { seen, first, pages: i + 1 };
+    }
+    return { seen, first, pages: max, semFim: true };
+  };
+  // Com contato o motor confere o endereço inteiro de cada candidata (o SEARCH é "contém"): total = null (só se sabe
+  // examinando) e a página acaba sem cursor
+  res = await call('search', { account: A, folder: 'INBOX', query: 'enchimento', filters: { contact: 'remetente007@exemplo.com.br' } });
+  strict('texto E contato num SEARCH só (o OU aninhado no Dovecot): só a 007, sem total nem cursor', value(res) && value(res).messages.length === 1 && /enchimento 007$/.test(value(res).messages[0].subject) && value(res).total === null && value(res).nextCursor === null, value(res) ? { assuntos: value(res).messages.map((m) => m.subject).slice(0, 3), total: value(res).total, next: value(res).nextCursor } : describe(res));
+  res = await call('search', { account: A, folder: 'INBOX', query: 'enchimento', filters: { unseen: true } });
+  const unseenFill = MANIFEST.fillers.count / MANIFEST.fillers.unseenEvery;
+  strict(`texto + não lidas = ${unseenFill}`, value(res) && value(res).total === unseenFill && value(res).messages.every((m) => !m.seen), value(res) ? value(res).total : describe(res));
+  const pagedSearch = await searchAll({ query: 'enchimento' });
+  const pagedUids = pagedSearch.seen.map((m) => m.uid);
+  strict(`busca paginada: ${MANIFEST.fillers.count} em páginas de 50, sem repetir, total só na 1ª`, !pagedSearch.erro && !pagedSearch.semFim && pagedUids.length === MANIFEST.fillers.count && new Set(pagedUids).size === pagedUids.length && pagedSearch.first.total === MANIFEST.fillers.count && pagedSearch.pages === Math.ceil(MANIFEST.fillers.count / 50), { erro: pagedSearch.erro, n: pagedUids.length, pages: pagedSearch.pages });
+  const withAttach = await searchAll({ filters: { attachments: true } });
+  check('"com anexo": acha a fixture de anexos, nenhum enchimento, todas com anexo', !withAttach.erro && withAttach.seen.some((m) => m.uid === uidOf.attachments) && withAttach.seen.every((m) => m.hasAttachments) && !withAttach.seen.some((m) => /enchimento/.test(m.subject)), { erro: withAttach.erro, n: withAttach.seen.length });
+  res = await call('search', { account: A, folder: 'INBOX', filters: { keyword: 'palette_trabalho' } });
+  check('etiqueta (KEYWORD) aceita pelo Dovecot', res.ok && value(res).total === 0, describe(res));
+  res = await call('search', { account: A, folder: 'INBOX', query: 'enchimento', filters: { since: '2000-01-01' } });
+  strict('período (SINCE) aceito', value(res) && value(res).total === MANIFEST.fillers.count, value(res) ? value(res).total : describe(res));
+
   // 9. Salvar anexo
   const target = path.join(SCRATCH, 'relatorio.pdf');
   res = await call('saveAttachment', { account: A, folder: 'INBOX', uid: uidOf.attachments, id: byName['relatorio.pdf'] && byName['relatorio.pdf'].id, path: target });
@@ -692,6 +732,12 @@ async function main() {
     const replyFull = reply ? value(await call('open', { account: W, folder: 'INBOX', uid: reply.uid, markSeen: false })) || {} : {};
     check('resposta com In-Reply-To', replyFull.inReplyTo === received.messageId, replyFull.inReplyTo);
   }
+  // References longas (dobradas em várias linhas no cabeçalho): o resumo traz a raiz e as 9 mais novas
+  const refsSubject = `${TAG} referências`;
+  const refs = Array.from({ length: 30 }, (_, i) => `<ref${i}.${crypto.randomUUID()}@palette.test>`);
+  res = await call('send', { account: W, message: outgoing({ subject: refsSubject, text: 'Conversa longa.\n', inReplyTo: refs[29], references: refs }) }, 180000);
+  const refsMsg = res.ok ? await findUid(W, 'INBOX', refsSubject) : null;
+  check('References dobradas: o resumo traz a raiz e as 9 mais novas, na ordem', !!refsMsg && Array.isArray(refsMsg.references) && refsMsg.references.length === 10 && refsMsg.references[0] === refs[0] && refsMsg.references[9] === refs[29] && refsMsg.references[1] === refs[21] && refsMsg.inReplyTo === refs[29], refsMsg ? { n: refsMsg.references.length, inReplyTo: refsMsg.inReplyTo === refs[29] } : describe(res));
   // Cópia da fixture de anexos na caixa do bruno (o encaminhar lê o original da própria conta)
   try {
     await sendDirect(pins.smtp, { envelope: { from: BRUNO, to: [BRUNO] }, raw: fs.readFileSync(path.join(HERE, 'fixtures', fixture('attachments').file)) });
@@ -747,6 +793,265 @@ async function main() {
   if (m2) {
     res = await call('open', { account: W, folder: 'INBOX', uid: m2.uid, markSeen: false });
     check('abrir mensagem que saiu da pasta: not-found', errCode(res) === 'not-found', describe(res));
+  }
+
+  // 13b. Gerenciar pastas (1.6.0), na caixa do bruno: criar (acento e "&" pelo mUTF-7) e subpasta, recusas, renomear com
+  // filha, mover para o topo e de volta (com a filha aberta na conexão), mover mensagem, marcar tudo como lida e apagar
+  // com o plano. As pastas levam a marca desta rodada; a limpeza apaga o que sobrar
+  console.log('== gerenciar pastas');
+  const FA = `${TAG} Projetos Ação & Cia`;
+  const FB = `${TAG} Renomeada`;
+  const pathsOf = async () => (value(await call('folders', { account: W })) || []).map((f) => f.path);
+  res = await call('createFolder', { account: W, name: FA, parent: null });
+  check('createFolder com acento e "&" (UTF-7 modificado)', value(res) && value(res).path === FA, describe(res));
+  let fl = value(await call('folders', { account: W })) || [];
+  const made = fl.find((f) => f.path === FA);
+  check('a pasta aparece com o nome certo, abre e está assinada', !!made && made.name === FA && !made.noselect && made.subscribed === true, made);
+  res = await call('createFolder', { account: W, name: '2027', parent: FA });
+  check('subpasta dentro dela (com o delimitador do servidor)', value(res) && value(res).path === `${FA}/2027`, describe(res));
+  const refusals = [];
+  for (const [name, parent, code] of [
+    [FA.toUpperCase(), null, 'invalid'],
+    ['a/b', null, 'invalid'],
+    ['INBOX', null, 'invalid'],
+    ['x'.repeat(101), null, 'invalid'],
+    ['abc‮fdp.exe', null, 'invalid'],
+    ['Nova', PB.sent, 'invalid'],
+    ['Nova', `${TAG} não existe`, 'not-found'],
+  ]) {
+    const r = await call('createFolder', { account: W, name, parent });
+    refusals.push({ name: name.slice(0, 20), code: errCode(r), ok: errCode(r) === code });
+  }
+  check('recusas: repetida com outra caixa, separador, INBOX, 101 caracteres, RLO, pai Enviados, pai inexistente', refusals.every((r) => r.ok), refusals);
+  check('nenhuma pasta das recusas foi criada', !(await pathsOf()).some((x) => /^(a|nova)$/i.test(x) || x.startsWith('x'.repeat(50)) || x === FA.toUpperCase()));
+  res = await call('renameFolder', { account: W, folder: FA, name: FB });
+  check('renameFolder com filha: a filha vai junto', value(res) && value(res).path === FB && value(res).moved.length === 2 && (await pathsOf()).includes(`${FB}/2027`), describe(res));
+  res = await call('renameFolder', { account: W, folder: FB, name: 'X', parent: `${FB}/2027` });
+  check('renomear para dentro de si mesma: invalid', errCode(res) === 'invalid', describe(res));
+  res = await call('list', { account: W, folder: `${FB}/2027`, limit: 10 });
+  check('lista da subpasta (fica selecionada na conexão de trabalho)', res.ok, describe(res));
+  res = await call('renameFolder', { account: W, folder: `${FB}/2027`, name: `${TAG} 2028`, parent: null });
+  check('a subpasta aberta vai para o topo com outro nome', value(res) && value(res).path === `${TAG} 2028`, describe(res));
+  res = await call('renameFolder', { account: W, folder: `${TAG} 2028`, name: '2027', parent: FB });
+  check('e volta para dentro', value(res) && value(res).path === `${FB}/2027`, describe(res));
+  const moving = await findUid(W, 'Clientes/2026', lateSubject, 5000);
+  res = moving ? await call('move', { account: W, folder: 'Clientes/2026', uids: [moving.uid], to: { folder: `${FB}/2027` } }) : { ok: false, error: { code: 'sem-mensagem' } };
+  check('move para a subpasta ({ folder })', value(res) && value(res).to === `${FB}/2027`, describe(res));
+  const inSub = await findUid(W, `${FB}/2027`, lateSubject, 5000);
+  if (inSub) await call('setFlags', { account: W, folder: `${FB}/2027`, uids: [inSub.uid], add: [], remove: ['\\Seen'] });
+  res = await call('markFolderRead', { account: W, folder: `${FB}/2027` });
+  fl = value(await call('folders', { account: W })) || [];
+  const subNow = fl.find((f) => f.path === `${FB}/2027`);
+  check('markFolderRead: count 1 e a pasta sem não lidas', value(res) && value(res).count === 1 && !!subNow && subNow.unseen === 0, { res: describe(res), unseen: subNow && subNow.unseen });
+  res = await call('deleteFolder', { account: W, folder: FB, dryRun: true });
+  check('deleteFolder (plano): trash, 1 mensagem, 1 subpasta', value(res) && value(res).mode === 'trash' && value(res).messages === 1 && value(res).subfolders === 1, describe(res));
+  res = await call('deleteFolder', { account: W, folder: FB, expect: 0, mode: 'trash' });
+  check('expect 0 com 1 mensagem: canceled e nada sai', errCode(res) === 'canceled' && (await pathsOf()).includes(`${FB}/2027`), describe(res));
+  res = await call('deleteFolder', { account: W, folder: FB, expect: 1, mode: 'trash' });
+  const afterDelete = await pathsOf();
+  check('deleteFolder: as duas pastas saem e a mensagem vai para a Lixeira', value(res) && value(res).messages === 1 && !afterDelete.some((x) => x.startsWith(TAG)) && !!(await findUid(W, PB.trash, lateSubject, 5000)), describe(res));
+
+  // 13c. Filtros, etiquetas, sugestões e conversas (1.6.0), na caixa do bruno, com mensagens desta rodada: conversa pelos
+  // cabeçalhos (sem a forjada, sem mexer no \Seen; PALETTE_MAIL_NO_THREADID=1 força esse caminho num servidor com
+  // THREADID), etiqueta (setTags, filtro, E não lidas, MOVE leva junto), contato pelo endereço exato (o SEARCH do
+  // servidor é "contém") e a semeadura das sugestões. Os destinatários de fora vão só para o /srv/outbox
+  console.log('== filtros, etiquetas, sugestões e conversas (1.6.0)');
+  const CT = crypto.randomBytes(3).toString('hex');
+  const convSubject = `${TAG} conversa`;
+  const cids = [1, 2, 3, 4, 5].map((i) => `<conv${i}-${CT}@palette.test>`);
+  const outsider = `mariana-${CT}@exemplo.net`;
+  const convSends = [
+    outgoing({ subject: convSubject, text: 'Primeira mensagem da conversa.', messageId: cids[0], to: [{ name: 'Bruno Teste', address: BRUNO }, { name: 'Mariana', address: outsider }] }),
+    outgoing({ subject: `Re: ${convSubject}`, text: 'Segunda.\n\nEm ontem, Bruno escreveu:\n> Primeira mensagem da conversa.', messageId: cids[1], inReplyTo: cids[0], references: [cids[0]] }),
+    outgoing({ subject: `RES: ${convSubject}`, text: 'Terceira.', messageId: cids[2], inReplyTo: cids[1], references: [cids[0], cids[1]] }),
+    outgoing({ subject: `${TAG} outro assunto`, text: 'Forjada: References da 1ª com outro assunto.', messageId: cids[3], references: [cids[0]] }),
+    outgoing({ subject: `Re: ${convSubject}`, text: 'Quarta: só In-Reply-To da segunda.', messageId: cids[4], inReplyTo: cids[1], references: [] }),
+  ];
+  let convSent = 0;
+  for (const m of convSends) if ((await call('send', { account: W, message: m }, 180000)).ok) convSent++;
+  let convInbox = [];
+  for (let i = 0; i < 40 && convInbox.length < 5; i++) {
+    const l = await call('list', { account: W, folder: 'INBOX', limit: 50 });
+    convInbox = l.ok ? l.value.messages.filter((m) => cids.includes(m.messageId)) : [];
+    if (convInbox.length < 5) await delay(500);
+  }
+  check('as 5 da conversa chegaram na Entrada do bruno', convSent === 5 && convInbox.length === 5, { convSent, chegaram: convInbox.length });
+  const cuid = (i) => (convInbox.find((m) => m.messageId === cids[i]) || {}).uid;
+  res = await call('thread', { account: W, folder: 'INBOX', uids: [cuid(2)], scope: 'folder' });
+  const convGot = value(res) ? value(res).messages.map((m) => cids.indexOf(m.messageId) + 1).sort() : [];
+  check('thread (pasta): 1, 2, 3 e 5, sem a forjada (4)', JSON.stringify(convGot) === '[1,2,3,5]' && value(res).capped === false, value(res) ? { convGot, method: value(res).method, total: value(res).total } : describe(res));
+  const convSnips = value(res) ? value(res).messages.filter((m) => typeof m.snippet === 'string' && m.snippet) : [];
+  check('thread: trechos sem a citação', convSnips.length >= 4 && convSnips.every((m) => !/escreveu:|^>/m.test(m.snippet)), convSnips.length);
+  const stillNew = ((value(await call('list', { account: W, folder: 'INBOX', limit: 50 })) || {}).messages || []).filter((m) => cids.includes(m.messageId) && !m.seen).length;
+  check('thread não mexe no \\Seen (as 5 continuam não lidas)', stillNew === 5, stillNew);
+  // A pasta par: as cópias em Enviados chegam uns segundos depois de cada envio (uma por vez). Na par sai a cópia do
+  // que já está na pasta (mesmo Message-ID de uma UID dada): com a 3ª como semente, ficam as cópias 1, 2 e 5; com as
+  // quatro da conversa na Entrada (o que a tela manda), não fica nenhuma
+  let sentCopiesConv = 0;
+  for (let i = 0; i < 40 && sentCopiesConv < 5; i++) {
+    sentCopiesConv = (await listAll(W, PB.sent)).filter((m) => cids.includes(m.messageId)).length;
+    if (sentCopiesConv < 5) await delay(500);
+  }
+  res = await call('thread', { account: W, folder: 'INBOX', uids: [cuid(2)], scope: 'related' });
+  const relGot = value(res) ? value(res).messages.map((m) => cids.indexOf(m.messageId) + 1).sort() : [];
+  check('thread (pasta par): Enviados com as cópias da conversa, sem a forjada (4) nem a cópia da semente (3)', sentCopiesConv === 5 && !!value(res) && value(res).folder === PB.sent && JSON.stringify(relGot) === '[1,2,5]', value(res) ? { relGot, copias: sentCopiesConv } : describe(res));
+  res = await call('thread', { account: W, folder: 'INBOX', uids: [0, 1, 2, 4].map(cuid), scope: 'related' });
+  check('thread (pasta par) com a conversa inteira da Entrada: nenhuma cópia', sentCopiesConv === 5 && !!value(res) && value(res).folder === PB.sent && value(res).messages.length === 0, value(res) ? { n: value(res).messages.length, copias: sentCopiesConv } : describe(res));
+  // Contato: o servidor acha "ana-…@exemplo.net" dentro de "mariana-…"; o motor confere o endereço inteiro
+  res = await call('search', { account: W, folder: PB.sent, filters: { contact: outsider.slice(3) } });
+  check('contato pelo endereço exato: um pedaço do endereço (o SEARCH acharia) não traz nada', !!value(res) && value(res).messages.length === 0, value(res) ? value(res).messages.length : describe(res));
+  res = await call('search', { account: W, folder: PB.sent, filters: { contact: outsider } });
+  check('contato com o endereço inteiro: a 1ª da conversa em Enviados', !!value(res) && value(res).messages.length === 1 && value(res).messages[0].messageId === cids[0], value(res) ? value(res).messages.length : describe(res));
+  // Etiqueta: põe, filtra (também com não lidas), o MOVE leva junto, tira
+  const kwT = `palette_m${CT}`;
+  res = await call('setTags', { account: W, folder: 'INBOX', uids: [cuid(0)], add: [kwT], remove: [] });
+  check('setTags põe a palavra-chave', res.ok, describe(res));
+  res = await call('search', { account: W, folder: 'INBOX', filters: { keyword: kwT, unseen: true } });
+  check('filtro de etiqueta E não lidas: só a marcada, com a palavra-chave no resumo', !!value(res) && value(res).messages.length === 1 && value(res).messages[0].messageId === cids[0] && value(res).messages[0].keywords.includes(kwT), value(res) ? value(res).messages.length : describe(res));
+  res = await call('move', { account: W, folder: 'INBOX', uids: [cuid(0)], to: 'archive' });
+  const archTag = await call('search', { account: W, folder: PB.archive, filters: { keyword: kwT } });
+  check('mover para o Arquivo leva a etiqueta junto', res.ok && !!value(archTag) && value(archTag).messages.length === 1, { move: describe(res), arquivo: value(archTag) ? value(archTag).messages.length : describe(archTag) });
+  if (value(archTag) && value(archTag).messages[0]) {
+    res = await call('setTags', { account: W, folder: PB.archive, uids: [value(archTag).messages[0].uid], add: [], remove: [kwT] });
+    const gone = await call('search', { account: W, folder: PB.archive, filters: { keyword: kwT } });
+    check('setTags tira a palavra-chave', res.ok && !!value(gone) && value(gone).messages.length === 0, describe(res));
+  }
+  // Sugestões: a semeadura lê os destinatários de Enviados (o próprio fica de fora)
+  res = await call('contactsSeed', { account: W }, 60000);
+  const seedAddrs = value(res) ? value(res).map((x) => x.address) : [];
+  check('contactsSeed: o destinatário de fora entra, o próprio bruno não', seedAddrs.includes(outsider) && !seedAddrs.includes(BRUNO), value(res) ? { n: seedAddrs.length } : describe(res));
+
+  // 13c. Assinatura com imagem e HTML importado (1.6.0): o main põe message.signature (aqui, montada pelo teste)
+  console.log('== assinatura com imagem e HTML importado (1.6.0)');
+  {
+    const SIGMOD = require(path.join(ROOT, 'src', 'mail', 'signature.js'));
+    const { crc32 } = require(path.join(ROOT, 'src', 'mail', 'sigimage.js'));
+    const zlib = require('node:zlib');
+    const png = (w, h, rgb) => {
+      const chunk = (type, data) => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length);
+        const td = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+        const crc = Buffer.alloc(4);
+        crc.writeUInt32BE(crc32(td, 0, td.length));
+        return Buffer.concat([len, td, crc]);
+      };
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0);
+      ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 2;
+      const row = Buffer.concat([Buffer.from([0]), Buffer.concat(Array.from({ length: w }, () => Buffer.from(rgb)))]);
+      return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(Buffer.concat(Array.from({ length: h }, () => row)))), chunk('IEND', Buffer.alloc(0))]);
+    };
+    const SB = '-- \nBruno Teste\nComercial';
+    const logo = png(240, 80, [0, 201, 177]);
+    const imgSig = { kind: 'image', block: SB, text: 'Bruno Teste\nComercial', alt: 'Logo', width: 120, height: 40, link: 'https://www.exemplo.com.br/', html: null, images: [{ n: 1, contentType: 'image/png', data: logo }] };
+    const openBy = async (subject) => {
+      const hit = await findUid(W, 'INBOX', subject, 20000);
+      return hit ? { hit, full: value(await call('open', { account: W, folder: 'INBOX', uid: hit.uid, markSeen: false })) || {} } : { hit: null, full: {} };
+    };
+    const sigSubject = `${TAG} assinatura imagem`;
+    res = await call('send', { account: W, message: outgoing({ subject: sigSubject, text: `Olá.\n\n${SB}`, signature: imgSig }) }, 180000);
+    check('envio com a imagem da assinatura: placed', res.ok && value(res).signature === 'placed', value(res) || describe(res));
+    let got = await openBy(sigSubject);
+    const inl = (got.full.attachments || []).filter((a) => a.inline);
+    check('recebida: imagem inline (data:) dentro de .palette-signature, link e alt; nenhum chip; o bloco no texto', /<div class="palette-signature">/.test(got.full.html || '') && /<a href="https:\/\/www\.exemplo\.com\.br\/"><img src="data:image\/png;base64,[^"]+" alt="Logo" width="120" height="40"/.test(got.full.html || '') && inl.length === 1 && (got.full.attachments || []).length === 1 && (got.full.text || '').includes(SB), { inline: inl.length, all: (got.full.attachments || []).length });
+    check('na lista: sem clipe (a imagem embutida não é anexo)', !!got.hit && got.hit.hasAttachments === false, got.hit && got.hit.hasAttachments);
+    // HTML importado com 3 imagens (o que o main guarda: limpo, com cid:sig-N)
+    const cleaned = SIGMOD.clean('<table><tr><td><img src="logo.png" width="60" alt="A"></td><td><b>Bruno Teste</b><br>Comercial<br><img src="selo.png" alt="B"> <img src="icone.png" alt="C"></td></tr></table><script>x()</script>', { mode: 'import' });
+    const htmlSig = { kind: 'html', block: '-- \nBruno Teste\nComercial', text: 'Bruno Teste\nComercial', alt: '', html: cleaned.html, images: [{ n: 1, contentType: 'image/png', data: png(60, 30, [255, 0, 0]) }, { n: 2, contentType: 'image/png', data: png(20, 20, [0, 255, 0]) }, { n: 3, contentType: 'image/png', data: png(16, 16, [0, 0, 255]) }] };
+    const htmlSubject = `${TAG} assinatura html`;
+    res = await call('send', { account: W, message: outgoing({ subject: htmlSubject, text: `Segue.\n\n${htmlSig.block}`, signature: htmlSig }) }, 180000);
+    check('envio com o HTML de 3 imagens: placed', res.ok && value(res).signature === 'placed', value(res) || describe(res));
+    got = await openBy(htmlSubject);
+    check('recebida: 3 imagens inline (data:) e a tabela, sem script; nenhum chip', (((got.full.html || '').match(/src="data:image\/png;base64,/g) || []).length === 3) && /<table/.test(got.full.html || '') && !/<script/i.test(got.full.html || '') && (got.full.attachments || []).length === 3 && got.full.attachments.every((a) => a.inline), (got.full.attachments || []).map((a) => [a.filename, a.inline]));
+    // Bloco editado no texto: vai só o texto
+    const editSubject = `${TAG} assinatura editada`;
+    res = await call('send', { account: W, message: outgoing({ subject: editSubject, text: 'Olá.\n\n-- \nBruno Teste\nVendas', signature: imgSig }) }, 180000);
+    got = await openBy(editSubject);
+    check('bloco editado: missing; recebida sem imagem nem parte related', res.ok && value(res).signature === 'missing' && !/palette-signature|data:image/.test(got.full.html || '') && !(got.full.attachments || []).length && (got.full.text || '').includes('Vendas'), value(res) || describe(res));
+    // Resposta: a assinatura acima da citação (a citada, com "> -- ", não conta)
+    const replySubject = `Re: ${TAG} assinatura resposta`;
+    const replyText = `Combinado.\n\n${SB}\n\nEm 9 de dez. de 2026, Ana Teste <${ANA}> escreveu:\n> Pode ser amanhã?\n> -- \n> Ana Teste`;
+    res = await call('send', { account: W, message: outgoing({ subject: replySubject, text: replyText, signature: imgSig }) }, 180000);
+    got = await openBy(replySubject);
+    const h = got.full.html || '';
+    check('resposta: placed, "Combinado" < assinatura < "escreveu:" < citação', res.ok && value(res).signature === 'placed' && h.indexOf('Combinado') < h.indexOf('palette-signature') && h.indexOf('palette-signature') < h.indexOf('escreveu:') && h.indexOf('escreveu:') < h.indexOf('<blockquote'), { placed: value(res) && value(res).signature });
+    // Assinatura grande demais: o e-mail sai com o texto
+    const bigSubject = `${TAG} assinatura grande`;
+    const bigSig = { ...imgSig, images: [{ n: 1, contentType: 'image/png', data: Buffer.concat([logo, Buffer.alloc(1024 * 1024)]) }] };
+    res = await call('send', { account: W, message: outgoing({ subject: bigSubject, text: `Olá.\n\n${SB}`, signature: bigSig }) }, 180000);
+    got = await openBy(bigSubject);
+    check('imagem grande demais: skipped e o e-mail chega com o texto (sem imagem)', res.ok && value(res).signature === 'skipped' && !!got.hit && !/data:image/.test(got.full.html || '') && (got.full.text || '').includes(SB), value(res) || describe(res));
+    // Limpeza pelo motor (o que o main pede ao importar)
+    res = await call('signatureClean', { html: '<p onclick="x()">Oi</p><img src="assinatura_files/a.png"><script>1</script>', deadline: Date.now() + 10000 });
+    check('signatureClean: limpo, 1 imagem (cid:sig-1), script e clique contados', res.ok && /^<p>Oi<\/p><img src="cid:sig-1">$/.test(value(res).html) && value(res).refs.length === 1 && value(res).removed.scripts === 1 && value(res).removed.handlers === 1, value(res) || describe(res));
+    res = await call('signaturePreview', { signature: imgSig });
+    check('signaturePreview: o fragmento com data:', res.ok && /<img src="data:image\/png;base64,/.test(value(res).html), describe(res));
+  }
+
+  // Enviar mais tarde (1.6.0): o que o main pede ao motor para um agendado (findSent e stageForward; só o main chama)
+  console.log('== enviar mais tarde (1.6.0)');
+  {
+    // Outra conta no motor com o mesmo usuário: sem o "vi o servidor aceitar" da que enviou, o findSent vai a Enviados
+    const W2 = 'conta-bruno-agendador';
+    check('configure (bruno, 2ª conta no motor)', value(await call('configure', { account: W2, config: cfgW, secret: { password: pwBruno } })) === true);
+    mark = events.length;
+    await call('start', { account: W2 });
+    check('estado online (2ª conta)', !!(await waitEvent(stateEvent(W2, ['online']), 30000, mark)), statesSince(W2, mark));
+    res = await call('findSent', { account: W, messageId: sent.messageId, deadline: Date.now() + 30000 }, 40000);
+    check('findSent na conta que enviou: true (o motor viu o servidor aceitar)', res.ok && value(res).found === true, value(res) || describe(res));
+    res = await call('findSent', { account: W2, messageId: sent.messageId, deadline: Date.now() + 30000 }, 40000);
+    check('findSent noutra conta: true pela cópia em Enviados', res.ok && value(res).found === true, value(res) || describe(res));
+    const ghost = `<${crypto.randomUUID()}@palette.test>`;
+    let t0 = Date.now();
+    res = await call('findSent', { account: W2, messageId: ghost, deadline: Date.now() + 30000 }, 40000);
+    check('findSent de um Message-ID que nunca saiu: false, numa busca só (o servidor não grava a cópia sozinho)', res.ok && value(res).found === false && value(res).sentSaved !== true && Date.now() - t0 < 10000, { v: value(res) || describe(res), ms: Date.now() - t0 });
+    res = await call('findSent', { account: W2, messageId: 'sem-colchetes', deadline: Date.now() + 30000 });
+    check('findSent com Message-ID inválido: invalid', errCode(res) === 'invalid', describe(res));
+    // stageForward: os anexos do original (o inline fica de fora) na pasta do agendado, a partir da posição pedida
+    const stage = path.join(SCRATCH, 'agendado');
+    fs.mkdirSync(stage, { mode: 0o700 });
+    fs.writeFileSync(path.join(stage, 'a1'), 'anexo escolhido na hora de agendar\n');
+    const want = fixture('attachments').attachments;
+    const stageReq = (extra = {}) => ({ account: W, folder: 'INBOX', uid: original ? original.uid : 1, dir: stage, first: 2, maxBytes: 25 * 1024 * 1024, deadline: Date.now() + 60000, ...extra });
+    res = original ? await call('stageForward', stageReq(), 70000) : { ok: false, error: { code: 'sem-original' } };
+    const staged = (value(res) || {}).files || [];
+    const modeOf = (f) => fs.statSync(path.join(stage, f)).mode & 0o777;
+    check('stageForward: os 2 anexos do original (sem o inline) em a2 e a3, 0600, com nome, tipo e tamanho; o a1 fica', res.ok && staged.length === want.length && staged.map((f) => f.file).sort().join() === 'a2,a3' && want.every((a) => staged.some((f) => f.filename === a.filename && f.contentType === a.contentType && f.size === a.size && fs.statSync(path.join(stage, f.file)).size === a.size && modeOf(f.file) === 0o600)) && fs.readFileSync(path.join(stage, 'a1'), 'utf8').startsWith('anexo escolhido'), staged.length ? staged : describe(res));
+    const sizesBefore = staged.map((f) => fs.statSync(path.join(stage, f.file)).size).join();
+    res = original ? await call('stageForward', stageReq(), 70000) : { ok: false };
+    check('stageForward não sobrescreve (a2 já existe: erro, os arquivos ficam como estavam)', !res.ok && staged.map((f) => fs.statSync(path.join(stage, f.file)).size).join() === sizesBefore && fs.readdirSync(stage).sort().join() === 'a1,a2,a3', describe(res));
+    res = original ? await call('stageForward', stageReq({ first: 4, maxBytes: 100 }), 70000) : { ok: false };
+    check('stageForward com os anexos acima do que cabe: too-large, nada gravado', errCode(res) === 'too-large' && fs.readdirSync(stage).sort().join() === 'a1,a2,a3', describe(res));
+    res = await call('stageForward', stageReq({ uid: 999999, first: 4 }), 70000);
+    check('stageForward de uma UID que não existe (original apagado): not-found', errCode(res) === 'not-found', describe(res));
+    res = await call('stageForward', stageReq({ dir: 'relativo', first: 4 }), 70000);
+    check('stageForward com pasta que não é caminho absoluto: invalid', errCode(res) === 'invalid', describe(res));
+    // O envio do agendado: os arquivos da pasta (com o tipo guardado), sem encaminhar de novo, com o Message-ID do agendado
+    const schedSubject = `${TAG} agendado encaminhado`;
+    const schedId = `<${crypto.randomUUID()}@palette.test>`;
+    const files = [{ path: path.join(stage, 'a1'), filename: 'escolhido.txt' }, ...staged.map((f) => ({ path: path.join(stage, f.file), filename: f.filename, contentType: f.contentType }))];
+    res = await call('send', { account: W, message: outgoing({ subject: schedSubject, text: 'Encaminhado mais tarde.\n', messageId: schedId, attachments: files }) }, 180000);
+    check('envio do agendado com os anexos copiados', res.ok && value(res).messageId === schedId, value(res) || describe(res));
+    const got = await findUid(W, 'INBOX', schedSubject, 20000);
+    const full = got ? value(await call('open', { account: W, folder: 'INBOX', uid: got.uid, markSeen: false })) || {} : {};
+    const names = (full.attachments || []).filter((a) => !a.inline).map((a) => `${a.filename}:${a.size}:${a.contentType}`);
+    check('recebido: os anexos do original com nome, tamanho e tipo, mais o escolhido', want.every((a) => names.includes(`${a.filename}:${a.size}:${a.contentType}`)) && names.some((n) => n.startsWith('escolhido.txt:')) && full.messageId === schedId, names);
+    // a cópia em Enviados é gravada depois de o SMTP aceitar: algumas tentativas
+    for (let i = 0; i < 5; i++) {
+      if (i) await delay(1500);
+      res = await call('findSent', { account: W2, messageId: schedId, deadline: Date.now() + 30000 }, 40000);
+      if (res.ok && value(res).found === true) break;
+    }
+    check('findSent noutra conta acha o envio do agendado em Enviados (a cópia que o motor gravou)', res.ok && value(res).found === true, value(res) || describe(res));
+    // Servidor que grava a cópia sozinho (sentSaved true): a busca repete (2 s + 1,5 s + 1,5 s) antes de dizer que não está
+    await call('configure', { account: W2, config: { ...cfgW, sentSaved: true }, secret: { password: pwBruno } });
+    t0 = Date.now();
+    res = await call('findSent', { account: W2, messageId: `<${crypto.randomUUID()}@palette.test>`, deadline: Date.now() + 40000 }, 50000);
+    check('sentSaved true: não está depois das buscas repetidas (≥ 5 s) e devolve sentSaved', res.ok && value(res).found === false && value(res).sentSaved === true && Date.now() - t0 >= 4500, { v: value(res) || describe(res), ms: Date.now() - t0 });
+    await call('stop', { account: W2 });
   }
 
   // 14. Queda de rede: reconecta e avisa o que chegou enquanto estava fora (catchUp)
@@ -840,7 +1145,7 @@ async function main() {
 
   // 19. Privacidade dos logs: nada de senha, assunto, corpo ou endereço de terceiros
   const logs = events.filter((e) => e.name === 'log').map((e) => String(e.data && e.data.message));
-  const secrets = [USERS[ANA], USERS[BRUNO], 'senha-errada', TAG, subject, catchSubject, BCC_OUT, M1, M2, fixture('latin1').text, 'Relatório', 'remetente0', 'carla@exemplo', 'jose@exemplo', 'golpe.exemplo'];
+  const secrets = [USERS[ANA], USERS[BRUNO], 'senha-errada', TAG, subject, catchSubject, BCC_OUT, M1, M2, fixture('latin1').text, 'Relatório', 'remetente0', 'carla@exemplo', 'jose@exemplo', 'golpe.exemplo', outsider, kwT, convSubject, 'Comercial', 'Combinado', 'assinatura_files', 'selo.png', 'escolhido.txt', 'anexo escolhido na hora', 'agendado encaminhado'];
   const leaks = [...logs, ...printed].filter((line) => secrets.some((s) => line.includes(s)));
   check('logs sem senha nem conteúdo', leaks.length === 0, leaks.slice(0, 3));
   console.log(`motor: ${logs.length} linhas de log, ${printed.length} linhas impressas pelo motor`);
@@ -855,6 +1160,13 @@ async function main() {
     for (const c of created.filter((x) => x.folder === f.path)) if (!uids.includes(c.uid)) uids.push(c.uid);
     if (uids.length && value(await call('deleteForever', { account: W, folder: f.path, uids })) === true) removed += uids.length;
   }
+  // Pastas desta rodada que sobraram (o "gerenciar pastas" parou no meio): saem com o que tiverem
+  for (const f of fW2.filter((x) => x.path.startsWith(TAG) && !x.parent)) {
+    const plan = value(await call('deleteFolder', { account: W, folder: f.path, dryRun: true }));
+    if (plan) await call('deleteFolder', { account: W, folder: f.path, expect: plan.messages, mode: plan.mode });
+  }
+  const leftFolders = ((value(await call('folders', { account: W })) || []).filter((x) => x.path.startsWith(TAG))).length;
+  check('limpeza: nenhuma pasta desta rodada ficou', leftFolders === 0, { pastas: leftFolders });
   let left = 0;
   for (const f of fW2.filter((x) => !x.noselect)) {
     const r = await call('search', { account: W, folder: f.path, query: TAG, limit: 100 });

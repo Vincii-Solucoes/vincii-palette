@@ -32,6 +32,14 @@ ipcRenderer.on('mail:event', (_event, name, data) => {
 
 const text = (value) => (typeof value === 'string' ? value : value == null ? '' : String(value));
 const attachment = (p) => ({ folder: text(p && p.folder), uid: Number(p && p.uid), id: text(p && p.id), filename: text(p && p.filename) });
+// Assinatura (1.6.0): só o tipo, o texto alternativo, a largura, o link e os tokens dos arquivos escolhidos no main
+const sigSpec = (s) => {
+  const out = { kind: text(s && s.kind), alt: text(s && s.alt).slice(0, 1000), link: text(s && s.link).slice(0, 2000) };
+  if (s && Number.isInteger(s.width)) out.width = s.width;
+  if (s && typeof s.imageToken === 'string') out.imageToken = s.imageToken.slice(0, 64);
+  if (s && typeof s.importToken === 'string') out.importToken = s.importToken.slice(0, 64);
+  return out;
+};
 
 contextBridge.exposeInMainWorld('mail', {
   info: () => ipcRenderer.invoke('mail:info'),
@@ -46,7 +54,28 @@ contextBridge.exposeInMainWorld('mail', {
     if (p && typeof p.smtpPassword === 'string' && p.smtpPassword) data.smtpPassword = p.smtpPassword;
     return ipcRenderer.invoke('mail:set-password', data);
   },
-  updateIdentity: (p) => ipcRenderer.invoke('mail:update-identity', { displayName: text(p && p.displayName), signature: text(p && p.signature) }),
+  updateIdentity: (p) =>
+    ipcRenderer.invoke('mail:update-identity', {
+      displayName: text(p && p.displayName),
+      signature: text(p && p.signature),
+      ...(p && p.sig && typeof p.sig === 'object' ? { sig: sigSpec(p.sig) } : {}),
+    }),
+  signaturePickImage: () => ipcRenderer.invoke('mail:signature-pick-image'),
+  signatureImport: () => ipcRenderer.invoke('mail:signature-import'),
+  signatureFetch: (token) => ipcRenderer.invoke('mail:signature-fetch', text(token).slice(0, 64)),
+  // sem rascunho: a prévia da assinatura guardada (faixa do editor); com ele: a do modal, antes de salvar
+  signaturePreview: (p) => ipcRenderer.invoke('mail:signature-preview', p && typeof p === 'object' ? { sig: sigSpec(p.sig), text: text(p.text).slice(0, 4000) } : null),
+  // Etiquetas e sugestões de endereços (1.6.0): campos copiados um a um (a palavra-chave nunca sai da tela)
+  updateTags: (list) =>
+    ipcRenderer.invoke(
+      'mail:update-tags',
+      Array.isArray(list) ? list.slice(0, 50).map((t) => ({ ...(t && typeof t.id === 'string' ? { id: t.id } : {}), name: text(t && t.name), tone: Number(t && t.tone) })) : [],
+    ),
+  contacts: (query, limit) => ipcRenderer.invoke('mail:contacts', { query: text(query).slice(0, 100), limit: Number.isInteger(limit) ? limit : 8 }),
+  forgetContact: (address) => ipcRenderer.invoke('mail:contact-forget', text(address).slice(0, 254)),
+  clearContacts: () => ipcRenderer.invoke('mail:contacts-clear'),
+  // Agrupar conversas (1.6.0): configuração do app; o main grava e avisa todas as telas ('prefs')
+  setConversations: (on) => ipcRenderer.invoke('mail:set-conversations', on === true),
   onEvent: (handler) => {
     if (typeof handler !== 'function') return;
     handlers.push(handler);

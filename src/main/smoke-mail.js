@@ -9,11 +9,12 @@
 // Nada sai da máquina: o rastreador fica em 127.0.0.1:18080, os links do e-mail não chegam ao navegador do sistema
 // (shell.openExternal e shell.openPath ficam trocados por um registro durante o smoke) e o servidor de teste não
 // retransmite nada para fora.
-const { app, shell, BrowserWindow, session } = require('electron');
+const { app, shell, BrowserWindow, session, nativeImage } = require('electron');
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const http = require('node:http');
+const net = require('node:net');
 const path = require('node:path');
 const tls = require('node:tls');
 
@@ -34,6 +35,8 @@ const FIXTURES = {
   folder: { path: 'Clientes/2026', total: 3, subject: /^Mensagem semeada clientes \d\d$/ },
 };
 const TRACKER_PORT = 18080;
+// Proxy do SMTP (etapa "agendado sem conexão"): [início, fim) abaixo das portas efêmeras de macOS, Windows e Linux
+const SMTP_PROXY_PORTS = [24000, 32000];
 const IMAGE_PATHS = new Set(['img', 'srcset', 'picture', 'background', 'css-url', 'css-style-url', 'poster', 'svg-image', 'input-image']);
 // Marcas que a limpeza do HTML tem de tirar do srcdoc (§6) — a CSP seguraria, mas não podem nem chegar lá
 const MUST_STRIP = ['/t/refresh', '/t/stylesheet', '/t/prefetch', '/t/preload', '/t/css-import', '/t/script', '/t/svg-script', '/t/onerror', '/t/iframe', '/t/object', '/t/embed', '/t/form', '/t/srcset', '/t/css-url', '/t/css-style-url', '/t/font'];
@@ -95,6 +98,73 @@ function startTracker() {
       }),
     );
   });
+}
+
+/**
+ * Proxy TCP local para o SMTP do servidor de teste (etapa "agendado sem conexão"): repassa os bytes (o TLS vai de ponta a
+ * ponta: o certificado é o do servidor e a fixação da conta vale). down() fecha a porta (conexão recusada, como um
+ * servidor fora do ar) e up() a abre de novo no mesmo número: a configuração da conta não muda. A porta é escolhida
+ * abaixo das faixas efêmeras (macOS/Windows 49152+, Linux 32768+): enquanto está fechada, nenhuma conexão de saída do
+ * próprio app (o motor fala com 127.0.0.1) pode pegá-la como porta local.
+ */
+async function startSmtpProxy(upHost, upPort) {
+  const sockets = new Set();
+  let accepted = 0;
+  const server = net.createServer((client) => {
+    accepted++;
+    const upstream = net.connect(upPort, upHost);
+    for (const s of [client, upstream]) {
+      sockets.add(s);
+      s.on('close', () => sockets.delete(s));
+      s.on('error', () => {
+        client.destroy();
+        upstream.destroy();
+      });
+    }
+    client.pipe(upstream);
+    upstream.pipe(client);
+  });
+  const listen = (port) =>
+    new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', () => {
+        server.removeListener('error', reject);
+        resolve(server.address().port);
+      });
+    });
+  const close = () =>
+    new Promise((resolve) => {
+      for (const s of sockets) s.destroy();
+      if (!server.listening) return resolve();
+      server.close(() => resolve());
+    });
+  let port = 0;
+  for (let i = 0; i < 40 && !port; i++) {
+    try {
+      port = await listen(SMTP_PROXY_PORTS[0] + crypto.randomInt(SMTP_PROXY_PORTS[1] - SMTP_PROXY_PORTS[0]));
+    } catch (e) {
+      if (e.code !== 'EADDRINUSE' && e.code !== 'EACCES') throw e;
+    }
+  }
+  if (!port) port = await listen(0);
+  // Volta a escutar; ocupada por um instante (outro programa), tenta de novo algumas vezes
+  const up = async () => {
+    for (let i = 0; ; i++) {
+      try {
+        return await listen(port);
+      } catch (e) {
+        if (e.code !== 'EADDRINUSE' || i >= 9) throw e;
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    }
+  };
+  return {
+    port,
+    accepted: () => accepted,
+    down: close,
+    up,
+    close,
+  };
 }
 
 /**
@@ -303,11 +373,17 @@ async function smokeMail({ result, dir, manager, mail, win, shellJs, delay, shot
     }, timeout, 700);
   const openMessage = async (uid) => {
     if (!uid) return false;
-    await view.click(`.msg[data-uid="${uid}"]`);
-    return !!(await waitFor(async () => {
+    // Com "Agrupar conversas" (1.6.0) a mensagem pode estar na linha da conversa (data-uids, chave a mais nova): a
+    // linha abre a não lida mais antiga dela, e a pedida é um bloco da sanfona
+    await view.click(`#list .msg[data-uid="${uid}"], #list .msg[data-uids~="${uid}"]`);
+    const shown = async () => {
       const s = await view.state();
-      return s && s.openUid === uid && s.iframe;
-    }, 10000));
+      return s && s.openUid === uid && s.openFolder === s.folder && s.iframe;
+    };
+    if (await waitFor(shown, 4000)) return true;
+    const s = await view.state();
+    if (s && s.folder) await view.click(`.conv-row[data-folder=${JSON.stringify(s.folder)}][data-uid="${uid}"]`);
+    return !!(await waitFor(shown, 10000));
   };
   const openFolder = async (folderPath) => {
     await view.click(`.folder[data-path=${JSON.stringify(folderPath)}]`);
@@ -524,7 +600,7 @@ async function smokeMail({ result, dir, manager, mail, win, shellJs, delay, shot
       return s && Array.isArray(s.folders) && s.folders.length > 0 && Array.isArray(s.messages) && s.messages.length > 0;
     }, 30000, 300)));
     const api = await view.js(`(() => ({ keys: Object.keys(window.mail || {}).sort(), require: typeof require, process: typeof process, ipc: typeof ipcRenderer }))()`);
-    ok('viewApiNarrow', !!api && api.keys.join(',') === 'call,info,onEvent,openAttachment,openLink,pickFiles,saveAttachment,setPassword,setRemoteImages,updateIdentity' && api.require === 'undefined' && api.process === 'undefined' && api.ipc === 'undefined', api);
+    ok('viewApiNarrow', !!api && api.keys.join(',') === 'call,clearContacts,contacts,forgetContact,info,onEvent,openAttachment,openLink,pickFiles,saveAttachment,setConversations,setPassword,setRemoteImages,signatureFetch,signatureImport,signaturePickImage,signaturePreview,updateIdentity,updateTags' && api.require === 'undefined' && api.process === 'undefined' && api.ipc === 'undefined', api);
     const info = await view.js(`window.mail.info()`);
     ok('infoMatches', !!info && info.id === id && info.email === 'ana@palette.test' && info.displayName === 'Ana Teste' && (info.state && info.state.state) === 'online', info && { email: info.email, state: info.state, showSubject: info.showSubject });
     ok('infoNoSecrets', !!info && !JSON.stringify(info).includes(password) && !JSON.stringify(info).includes('BEGIN CERTIFICATE'));
@@ -1215,6 +1291,164 @@ async function smokeMail({ result, dir, manager, mail, win, shellJs, delay, shot
     await openFolder('INBOX');
   });
 
+  // ---------- 12a. Pastas (1.6.0): criar pelo "+", nome recusado na tela, menu da pasta (botão direito e "…"), subpasta,
+  // mover com V e arrastando, marcar tudo como lida, renomear com a filha aberta (a tela vai junto), "…" à vista na
+  // janela estreita, apagar (mensagens na Lixeira, volta para a Entrada) e a Lixeira sem Renomear/Apagar ----------
+  await step('pastas', async () => {
+    const TOP = 'Smoke Pasta';
+    const CHILD = `${TOP}/Filha`;
+    const RENAMED = 'Smoke Renomeada';
+    const trash = pathOf('trash', 'Trash');
+    const [byKey, byDrag] = [117, 116].map(FIXTURES.filler);
+    const toasts = new Set();
+    const serverPaths = async () => (await engine('folders', {})).map((f) => f.path);
+    const sel = (p) => `#folders .folder[data-path=${JSON.stringify(p)}]`;
+    // Esc na tela do e-mail (o de cima vai para a barra lateral): fecha menu, modal ou gaveta
+    const viewEsc = () => view.js(`(() => { const t = document.querySelector('.popmenu') || document.body; t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); return true; })()`);
+    const menuOf = async (p, how = 'more') => {
+      await viewEsc();
+      const opened = await view.js(`(() => {
+        const b = document.querySelector(${JSON.stringify(sel(p))});
+        if (!b) return false;
+        if (${JSON.stringify(how)} === 'context') {
+          const r = b.getBoundingClientRect();
+          b.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 20, clientY: r.top + r.height / 2 }));
+          return true;
+        }
+        const m = b.closest('.folder-row') && b.closest('.folder-row').querySelector('.folder-more');
+        if (!m || m.hidden) return false;
+        m.click();
+        return true;
+      })()`);
+      if (!opened) return null;
+      const s = await waitFor(async () => ((await view.state()) || {}).menu, 3000);
+      return s ? s.items : null;
+    };
+    const pick = (label) => view.js(`(() => { const i = Array.from(document.querySelectorAll('.popmenu-item')).find((n) => n.querySelector('.lbl').textContent === ${JSON.stringify(label)}); if (!i) return false; i.click(); return true; })()`);
+    const modalIs = (kind) => waitFor(async () => ((await view.state()) || {}).modal === kind, 4000);
+    const toastSeen = (text, timeout = 15000) => waitFor(async () => (await seenToasts(toasts)) && toasts.has(text), timeout, 200);
+
+    await openFolder('INBOX');
+    // Criar pelo "+": "a/b" fica no modal (o separador do servidor), sem ir ao servidor; depois cria no topo
+    await view.click('#folders .folder-add');
+    const createOpen = !!(await modalIs('folder-create'));
+    await view.set('#folder-name', 'a/b');
+    await view.click('#folder-ok');
+    const refused = await waitFor(async () => {
+      const s = await view.state();
+      return s && s.modal === 'folder-create' && s.modalError ? s.modalError : null;
+    }, 3000);
+    ok('folderNameRefusedLocally', createOpen && !!refused && /separador/.test(refused) && !(await serverPaths()).some((p) => p === 'a' || p === 'a/b'), refused);
+    await view.set('#folder-name', TOP);
+    await view.click('#folder-ok');
+    const created = await toastSeen(`Pasta “${TOP}” criada`);
+    ok('folderCreated', !!created && !!(await waitFor(() => view.visible(sel(TOP)), 5000)) && (await serverPaths()).includes(TOP), [...toasts]);
+    // Menu pelo botão direito: as quatro ações de uma pasta própria; Esc fecha
+    const items = await menuOf(TOP, 'context');
+    await viewEsc();
+    const closed = !!(await waitFor(async () => !((await view.state()) || {}).menu, 2000));
+    ok('folderMenu', JSON.stringify(items) === JSON.stringify(['Nova subpasta…', 'Renomear ou mover…', 'Marcar todas como lidas', 'Apagar pasta…']) && closed, items);
+    // Subpasta pelo "…"
+    await menuOf(TOP);
+    await pick('Nova subpasta…');
+    const subForm = (await modalIs('folder-create')) && (await view.js(`(document.getElementById('folder-parent') || {}).value`));
+    await view.set('#folder-name', 'Filha');
+    await view.click('#folder-ok');
+    ok('folderSubCreated', subForm === TOP && !!(await toastSeen('Pasta “Filha” criada')) && (await serverPaths()).includes(CHILD), { subForm, toasts: [...toasts] });
+    // V no leitor → "Mover para…" filtrado → Enter
+    if (await openMessage(await messageUid(byKey))) {
+      await view.js(`document.body.focus()`);
+      await view.key('#list', 'v');
+      if (await modalIs('folder-picker')) {
+        await view.set('#folder-filter', 'Filha');
+        await view.key('#folder-filter', 'Enter');
+      }
+    }
+    ok('folderMoveKey', !!(await findOnServer(CHILD, byKey)));
+    // Arrastar a linha para a pasta do painel (eventos de arrastar sintéticos, com o DataTransfer da própria linha)
+    await openFolder('INBOX');
+    const dragUid = await messageUid(byDrag);
+    const drag = dragUid
+      ? await view.js(`(() => {
+          const row = document.querySelector('#list .msg[data-uid="${dragUid}"]');
+          const target = document.querySelector(${JSON.stringify(sel(TOP))});
+          if (!row || !target) return null;
+          const dt = new DataTransfer();
+          row.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+          const over = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt });
+          target.dispatchEvent(over);
+          target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+          row.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+          return { types: Array.from(dt.types), accepted: over.defaultPrevented };
+        })()`)
+      : null;
+    ok('folderDrop', !!drag && drag.accepted && !!(await findOnServer(TOP, byDrag)), drag);
+    // Marcar tudo como lida: a mensagem arrastada para a pasta de cima volta a não lida pelo motor (conferido: a pasta
+    // tem 1 ou mais não lidas antes) e o menu marca
+    const top = await findOnServer(TOP, byDrag, 3000);
+    if (top) await engine('setFlags', { folder: TOP, uids: [top.uid], add: [], remove: ['\\Seen'] });
+    const unseenBefore = ((await engine('folders', {})) || []).find((f) => f.path === TOP);
+    await menuOf(TOP);
+    await pick('Marcar todas como lidas');
+    const marked = await toastSeen(`Pasta “${TOP}” marcada como lida`);
+    const unseenTop = (await engine('folders', {})).find((f) => f.path === TOP);
+    ok('folderMarkRead', !!top && !!unseenBefore && unseenBefore.unseen >= 1 && !!marked && !!unseenTop && unseenTop.unseen === 0, { antes: unseenBefore && unseenBefore.unseen, depois: unseenTop && unseenTop.unseen });
+    // Renomear a de cima com a filha aberta: a tela segue para o caminho novo
+    await openFolder(CHILD);
+    await menuOf(TOP);
+    await pick('Renomear ou mover…');
+    if (await modalIs('folder-rename')) {
+      await view.set('#folder-name', RENAMED);
+      await view.click('#folder-ok');
+    }
+    const followed = await waitFor(async () => {
+      const s = await view.state();
+      return s && s.folder === `${RENAMED}/Filha` && !s.loading && s.messages.some((m) => m.subject === byKey) ? s.folder : null;
+    }, 15000, 300);
+    const paths = await serverPaths();
+    ok('folderRenameFollows', !!followed && !!(await toastSeen(`Pasta “${RENAMED}” renomeada`, 3000)) && paths.includes(`${RENAMED}/Filha`) && !paths.includes(TOP), { followed, toasts: [...toasts] });
+    // Janela estreita (gaveta): o "…" fica à vista sem passar o mouse
+    const [w, h] = win.getSize();
+    win.setSize(860, h);
+    await delay(400);
+    await view.click('#menu-btn');
+    await delay(300);
+    const narrow = await view.js(`(() => {
+      const b = document.querySelector(${JSON.stringify(sel(RENAMED))});
+      const m = b && b.closest('.folder-row').querySelector('.folder-more');
+      if (!m) return null;
+      const r = m.getBoundingClientRect();
+      return { width: innerWidth, opacity: getComputedStyle(m).opacity, shown: !m.hidden && r.width > 0 && r.height > 0 };
+    })()`);
+    await viewEsc();
+    win.setSize(w, h);
+    await delay(400);
+    ok('folderMoreNarrow', !!narrow && narrow.width <= 900 && narrow.opacity === '1' && narrow.shown, narrow);
+    // Apagar: o modal fala da subpasta e da Lixeira; as mensagens vão para lá e a tela volta para a Entrada
+    await menuOf(RENAMED);
+    await pick('Apagar pasta…');
+    const asked = (await modalIs('folder-delete')) && (await view.text('#modal-root .modal'));
+    if (asked) await view.click('#confirm-ok');
+    const back = await waitFor(async () => {
+      const s = await view.state();
+      return s && s.folder === 'INBOX' && !s.folders.some((f) => f.path.startsWith(RENAMED)) ? true : null;
+    }, 20000, 300);
+    const gone = !(await serverPaths()).some((p) => p.startsWith(RENAMED));
+    const inTrash = !!(await findOnServer(trash, byKey)) && !!(await findOnServer(trash, byDrag));
+    ok('folderDeleted', !!asked && /1 subpasta/.test(asked) && /Lixeira/.test(asked) && !!back && gone && inTrash && !!(await toastSeen('Pasta apagada · 2 mensagens na Lixeira', 3000)), { asked, back, gone, inTrash, toasts: [...toasts] });
+    // A Lixeira não se renomeia nem se apaga; a conta continua recebendo (vigia de pé)
+    const trashItems = await menuOf(trash);
+    await viewEsc();
+    ok('folderSpecialMenu', Array.isArray(trashItems) && !trashItems.some((x) => /Renomear|Apagar/.test(x)) && trashItems.includes('Marcar todas como lidas'), trashItems);
+    ok('folderWatcherOnline', stateName() === 'online', stateName());
+    // As mensagens movidas voltam para a Entrada (as etapas seguintes contam com a lista inteira)
+    for (const subject of [byKey, byDrag]) {
+      const m = await findOnServer(trash, subject, 3000);
+      if (m) await engine('move', { folder: trash, uids: [m.uid], to: 'inbox' }).catch(() => null);
+    }
+    await openFolder('INBOX');
+  });
+
   // ---------- 12b. Envio: responde antes da cópia, reenvio do mesmo Message-ID, prazo do main e Message-ID inválido ----------
   await step('reenvio e prazo', async () => {
     const sentPath = pathOf('sent', 'Sent');
@@ -1333,6 +1567,786 @@ async function smokeMail({ result, dir, manager, mail, win, shellJs, delay, shot
       await view.js(`new Promise((resolve) => { const f = document.getElementById('body-frame'); if (!f) return resolve(false); f.addEventListener('load', () => resolve(true), { once: true }); setTimeout(() => resolve(null), 3000); })`);
       await delay(300);
       await shot('mail-large.png', wc);
+    }
+  });
+
+  // ---------- 12d2. Assinatura (1.6.0): imagem com GPS pelo seletor do Palette, prévia, faixa do editor, envio para si,
+  // HTML importado em windows-1252 (script/onclick/form/style, pasta _files, data:, imagem "remota" local recusada) e
+  // "Só texto" apagando a pasta ----------
+  await step('assinatura', async () => {
+    const sigDir = path.join(dir, 'assinatura');
+    fs.rmSync(sigDir, { recursive: true, force: true });
+    fs.mkdirSync(path.join(sigDir, 'assinatura_files'), { recursive: true });
+    // JPEG com EXIF de GPS (gerado aqui: nenhum arquivo de fora)
+    const base = nativeImage.createFromPath(attachFile).resize({ width: 240 }).toJPEG(85);
+    const exif = Buffer.concat([Buffer.from('Exif\u0000\u0000', 'latin1'), Buffer.from('MM\u0000*GPSLatitude 23.5505 S GPSLongitude 46.6333 W', 'latin1')]);
+    const app1 = Buffer.concat([Buffer.from([0xff, 0xe1, (exif.length + 2) >> 8, (exif.length + 2) & 255]), exif]);
+    const at = base[2] === 0xff && base[3] === 0xe0 ? 4 + base.readUInt16BE(4) : 2;
+    const jpg = Buffer.concat([base.subarray(0, at), app1, base.subarray(at)]);
+    fs.writeFileSync(path.join(sigDir, 'rodape-gps.jpg'), jpg);
+    ok('sigFixtureHasGps', jpg.includes(Buffer.from('GPSLatitude')) && jpg[0] === 0xff && jpg[1] === 0xd8);
+    const sigRoot = path.join(userData, 'mail', 'signatures', id);
+    const modalOpen = async () => {
+      await view.click('#identity-btn');
+      return !!(await waitFor(() => view.visible('#identity-kind'), 4000));
+    };
+    const saveModal = async () => {
+      await view.click('#identity-save');
+      return !!(await waitFor(async () => !(await view.visible('#identity-save')), 10000));
+    };
+    const pickInPicker = async (file) => {
+      const dialog = await shellWait(`!!document.querySelector('.panel.picker')`, 8000);
+      if (!dialog) return false;
+      if (await pickerGoTo(sigDir)) {
+        await shellJs(`document.querySelector('.picker-row[title=' + JSON.stringify(${JSON.stringify(file)}) + ']').click()`);
+        await shellJs(`document.querySelector('.panel.picker .btn.primary').click()`);
+      } else {
+        await shellJs(`window.palette.pickerResult(${JSON.stringify([path.join(sigDir, file)])})`);
+        await esc();
+      }
+      await shellWait(`!document.querySelector('.panel.picker')`, 5000);
+      return true;
+    };
+    // 1. Texto e imagem
+    ok('sigModalOpens', await modalOpen());
+    await view.click('#identity-kind-image');
+    await view.click('#identity-pick-image');
+    ok('sigPickerOpens', await pickInPicker('rodape-gps.jpg'));
+    const picked = await waitFor(async () => {
+      const t = await view.text('#identity-image-name');
+      return t && t.startsWith('rodape-gps.jpg') ? t : null;
+    }, 8000);
+    ok('sigImagePicked', !!picked && / · 240 × \d+/.test(picked), picked);
+    await view.set('#identity-sig-alt', 'Logo Palette');
+    await view.set('#identity-sig-link', 'https://www.exemplo.com.br/');
+    const preview = await waitFor(() => view.js(`(() => { const f = document.querySelector('#identity-preview .sig-frame'); return f && /data:image\\/jpeg/.test(f.srcdoc) ? { sandbox: f.getAttribute('sandbox'), csp: f.getAttribute('csp'), referrer: f.getAttribute('referrerpolicy'), scripts: /<script|onerror|onload/i.test(f.srcdoc) } : null; })()`), 8000);
+    ok('sigPreviewSandboxed', !!preview && String(preview.sandbox).split(/\s+/).sort().join(' ') === SANDBOX.slice().sort().join(' ') && /default-src 'none'/.test(preview.csp) && /img-src data:/.test(preview.csp) && preview.referrer === 'no-referrer' && !preview.scripts, preview);
+    await shot('mail-signature-modal.png', wc);
+    ok('sigImageSaved', await saveModal());
+    const sig1 = await waitFor(() => {
+      const sig = (manager.find(id).mail || {}).sig;
+      return sig && sig.kind === 'image' ? sig : null;
+    }, 5000);
+    const footer = sig1 ? path.join(sigRoot, sig1.rev, 'footer.jpg') : null;
+    const footerBytes = footer && fs.existsSync(footer) ? fs.readFileSync(footer) : null;
+    ok('sigFooterNoExif', !!footerBytes && footerBytes[0] === 0xff && footerBytes[1] === 0xd8 && !footerBytes.includes(Buffer.from('GPSLatitude')) && !footerBytes.includes(Buffer.from('Exif\u0000')), footerBytes ? { bytes: footerBytes.length, original: jpg.length } : sig1);
+    const footerMode = footerBytes ? fs.statSync(footer).mode & 0o777 : null;
+    ok('sigFilesPrivate', process.platform === 'win32' || (footerMode !== null && (footerMode & 0o077) === 0), footerMode === null ? null : footerMode.toString(8));
+    // 2. Faixa do editor: colocada, editada + Recolocar, Tirar + Recolocar
+    const sigState = async () => (await view.state()) || {};
+    await openFolder('INBOX');
+    await view.click('#compose-btn');
+    await waitFor(composeOpen, 5000);
+    const placed = await waitFor(async () => {
+      const s = await sigState();
+      return s.composeSig === 'placed' && (s.sigFrames || []).some((f) => f.where === 'compose') ? s : null;
+    }, 8000);
+    ok('sigBandPlaced', !!placed && placed.composeSigRev === (sig1 && sig1.rev) && placed.sigFrames.filter((f) => f.where === 'compose').every((f) => String(f.sandbox).split(/\s+/).sort().join(' ') === SANDBOX.slice().sort().join(' ') && /default-src 'none'/.test(f.csp)), placed && { band: placed.composeSig, rev: placed.composeSigRev });
+    await shot('mail-signature-compose.png', wc);
+    const body0 = await view.js(`document.querySelector('#compose [name="body"]').value`);
+    await view.set('#compose [name="body"]', String(body0).replace('Equipe Palette (smoke)', 'Equipe Palette (editada)'));
+    const edited = await waitFor(async () => (await sigState()).composeSig === 'edited', 3000);
+    await view.click('#compose-sig-reinsert');
+    const back = await waitFor(async () => (await sigState()).composeSig === 'placed', 3000);
+    await view.click('#compose-sig-remove');
+    const removed = await waitFor(async () => (await sigState()).composeSig === 'removed', 3000);
+    const bodyRemoved = await view.js(`document.querySelector('#compose [name="body"]').value`);
+    await view.click('#compose-sig-reinsert');
+    const again = await waitFor(async () => (await sigState()).composeSig === 'placed', 3000);
+    const body1 = await view.js(`document.querySelector('#compose [name="body"]').value`);
+    ok('sigBandEditReinsertRemove', !!edited && !!back && !!removed && !/(^|\n)-- \n/.test(String(bodyRemoved)) && !!again && String(body1).split('\n').filter((l) => l === '-- ').length === 1, { edited: !!edited, back: !!back, removed: !!removed, again: !!again });
+    // 3. Envio para si e abertura: a imagem embutida (data:), sem chip
+    const sigSubject = `Palette smoke assinatura ${stamp}`;
+    await setCompose({ to: 'Ana Teste <ana@palette.test>', subject: sigSubject, body: `Mensagem com a assinatura do smoke.${body1}` });
+    const sentSig = await sendCompose();
+    ok('sigSent', sentSig.closed, sentSig.error);
+    const sigUid = await messageUid(sigSubject, 20000);
+    const sigMsg = sigUid ? await engine('open', { folder: 'INBOX', uid: sigUid, markSeen: false }) : null;
+    ok('sigArrivesInline', !!sigMsg && /<div class="palette-signature">/.test(sigMsg.html || '') && /src="data:image\/jpeg;base64,/.test(sigMsg.html || '') && (sigMsg.attachments || []).length === 1 && sigMsg.attachments.every((a) => a.inline), sigMsg && { attachments: (sigMsg.attachments || []).map((a) => [a.contentType, a.inline]) });
+    if (sigUid && (await openMessage(sigUid))) {
+      const reader = await view.js(`(() => { const f = document.querySelector('iframe#body-frame'); return { data: !!f && /src="data:image\\/jpeg;base64,/.test(f.srcdoc), chips: document.querySelectorAll('.attachment[data-id]').length }; })()`);
+      ok('sigReaderNoChip', !!reader && reader.data && reader.chips === 0, reader);
+      await shot('mail-signature-reader.png', wc);
+    } else ok('sigReaderNoChip', false, 'não abriu');
+    // 4. HTML importado: windows-1252, script/onclick/form/style, pasta _files, data:, imagem "remota" num endereço local
+    const logoPng = nativeImage.createFromPath(attachFile).resize({ width: 96 }).toPNG();
+    fs.writeFileSync(path.join(sigDir, 'assinatura_files', 'image001.png'), logoPng);
+    const gif = Buffer.from('R0lGODlhAQABAIAAAP///wAAACwAAAAAAQABAAACAkQBADs=', 'base64');
+    fs.writeFileSync(path.join(sigDir, 'assinatura.htm'), Buffer.concat([
+      Buffer.from('<html><head><meta http-equiv="Content-Type" content="text/html; charset=windows-1252"><style>p{color:red}</style><script>parent.__sigPwn = 1</script></head><body>', 'latin1'),
+      Buffer.from('<p>João Açúcar \u0096 Equipe Palette</p><p onclick="parent.__sigPwn = 2">Comercial</p><form action="https://golpe.exemplo.net/"><input name="senha"></form>', 'latin1'),
+      Buffer.from(`<img src="assinatura_files/image001.png" alt="Logo" width="96"><img src="data:image/gif;base64,${gif.toString('base64')}" alt="Ponto"><img src="https://127.0.0.1:${TRACKER_PORT}/t/assinatura-remota" alt="Remota">`, 'latin1'),
+      Buffer.from('<a href="https://www.exemplo.com.br/">exemplo.com.br</a></body></html>', 'latin1'),
+    ]));
+    // um editor aberto com a assinatura de imagem: ao salvar a nova, a faixa diz "desatualizada"
+    await view.click('#compose-btn');
+    const composeBefore = await waitFor(async () => ((await sigState()).composeSig === 'placed' ? true : null), 6000);
+    ok('sigModalOpensHtml', await modalOpen());
+    await view.click('#identity-kind-html');
+    await view.click('#identity-import');
+    ok('sigImportPickerOpens', await pickInPicker('assinatura.htm'));
+    const imported = await waitFor(async () => {
+      const t = await view.text('#identity-html-name');
+      return t && t.startsWith('assinatura.htm') ? t : null;
+    }, 10000);
+    const sigText = await view.js(`document.getElementById('identity-signature').value`);
+    ok('sigImportCharset', !!imported && /2 imagens/.test(imported) && String(sigText).includes('João Açúcar – Equipe Palette') && String(sigText).includes('Comercial'), { imported, sigText });
+    const notes = await view.js(`Array.from(document.querySelectorAll('#identity-notes .sig-note'), (n) => ({ kind: n.dataset.kind, text: n.firstChild ? n.firstChild.textContent : '' }))`);
+    ok('sigImportNotes', Array.isArray(notes) && notes.some((n) => n.kind === 'removed' && /script/.test(n.text) && /clique/.test(n.text) && /formulário/.test(n.text)) && notes.some((n) => n.kind === 'styles') && notes.some((n) => n.kind === 'remote' && n.text.includes('127.0.0.1')), notes);
+    const hitsBefore = tracker ? tracker.hits['assinatura-remota'] || 0 : 0;
+    await view.click('#identity-fetch');
+    const fetchedNote = await waitFor(() => view.js(`(() => { const n = document.querySelector('#identity-notes .sig-note[data-kind="fetched"]'); return n ? n.firstChild.textContent : null; })()`), 15000);
+    // recusada pelo endereço (não por falha de rede): o log do download conta as recusadas
+    const refusedLine = await waitFor(() => {
+      const text = fs.existsSync(callsLog) ? fs.readFileSync(callsLog).subarray(logStart).toString('utf8') : '';
+      return /assinatura: imagens baixadas 0 de 1 \(recusadas por endereço=1\)/.test(text);
+    }, 4000);
+    ok('sigFetchRefusesPrivate', !!fetchedNote && /^0 de 1 imagem baixada; 1 ficou de fora\.$/.test(fetchedNote) && !!refusedLine && (!tracker || (tracker.hits['assinatura-remota'] || 0) === hitsBefore), { fetchedNote, refusedLine: !!refusedLine, hits: tracker && tracker.hits['assinatura-remota'] });
+    ok('sigHtmlSaved', await saveModal());
+    const sig2 = await waitFor(() => {
+      const sig = (manager.find(id).mail || {}).sig;
+      return sig && sig.kind === 'html' ? sig : null;
+    }, 5000);
+    const revDir = sig2 ? path.join(sigRoot, sig2.rev) : null;
+    const files = revDir && fs.existsSync(revDir) ? fs.readdirSync(revDir).sort() : [];
+    ok('sigHtmlFiles', files.join(',') === 'img-1.png,img-2.gif,meta.json,signature.html', files);
+    // mXSS: o HTML guardado, lido pelo DOMParser do Chromium (na tela), só tem o permitido
+    const stored = revDir && files.includes('signature.html') ? fs.readFileSync(path.join(revDir, 'signature.html'), 'utf8') : '';
+    const dom = await view.js(`(() => {
+      const doc = new DOMParser().parseFromString('<!doctype html><body>' + ${JSON.stringify(stored)}, 'text/html');
+      const bad = [];
+      for (const n of doc.body.querySelectorAll('*')) {
+        if (/^(script|style|form|input|iframe|object|embed|svg|math|meta|link|base)$/i.test(n.tagName)) bad.push(n.tagName);
+        for (const a of n.attributes) if (/^on/i.test(a.name) || /javascript:/i.test(a.value) || (a.name === 'src' && !/^cid:sig-([1-9]|10)$/.test(a.value))) bad.push(a.name);
+      }
+      return { bad, images: doc.querySelectorAll('img').length, text: doc.body.textContent.includes('João Açúcar') };
+    })()`);
+    ok('sigStoredDomSafe', !!stored && !!dom && dom.bad.length === 0 && dom.images === 2 && dom.text && (await view.js('window.__sigPwn || null')) === null, dom);
+    // O editor aberto antes de salvar: "desatualizada"; Usar a nova troca o bloco e a versão
+    const stale = await waitFor(async () => (await sigState()).composeSig === 'stale', 4000);
+    await view.click('#compose-sig-update');
+    const updated = await waitFor(async () => {
+      const s = await sigState();
+      return s.composeSig === 'placed' && s.composeSigRev === (sig2 && sig2.rev) ? s : null;
+    }, 4000);
+    ok('sigBandStaleAfterSave', !!composeBefore && !!stale && !!updated, { before: !!composeBefore, stale: !!stale, updated: !!updated });
+    if (await composeOpen()) await discardCompose();
+    // 5. De volta a "Só texto": a pasta das assinaturas da conta sai e o bloco é o texto de novo
+    ok('sigModalOpensText', await modalOpen());
+    await view.click('#identity-kind-text');
+    await view.set('#identity-signature', 'Equipe Palette (smoke)');
+    ok('sigTextSaved', await saveModal());
+    const cleared = await waitFor(() => !(manager.find(id).mail || {}).sig && !fs.existsSync(sigRoot), 5000);
+    const st = await view.state();
+    ok('sigTextOnlyDeletesFolder', !!cleared && !!st && st.sig === null && st.sigBlock === '-- \nEquipe Palette (smoke)', { sig: (manager.find(id).mail || {}).sig, exists: fs.existsSync(sigRoot), block: st && st.sigBlock });
+    fs.rmSync(sigDir, { recursive: true, force: true });
+  });
+
+  // ---------- 12d'. Modelos (1.6.0): salvar pela tela, inserir, Tab entre os campos, sobrando, gerenciar e limites ----------
+  await step('modelos', async () => {
+    const tplFile = path.join(userData, 'mail', 'templates', 'templates.json');
+    const readTpl = () => (fs.existsSync(tplFile) ? JSON.parse(fs.readFileSync(tplFile, 'utf8')) : null);
+    const ed = () =>
+      view.js(`(() => {
+        const a = document.activeElement;
+        const st = window.__mailSmoke.state();
+        return {
+          active: a ? a.id : null,
+          sel: a && typeof a.selectionStart === 'number' ? a.value.slice(a.selectionStart, a.selectionEnd) : null,
+          subject: (document.querySelector('#compose [name="subject"]') || {}).value,
+          body: (document.querySelector('#compose [name="body"]') || {}).value,
+          fields: st.composeFields,
+          hint: st.composeFieldsHint,
+          modal: st.modal,
+          modalTitle: (document.querySelector('#modal-root h2') || {}).textContent || null,
+        };
+      })()`);
+    const tab = () => view.js(`(() => { const t = document.activeElement || document.body; const ev = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }); t.dispatchEvent(ev); return ev.defaultPrevented; })()`);
+    const openTemplatesMenu = async () => {
+      await view.click('#compose-templates');
+      return !!(await waitFor(() => view.js(`!!document.querySelector('.popmenu, .popover, #template-search')`), 4000));
+    };
+    if (await composeOpen()) await discardCompose();
+    // 1. Salvar a mensagem como modelo pela tela (sem modelos: popover com "Salvar esta mensagem como modelo…")
+    await view.click('#compose-btn');
+    if (!(await waitFor(composeOpen, 5000))) throw new Error('o editor não abriu');
+    const sigBody = await view.js(`(document.querySelector('#compose [name="body"]') || {}).value || ''`);
+    await setCompose({ to: 'Ana Teste <ana@palette.test>', subject: 'Orçamento smoke [cliente]', body: `Olá [nome],\n\nsegue o orçamento de [serviço].${sigBody}` });
+    ok('tplPopoverWhenEmpty', (await openTemplatesMenu()) && (await view.visible('#template-save-current')));
+    await view.click('#template-save-current');
+    const saveModal = await waitFor(() => view.visible('#template-name'), 4000);
+    const nameValue = await view.js(`(document.getElementById('template-name') || {}).value`);
+    const peopleOff = await view.js(`(document.getElementById('template-recipients') || {}).checked === false`);
+    await view.click('#template-save-ok');
+    const saved = await waitFor(async () => {
+      const raw = readTpl();
+      return raw && raw.templates.length === 1 && ((await view.state()) || {}).modal === null ? raw : null;
+    }, 6000);
+    const t0 = saved ? saved.templates[0] : null;
+    ok('tplSavedFromScreen', !!saveModal && nameValue === 'Orçamento smoke [cliente]' && peopleOff && !!t0 && t0.name === 'Orçamento smoke [cliente]' && t0.subject === 'Orçamento smoke [cliente]' && t0.body === 'Olá [nome],\n\nsegue o orçamento de [serviço].' && t0.to.length === 0 && (fs.statSync(tplFile).mode & 0o777) === 0o600 && !fs.readFileSync(tplFile, 'utf8').includes(id), t0 && { name: t0.name, body: t0.body, to: t0.to.length, mode: (fs.statSync(tplFile).mode & 0o777).toString(8) });
+    await discardCompose();
+    // 2. Inserir numa mensagem nova: assunto, texto + a assinatura (uma vez) e o 1º campo selecionado
+    await view.click('#compose-btn');
+    if (!(await waitFor(composeOpen, 5000))) throw new Error('o editor não abriu');
+    const menuOpen = await openTemplatesMenu();
+    await shot('mail-templates.png', wc);
+    await view.js(`(() => { const b = [...document.querySelectorAll('.popmenu [role=menuitem]')].find((x) => x.textContent.startsWith('Orçamento smoke')); if (b) b.click(); return !!b; })()`);
+    const inserted = await waitFor(async () => {
+      const s = await ed();
+      return s.subject === 'Orçamento smoke [cliente]' ? s : null;
+    }, 5000);
+    const sigLines = inserted ? inserted.body.split('\n').filter((l) => l === '-- ').length : -1;
+    ok('tplInserted', menuOpen && !!inserted && inserted.body === `Olá [nome],\n\nsegue o orçamento de [serviço].${sigBody}` && sigLines === 1 && inserted.active === 'c-subject' && inserted.sel === '[cliente]' && inserted.hint === 'Tab: próximo campo · 3 para preencher', inserted && { body: inserted.body, sigLines, active: inserted.active, sel: inserted.sel, hint: inserted.hint });
+    // 3. Tab: o próximo campo; digitar troca o campo
+    const prevented = await tab();
+    const afterTab = await ed();
+    await view.js(`document.execCommand('insertText', false, 'Ana')`);
+    const typed = await waitFor(async () => {
+      const s = await ed();
+      return s.fields.length === 2 ? s : null;
+    }, 3000);
+    ok('tplTabNextField', prevented === true && afterTab.active === 'c-body' && afterTab.sel === '[nome]' && !!typed && typed.body.startsWith('Olá Ana,'), { prevented, afterTab: { active: afterTab.active, sel: afterTab.sel }, fields: typed && typed.fields });
+    // 4. Enviar com campo sobrando: pergunta; "Voltar e preencher" seleciona o primeiro (nada sai)
+    await setCompose({ to: 'Ana Teste <ana@palette.test>' });
+    await view.click('#compose-send');
+    const asked = await waitFor(async () => {
+      const s = await ed();
+      return s.modal === 'confirm' ? s : null;
+    }, 4000);
+    const confirmFocus = await view.js(`document.activeElement ? document.activeElement.id : null`);
+    await view.click('#confirm-cancel');
+    const back = await waitFor(async () => {
+      const s = await ed();
+      return s.modal === null ? s : null;
+    }, 3000);
+    ok('tplLeftoverConfirm', !!asked && asked.modalTitle === 'Campos sem preencher' && confirmFocus === 'confirm-cancel' && !!back && back.active === 'c-subject' && back.sel === '[cliente]' && (await composeOpen()), { title: asked && asked.modalTitle, confirmFocus, back: back && { active: back.active, sel: back.sel } });
+    // 5. Gerenciar: renomear (mesmo id) e excluir
+    const menu2 = await openTemplatesMenu();
+    await view.js(`(() => { const b = [...document.querySelectorAll('.popmenu [role=menuitem]')].find((x) => x.textContent === 'Gerenciar modelos…'); if (b) b.click(); return !!b; })()`);
+    const manage = await waitFor(() => view.visible('.tpl-row .tpl-edit'), 4000);
+    await view.click('.tpl-row .tpl-edit');
+    await waitFor(() => view.visible('#tpl-edit-name'), 3000);
+    await view.set('#tpl-edit-name', 'Orçamento smoke renomeado');
+    await view.click('#tpl-edit-save');
+    const renamed = await waitFor(() => {
+      const raw = readTpl();
+      return raw && raw.templates.length === 1 && raw.templates[0].name === 'Orçamento smoke renomeado' ? raw.templates[0] : null;
+    }, 5000);
+    const rowName = await waitFor(async () => (await view.text('.tpl-row .tpl-name')) === 'Orçamento smoke renomeado', 3000);
+    ok('tplRenamed', menu2 && !!manage && !!renamed && renamed.id === t0.id && !!rowName, { renamed: renamed && renamed.name, sameId: !!renamed && renamed.id === (t0 && t0.id) });
+    await view.click('.tpl-row .tpl-delete');
+    await waitFor(() => view.visible('.tpl-row .tpl-confirm-ok'), 2000);
+    await view.click('.tpl-row .tpl-confirm-ok');
+    const deleted = await waitFor(() => {
+      const raw = readTpl();
+      return raw && raw.templates.length === 0;
+    }, 5000);
+    ok('tplDeleted', !!deleted && !!(await waitFor(async () => !(await view.js(`!!document.querySelector('.tpl-row')`)), 3000)));
+    await view.click('#templates-close');
+    await waitFor(async () => ((await view.state()) || {}).modal === null, 3000);
+    if (await composeOpen()) await discardCompose();
+    // 6. Limites pela API da tela (o mesmo caminho do editor): 70 KB, conta vinda da tela, 101º
+    const big = await view.js(`window.mail.call('templateSave', ${JSON.stringify({ name: 'Modelo smoke grande', body: 'a'.repeat(70 * 1024) })})`);
+    ok('tplBodyTooLarge', !!big && big.ok === false && big.error.code === 'invalid' && big.error.message === 'O texto do modelo é grande demais.', big && big.error);
+    const foreign = await view.js(`window.mail.call('templateSave', ${JSON.stringify({ name: 'Modelo smoke 0', body: 'texto', account: 'outra-conta' })})`);
+    const rawForeign = readTpl();
+    ok('tplIgnoresScreenAccount', !!foreign && foreign.ok === true && !('account' in foreign.value) && !!rawForeign && !JSON.stringify(rawForeign).includes('outra-conta'), foreign && (foreign.ok ? Object.keys(foreign.value) : foreign.error));
+    const made = await view.js(`(async () => { let n = 1; for (; n < 100; n++) { const r = await window.mail.call('templateSave', { name: 'Modelo smoke ' + n, body: 'texto ' + n }); if (!r || !r.ok) break; } return n; })()`);
+    const over = await view.js(`window.mail.call('templateSave', ${JSON.stringify({ name: 'Modelo smoke 101', body: 'texto' })})`);
+    const count = (readTpl() || { templates: [] }).templates.length;
+    ok('tplLimit101', made === 100 && count === 100 && !!over && over.ok === false && over.error.code === 'invalid' && /Limite de 100 modelos/.test(over.error.message), { made, count, over: over && over.error });
+    // Limpeza: os modelos do smoke saem
+    const left = await view.js(`(async () => { const r = await window.mail.call('templates', {}); for (const t of (r && r.value && r.value.list) || []) await window.mail.call('templateDelete', { id: t.id }); const after = await window.mail.call('templates', {}); return after.value.list.length; })()`);
+    ok('tplCleanup', left === 0 && (readTpl() || { templates: [1] }).templates.length === 0, left);
+  });
+
+  // ---------- 12d''. Enviar mais tarde (1.6.0): agendar pela tela (PALETTE_SCHEDULE_MIN_MS baixa o mínimo; o horário é
+  // o próximo minuto cheio, daqui a ~20–80 s), o agendado no disco (0600, cópia do anexo, instantâneo da assinatura de
+  // imagem), "Agendados", a saída na hora (uma cópia na Entrada e uma em Enviados), o aviso e a pasta sumindo; depois
+  // Desfazer, Editar/Reagendar no editor, Reagendar… e Enviar agora no leitor, Cancelar envio, Excluir, a resposta que sai
+  // com o instantâneo (a conta já em "Só texto") e agendados escritos à mão como uma queda os deixaria ----------
+  const schedRoot = path.join(userData, 'mail', 'scheduled');
+  const SCHED = {
+    first: `Palette smoke agendado ${stamp}`,
+    undo: `Palette smoke desfazer ${stamp}`,
+    edit: `Palette smoke editar ${stamp}`,
+    edited: `Palette smoke editado ${stamp}`,
+    cancel: `Palette smoke cancelar envio ${stamp}`,
+    del: `Palette smoke excluir ${stamp}`,
+    sentAlready: `Palette smoke ja enviado ${stamp}`,
+    unsent: `Palette smoke nao confirmado ${stamp}`,
+    late2h: `Palette smoke atrasado 2h ${stamp}`,
+    late30h: `Palette smoke atrasado 30h ${stamp}`,
+    keep: `Palette smoke agendado fica ${stamp}`,
+  };
+  const schedMinLead = () => (mail.scheduler && Number.isFinite(mail.scheduler.minLeadMs) ? mail.scheduler.minLeadMs : 120000);
+  const jobDirs = () => (fs.existsSync(schedRoot) ? fs.readdirSync(schedRoot).filter((n) => /^[0-9a-f]{8}-[0-9a-f-]{27}$/.test(n)) : []);
+  const readJob = (jid) => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(schedRoot, jid, 'job.json'), 'utf8'));
+    } catch {
+      return null;
+    }
+  };
+  const jobBySubject = (subject) => jobDirs().map(readJob).find((j) => j && j.message && j.message.subject === subject) || null;
+  const jobGone = (job) => !!job && !fs.existsSync(path.join(schedRoot, job.id));
+  const modeOf = (p) => (p && fs.existsSync(p) ? fs.statSync(p).mode & 0o777 : null);
+  const privateMode = (p, want) => process.platform === 'win32' || modeOf(p) === want;
+  const pad2 = (n) => String(n).padStart(2, '0');
+  // O próximo minuto cheio a pelo menos o mínimo do agendar (+8 s de folga): o campo da hora é hh:mm
+  const nextSlot = () => new Date(Math.ceil((Date.now() + schedMinLead() + 8000) / 60000) * 60000);
+  const fieldsOf = (d) => ({ date: `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)}/${d.getFullYear()}`, time: `${pad2(d.getHours())}:${pad2(d.getMinutes())}` });
+  const schedModal = async () => !!(await waitFor(async () => ((await view.state()) || {}).modal === 'schedule', 5000));
+  const pickAt = async (when) => {
+    await view.click('#sched-custom-btn');
+    const f = fieldsOf(when);
+    await view.set('#sched-date', f.date);
+    await view.set('#sched-time', f.time);
+    await view.click('#sched-ok');
+  };
+  const toastsNow = async () => ((await view.state()) || {}).toasts || [];
+  const waitToast = (test, timeout = 8000) => waitFor(async () => (await toastsNow()).find(test) || null, timeout);
+  // Desfazer do aviso "Agendado para …" mais novo (um aviso anterior ainda na tela é de outro agendado)
+  const clickUndo = () =>
+    view.js(`(() => { const list = [...document.querySelectorAll('#toasts .toast:not(.leaving)')].filter((t) => t.querySelector('.toast-action') && /^Agendado para /.test((t.querySelector('.toast-text') || {}).textContent || '')); const t = list.pop(); if (!t) return false; t.querySelector('.toast-action').click(); return true; })()`);
+  const confirmShown = () => waitFor(() => view.js(`(() => { const b = document.getElementById('confirm-ok'); return b && b.getBoundingClientRect().width ? { ok: b.textContent, focus: document.activeElement ? document.activeElement.id : null } : null; })()`), 4000);
+  const openScheduledView = async () => {
+    await view.click('#folders .sched-folder');
+    return !!(await waitFor(async () => Array.isArray(((await view.state()) || {}).sched), 8000));
+  };
+  const schedList = async () => ((await view.state()) || {}).sched || [];
+  /** Abre o agendado no leitor e espera os botões dele (ligados, a não ser com enabled = false). */
+  const openJobRow = async (jid, { enabled = true } = {}) => {
+    await waitFor(async () => (await schedList()).some((j) => j.id === jid), 8000);
+    await view.click(`#list .msg[data-job="${jid}"]`);
+    return waitFor(async () => {
+      const s = await view.state();
+      const o = s && s.schedOpen;
+      return o && o.id === jid && o.actions.length && (!enabled || !o.actions.some((a) => a.endsWith(':off'))) ? o : null;
+    }, 8000);
+  };
+  const schedAction = (name) => view.click(`#reader-actions [data-saction="${name}"]`);
+  const subjectField = () => view.js(`(document.querySelector('#compose [name="subject"]') || {}).value`);
+  const composeNew = async (subject, text = 'Mensagem do smoke do Enviar mais tarde.') => {
+    if (await composeOpen()) await discardCompose();
+    await openFolder('INBOX');
+    await view.click('#compose-btn');
+    if (!(await waitFor(composeOpen, 5000))) throw new Error('o editor não abriu');
+    const sigBody = await view.js(`(document.querySelector('#compose [name="body"]') || {}).value || ''`);
+    await setCompose({ to: 'Ana Teste <ana@palette.test>', subject, body: `${text}${sigBody}` });
+  };
+  /** Agenda o editor aberto pela sugestão dada (data-preset; sem ela, a 1ª: amanhã de manhã). → o agendado no disco */
+  const scheduleOpenCompose = async (subject, preset = null) => {
+    await view.click('#compose-later');
+    if (!(await schedModal())) return null;
+    if (preset) await view.click(`.sched-modal [data-preset="${preset}"]`);
+    await view.click('#sched-ok');
+    await waitFor(async () => !(await composeOpen()), 20000, 200);
+    return waitFor(() => jobBySubject(subject), 5000);
+  };
+  const findById = async (folder, subject, messageId, timeout = 30000) =>
+    waitFor(async () => {
+      const found = await engine('search', { folder, query: subject, limit: 20 });
+      return (found.messages || []).find((m) => m.subject === subject && bareId(m.messageId) === bareId(messageId)) || null;
+    }, timeout, 700);
+  const identityModal = async () => {
+    await view.click('#identity-btn');
+    return !!(await waitFor(() => view.visible('#identity-kind'), 4000));
+  };
+  const identitySave = async () => {
+    await view.click('#identity-save');
+    return !!(await waitFor(async () => !(await view.visible('#identity-save')), 10000));
+  };
+  /** Seletor do Palette aberto: escolhe `file` em `folder` como o usuário (ou pelo resultado direto, se não navegar). */
+  const pickWithPicker = async (folder, file) => {
+    if (!(await shellWait(`!!document.querySelector('.panel.picker')`, 8000))) return false;
+    if (await pickerGoTo(folder)) {
+      await shellJs(`document.querySelector('.picker-row[title=' + JSON.stringify(${JSON.stringify(file)}) + ']').click()`);
+      await shellJs(`document.querySelector('.panel.picker .btn.primary').click()`);
+    } else {
+      await shellJs(`window.palette.pickerResult(${JSON.stringify([path.join(folder, file)])})`);
+      await esc();
+    }
+    await shellWait(`!document.querySelector('.panel.picker')`, 5000);
+    return true;
+  };
+  let schedFirstUid = null;
+  let keepJob = null;
+
+  await step('agendar', async () => {
+    if (await composeOpen()) await discardCompose();
+    await openFolder('INBOX');
+    // Assinatura com imagem (a etapa "assinatura" terminou em "Só texto"): o agendado guarda o instantâneo dela
+    const imgDir = path.join(dir, 'agendar');
+    fs.rmSync(imgDir, { recursive: true, force: true });
+    fs.mkdirSync(imgDir, { recursive: true });
+    fs.writeFileSync(path.join(imgDir, 'rodape-agendado.png'), nativeImage.createFromPath(attachFile).resize({ width: 120 }).toPNG());
+    let sigOk = await identityModal();
+    if (sigOk) {
+      await view.click('#identity-kind-image');
+      await view.click('#identity-pick-image');
+      sigOk = (await pickWithPicker(imgDir, 'rodape-agendado.png')) && !!(await waitFor(async () => String((await view.text('#identity-image-name')) || '').startsWith('rodape-agendado.png'), 8000));
+      await view.set('#identity-sig-alt', 'Logo do agendado');
+      sigOk = (await identitySave()) && sigOk;
+    }
+    const sig = await waitFor(() => {
+      const s = (manager.find(id).mail || {}).sig;
+      return s && s.kind === 'image' ? s : null;
+    }, 5000);
+    ok('schedImageSignature', !!sigOk && !!sig, sig);
+    // Editor: texto, anexo e a assinatura colocada; o relógio abre o modal
+    await composeNew(SCHED.first);
+    await view.click('#compose-attach');
+    await pickWithPicker(dir, 'smoke-icon.png');
+    const attached = await waitFor(async () => (((await view.state()) || {}).composeAttachments || []).some((f) => f.name === 'smoke-icon.png'), 6000);
+    const placed = await waitFor(async () => ((await view.state()) || {}).composeSig === 'placed', 6000);
+    await view.click('#compose-later');
+    const modal = await schedModal();
+    const look = await view.js(`(() => ({ title: (document.querySelector('.sched-modal h2') || {}).textContent, presets: [...document.querySelectorAll('.sched-modal .sched-preset')].map((b) => b.dataset.preset), tz: (document.getElementById('sched-tz') || {}).textContent || '', notice: (document.querySelector('.sched-modal .sched-notice') || {}).textContent || '' }))()`);
+    ok('schedModalOpens', !!attached && !!placed && modal && !!look && look.title === 'Enviar mais tarde' && ['morning', 'afternoon', 'custom'].every((p) => look.presets.includes(p)) && /^Fuso: ./.test(look.tz) && /O Palette precisa estar aberto/.test(look.notice), { attached: !!attached, placed: !!placed, look });
+    await shot('mail-schedule-modal.png', wc);
+    // Agora (cedo demais): o erro fica no modal e nada é agendado; ↑ na hora anda 5 minutos (para o múltiplo de 5)
+    await view.click('#sched-custom-btn');
+    const nowF = fieldsOf(new Date());
+    await view.set('#sched-date', nowF.date);
+    await view.set('#sched-time', nowF.time);
+    await view.click('#sched-ok');
+    const early = await waitFor(async () => ((await view.visible('#sched-error')) ? view.text('#sched-error') : null), 3000);
+    await view.key('#sched-time', 'ArrowUp');
+    const stepped = await view.js(`document.getElementById('sched-time').value`);
+    ok('schedModalEarlyAndArrow', early === 'Escolha um horário daqui a pelo menos 2 minutos.' && jobDirs().length === 0 && /^\d\d:\d[05]$/.test(String(stepped)) && stepped !== nowF.time, { early, stepped, jobs: jobDirs().length });
+    // O próximo minuto cheio: "Sai …", Agendar; o editor fecha com "Agendado para … · Desfazer"
+    const when = nextSlot();
+    const f = fieldsOf(when);
+    await view.set('#sched-date', f.date);
+    await view.set('#sched-time', f.time);
+    const whenLine = await view.text('#sched-when');
+    const notifiedBefore = (mail.notified || []).length;
+    await view.click('#sched-ok');
+    const closed = await waitFor(async () => !(await composeOpen()), 20000, 200);
+    const toastText = await waitToast((t) => /^Agendado para /.test(t));
+    const undoButton = await view.js(`[...document.querySelectorAll('#toasts .toast:not(.leaving) .toast-action')].some((b) => b.textContent === 'Desfazer')`);
+    ok('schedScheduled', !!closed && !!toastText && undoButton === true && /^Sai /.test(String(whenLine)), { closed: !!closed, toastText, undoButton, whenLine });
+    const job = await waitFor(() => jobBySubject(SCHED.first), 5000);
+    const jdir = job ? path.join(schedRoot, job.id) : null;
+    const a1 = jdir ? path.join(jdir, 'a1') : null;
+    const sigFiles = jdir && fs.existsSync(path.join(jdir, 'sig')) ? fs.readdirSync(path.join(jdir, 'sig')) : [];
+    ok('schedJobOnDisk', !!job && job.account === id && job.sendAt === when.getTime() && privateMode(jdir, 0o700) && privateMode(path.join(jdir, 'job.json'), 0o600) && privateMode(a1, 0o600) && fs.existsSync(a1) && fs.statSync(a1).size === fs.statSync(attachFile).size && job.files.length === 1 && job.files[0].file === 'a1' && job.files[0].filename === 'smoke-icon.png' && job.sig.mode === 'snapshot' && sigFiles.includes('meta.json') && sigFiles.some((n) => /^footer\./.test(n)) && !JSON.stringify(job).includes(dir), job && { sendAt: job.sendAt === when.getTime(), files: job.files, sig: job.sig, sigFiles, modes: [jdir, path.join(jdir, 'job.json'), a1].map((p) => (modeOf(p) === null ? null : modeOf(p).toString(8))) });
+    // "Agendados" no painel (contagem 1); a visão lista o agendado e o leitor tem as ações
+    const panel = await waitFor(async () => {
+      const s = await view.state();
+      return s && s.scheduled && s.scheduled.count === 1 && s.scheduled.shown ? s.scheduled : null;
+    }, 5000);
+    const inView = await openScheduledView();
+    const row = job ? (await waitFor(async () => (await schedList()).find((j) => j.id === job.id), 5000)) : null;
+    const opened = job ? await openJobRow(job.id) : null;
+    const head = ((await view.state()) || {}).schedHead;
+    ok('schedFolderShows', !!panel && inView && !!row && row.status === 'Agendado' && row.attachments === 1 && row.subject === SCHED.first && !!opened && ['sendNow', 'edit', 'reschedule', 'cancel', 'delete'].every((a) => opened.actions.includes(a)) && /^Agendados/.test(String(head)), { panel, row, actions: opened && opened.actions, head });
+    await shot('mail-scheduled.png', wc);
+    // Na hora (na Entrada): a pasta do agendado sai uma vez só e nunca antes; uma cópia na Entrada e uma em Enviados
+    await openFolder('INBOX');
+    let goneAt = null;
+    if (jdir) {
+      await waitFor(() => !fs.existsSync(jdir), Math.max(0, when.getTime() - Date.now()) + 90000, 300);
+      if (!fs.existsSync(jdir)) goneAt = Date.now();
+    }
+    const arrived = goneAt ? await findById('INBOX', SCHED.first, job.message.messageId) : null;
+    const inSent = goneAt ? await findById(pathOf('sent', 'Sent'), SCHED.first, job.message.messageId) : null;
+    if (arrived && inSent) await delay(3000);
+    const copies = arrived ? [await countIn('INBOX', SCHED.first), await countIn(pathOf('sent', 'Sent'), SCHED.first)] : [0, 0];
+    ok('schedSentOnce', !!goneAt && goneAt >= when.getTime() && copies[0] === 1 && copies[1] === 1, { goneAt: goneAt && goneAt - when.getTime(), copies });
+    const message = arrived ? await engine('open', { folder: 'INBOX', uid: arrived.uid, markSeen: false }) : null;
+    ok('schedArrivesWithSnapshot', !!message && /<div class="palette-signature">/.test(message.html || '') && /src="data:image\/png;base64,/.test(message.html || '') && (message.attachments || []).some((a) => a.filename === 'smoke-icon.png' && !a.inline && a.size === fs.statSync(attachFile).size), message && { attachments: (message.attachments || []).map((a) => [a.filename, a.inline, a.size]) });
+    schedFirstUid = arrived ? arrived.uid : null;
+    const note = await waitFor(() => (mail.notified || []).slice(notifiedBefore).find((n) => job && n.scheduled === job.id), 10000);
+    ok('schedNotified', !!note && /^E-mail agendado enviado · /.test(String(note.title)) && /^Para /.test(String(note.body)) && String(note.body).endsWith(`: ${SCHED.first}`), note && { title: note.title, body: note.body, suppressed: note.suppressed });
+    const hidden = await waitFor(async () => {
+      const s = await view.state();
+      return s && s.scheduled && s.scheduled.count === 0 && !s.scheduled.shown;
+    }, 8000);
+    ok('schedFolderHides', !!hidden);
+    fs.rmSync(imgDir, { recursive: true, force: true });
+  });
+
+  await step('agendados', async () => {
+    if (await composeOpen()) await discardCompose();
+    const sentPath = pathOf('sent', 'Sent');
+    // 1. Resposta agendada com a assinatura de imagem; a conta volta a "Só texto" antes da hora: sai com o instantâneo
+    const original = schedFirstUid || receivedUid;
+    const reSubject = `Re: ${schedFirstUid ? SCHED.first : sentSubject}`;
+    let replyJob = null;
+    let replyWhen = null;
+    await openFolder('INBOX');
+    if (original && (await openMessage(original))) {
+      await action('reply');
+      if (await waitFor(composeOpen, 5000)) {
+        const placed = await waitFor(async () => ((await view.state()) || {}).composeSig === 'placed', 6000);
+        const body = await view.js(`document.querySelector('#compose [name="body"]').value`);
+        await setCompose({ body: `Resposta agendada do smoke.${body}` });
+        await view.click('#compose-later');
+        if (await schedModal()) {
+          replyWhen = nextSlot();
+          await pickAt(replyWhen);
+        }
+        await waitFor(async () => !(await composeOpen()), 20000, 200);
+        replyJob = await waitFor(() => jobBySubject(reSubject), 5000);
+        ok('schedReplyScheduled', !!placed && !!replyJob && replyJob.sig.mode === 'snapshot' && !!replyJob.message.replyTo && !!replyJob.message.inReplyTo, replyJob ? { sig: replyJob.sig, replyTo: replyJob.message.replyTo, original } : { placed: !!placed });
+      } else ok('schedReplyScheduled', false, 'o editor não abriu');
+    } else ok('schedReplyScheduled', false, 'a mensagem não abriu');
+    if (await identityModal()) {
+      await view.click('#identity-kind-text');
+      await view.set('#identity-signature', 'Equipe Palette (smoke)');
+      await identitySave();
+    }
+    const textOnly = await waitFor(() => !(manager.find(id).mail || {}).sig && !fs.existsSync(path.join(userData, 'mail', 'signatures', id)), 5000);
+    const stillWaiting = !!replyJob && !jobGone(replyJob) && fs.existsSync(path.join(schedRoot, replyJob.id, 'sig', 'meta.json'));
+    ok('schedSnapshotSurvivesTextOnly', !!textOnly && stillWaiting, { textOnly: !!textOnly, stillWaiting });
+    // 2. Desfazer: o editor volta com a mensagem; o agendado sai da lista e, descartado o editor, do disco
+    await composeNew(SCHED.undo);
+    const undoJob = await scheduleOpenCompose(SCHED.undo);
+    const undoToast = await waitToast((t) => /^Agendado para /.test(t));
+    const clicked = await clickUndo();
+    const back = await waitFor(async () => (await composeOpen()) && (await subjectField()) === SCHED.undo, 8000);
+    const undoDisk = undoJob ? readJob(undoJob.id) : null;
+    const offList = !!undoJob && !((mail.scheduler.list(id).value || {}).list || []).some((j) => j.id === undoJob.id);
+    await discardCompose();
+    const undoGone = undoJob ? await waitFor(() => jobGone(undoJob), 8000) : null;
+    ok('schedUndo', !!undoJob && !!undoToast && clicked === true && !!back && !!undoDisk && undoDisk.state === 'editing' && undoDisk.canceled === true && offList && !!undoGone, { job: !!undoJob, toast: undoToast, clicked, back: !!back, state: undoDisk && undoDisk.state, canceled: undoDisk && undoDisk.canceled, offList, gone: !!undoGone });
+    // 3. Editar: o leitor desliga as ações e o título do editor diz quando sai; Reagendar no editor regrava o mesmo
+    // agendado; fechar (×) o editor de outro Editar devolve o agendado como estava
+    await composeNew(SCHED.edit);
+    const editJob = await scheduleOpenCompose(SCHED.edit, 'afternoon');
+    await openScheduledView();
+    const editOpen = editJob ? await openJobRow(editJob.id) : null;
+    await schedAction('edit');
+    const editor = await waitFor(async () => (await composeOpen()) && /^Mensagem agendada · /.test(String(await view.text('#compose-title'))), 8000);
+    const editingDisk = editJob ? (readJob(editJob.id) || {}).state : null;
+    const readerOff = await waitFor(async () => {
+      const s = await view.state();
+      return !!(s && s.schedOpen && s.schedOpen.actions.length && s.schedOpen.actions.every((a) => a.endsWith(':off')));
+    }, 4000);
+    await setCompose({ subject: SCHED.edited });
+    await view.click('#compose-later');
+    let reTitle = null;
+    if (await schedModal()) {
+      reTitle = await view.text('.sched-modal h2');
+      await view.click('.sched-modal [data-preset="morning"]');
+      await view.click('#sched-ok');
+    }
+    await waitFor(async () => !(await composeOpen()), 20000, 200);
+    const edited = editJob
+      ? await waitFor(() => {
+        const j = readJob(editJob.id);
+        return j && j.state === 'scheduled' && j.message.subject === SCHED.edited ? j : null;
+      }, 8000)
+      : null;
+    ok('schedEditInEditor', !!editOpen && !!editor && editingDisk === 'editing' && !!readerOff && reTitle === 'Reagendar envio' && !!edited && new Date(edited.sendAt).getHours() === 8 && edited.message.messageId === editJob.message.messageId, { open: !!editOpen, editor: !!editor, editingDisk, readerOff: !!readerOff, reTitle, sendAtHour: edited && new Date(edited.sendAt).getHours() });
+    let closedBack = null;
+    if (editJob && (await openJobRow(editJob.id))) {
+      await schedAction('edit');
+      if (await waitFor(composeOpen, 8000)) {
+        await view.click('#compose-close');
+        if (await waitFor(() => view.visible('#confirm-ok'), 1500)) await view.click('#confirm-ok');
+        closedBack = await waitFor(async () => !(await composeOpen()) && (readJob(editJob.id) || {}).state === 'scheduled', 8000);
+      }
+    }
+    ok('schedEditCloseRestores', !!closedBack, editJob && readJob(editJob.id) && readJob(editJob.id).state);
+    // 4. Reagendar… no leitor (outro horário) e Enviar agora: sai uma vez, com o assunto editado
+    let moved = null;
+    if (editJob && (await openJobRow(editJob.id))) {
+      await schedAction('reschedule');
+      if (await schedModal()) {
+        await view.click('.sched-modal [data-preset="afternoon"]');
+        await view.click('#sched-ok');
+      }
+      moved = await waitFor(() => {
+        const j = readJob(editJob.id);
+        return j && j.state === 'scheduled' && new Date(j.sendAt).getHours() === 13 ? j : null;
+      }, 8000);
+      if (await openJobRow(editJob.id)) await schedAction('sendNow');
+    }
+    const sentNow = editJob ? await waitFor(() => jobGone(editJob), 60000, 500) : null;
+    const nowArrived = sentNow ? await findById('INBOX', SCHED.edited, editJob.message.messageId) : null;
+    if (nowArrived) await delay(3000);
+    const nowToast = await waitToast((t) => t === 'Mensagem enviada' || /^Sem conexão agora/.test(t), 3000);
+    ok('schedRescheduleAndSendNow', !!moved && !!sentNow && !!nowArrived && (await countIn('INBOX', SCHED.edited)) === 1, { moved: !!moved, sentNow: !!sentNow, arrived: !!nowArrived, toast: nowToast });
+    // 5. Cancelar envio (no leitor): o editor abre com a mensagem e ela sai de Agendados; descartar apaga
+    await composeNew(SCHED.cancel);
+    const cancelJob = await scheduleOpenCompose(SCHED.cancel);
+    await openScheduledView();
+    if (cancelJob && (await openJobRow(cancelJob.id))) await schedAction('cancel');
+    const cancelBack = await waitFor(async () => (await composeOpen()) && (await subjectField()) === SCHED.cancel, 8000);
+    const cancelHidden = !!cancelJob && !!(await waitFor(async () => !(await schedList()).some((j) => j.id === cancelJob.id) && !((mail.scheduler.list(id).value || {}).list || []).some((j) => j.id === cancelJob.id), 5000));
+    await discardCompose();
+    const cancelGone = cancelJob ? await waitFor(() => jobGone(cancelJob), 8000) : null;
+    ok('schedCancelSend', !!cancelJob && !!cancelBack && cancelHidden && !!cancelGone, { job: !!cancelJob, back: !!cancelBack, hidden: cancelHidden, gone: !!cancelGone });
+    // 6. Excluir (pergunta antes, começando no Cancelar)
+    await composeNew(SCHED.del);
+    const delJob = await scheduleOpenCompose(SCHED.del);
+    await openScheduledView();
+    if (delJob && (await openJobRow(delJob.id))) await schedAction('delete');
+    const asked = await confirmShown();
+    if (asked) await view.click('#confirm-ok');
+    const delGone = delJob ? await waitFor(() => jobGone(delJob), 8000) : null;
+    const delToast = await waitToast((t) => t === 'Mensagem agendada excluída', 4000);
+    ok('schedDelete', !!delJob && !!asked && asked.ok === 'Excluir' && asked.focus === 'confirm-cancel' && !!delGone && !!delToast, { job: !!delJob, asked, gone: !!delGone, toast: !!delToast });
+    // 7. A resposta: sai na hora com a imagem do instantâneo acima da citação; o original fica respondido
+    if (replyJob) {
+      await openFolder('INBOX');
+      await waitFor(() => jobGone(replyJob), Math.max(0, replyWhen.getTime() - Date.now()) + 90000, 500);
+      const reply = jobGone(replyJob) ? await findById('INBOX', reSubject, replyJob.message.messageId) : null;
+      const full = reply ? await engine('open', { folder: 'INBOX', uid: reply.uid, markSeen: false }) : null;
+      const h = (full && full.html) || '';
+      const sigAt = h.indexOf('palette-signature');
+      const quoteAt = h.indexOf('escreveu:');
+      const ref = replyJob.message.replyTo;
+      const answered = full && ref ? await waitFor(async () => ((await engine('list', { folder: ref.folder, limit: 60 })).messages.find((m) => m.uid === ref.uid) || {}).answered === true, 15000, 700) : null;
+      ok('schedReplySnapshotSig', !!full && sigAt >= 0 && /src="data:image\/png;base64,/.test(h) && (quoteAt < 0 || sigAt < quoteAt) && !!answered, full ? { sig: sigAt >= 0, img: /data:image\/png/.test(h), order: [sigAt, quoteAt], answered: !!answered } : { gone: jobGone(replyJob) });
+    } else ok('schedReplySnapshotSig', false, 'sem a resposta agendada');
+    // 8. Escritos à mão, como uma queda os deixaria, e lidos pelo agendador (rescan: só o smoke chama)
+    const now0 = Date.now();
+    const mid = () => `<${crypto.randomUUID()}@palette.test>`;
+    const handJob = (subject, extra = {}, messageId = mid()) => {
+      const job = { v: 1, id: crypto.randomUUID(), account: id, serverKey: null, createdAt: now0 - 31 * 3600000, updatedAt: now0, sendAt: now0 - 60000, state: 'scheduled', attempts: 0, firstTryAt: null, lastAttemptAt: null, nextTry: null, lastError: null, lateBy: null, heldReason: null, resent: 0, retries: 0, canceled: false, before: null, corrupt: false, message: { to: self, cc: [], bcc: [], subject, text: 'Agendado escrito à mão pelo smoke.', inReplyTo: null, references: [], replyTo: null, messageId }, files: [], sig: { mode: 'none' }, forwarded: false, ...extra };
+      fs.mkdirSync(path.join(schedRoot, job.id), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(schedRoot, job.id, 'job.json'), JSON.stringify(job), { mode: 0o600 });
+      return job;
+    };
+    // "sending" que já saiu: enviado pelo motor (cópia em Enviados) e o motor reiniciado (não lembra de ter enviado)
+    const alreadyId = mid();
+    const pre = await sendDirect(outgoing(SCHED.sentAlready, alreadyId, 'Agendado escrito à mão pelo smoke.'));
+    const preSent = pre && pre.ok ? await findById(sentPath, SCHED.sentAlready, alreadyId) : null;
+    const mark = viewEvents.length;
+    await mail.restartWorker();
+    const online = await waitFor(() => stateName() === 'online' && viewEvents.slice(mark).some((e) => e.name === 'state' && e.state === 'online'), 40000, 300);
+    const sending = { state: 'sending', attempts: 1, firstTryAt: now0 - 60000, lastAttemptAt: now0 - 60000 };
+    const hand = {
+      already: handJob(SCHED.sentAlready, sending, alreadyId),
+      unsent: handJob(SCHED.unsent, sending),
+      late2h: handJob(SCHED.late2h, { sendAt: now0 - 2 * 3600000 }),
+      late30h: handJob(SCHED.late30h, { sendAt: now0 - 30 * 3600000 }),
+    };
+    const notifiedMark = (mail.notified || []).length;
+    const added = mail.scheduler.rescan();
+    await waitFor(() => jobGone(hand.already) && jobGone(hand.late2h) && (readJob(hand.unsent.id) || {}).state === 'uncertain' && (readJob(hand.late30h.id) || {}).state === 'held', 60000, 500);
+    const notes = () => (mail.notified || []).slice(notifiedMark);
+    await delay(3000);
+    const alreadyCopies = [await countIn('INBOX', SCHED.sentAlready), await countIn(sentPath, SCHED.sentAlready)];
+    ok('schedSendingAlreadySent', added === 4 && !!preSent && !!online && jobGone(hand.already) && alreadyCopies[0] === 1 && alreadyCopies[1] === 1 && notes().some((n) => n.scheduled === hand.already.id && /^E-mail agendado enviado/.test(n.title)), { added, preSent: !!preSent, online: !!online, gone: jobGone(hand.already), copies: alreadyCopies });
+    const unsentNote = notes().find((n) => n.scheduled === hand.unsent.id && n.failure);
+    ok('schedSendingUncertain', (readJob(hand.unsent.id) || {}).state === 'uncertain' && (await countIn('INBOX', SCHED.unsent)) === 0 && !!unsentNote && unsentNote.body === 'Não deu para confirmar o envio. Ele continua em Agendados.', { state: (readJob(hand.unsent.id) || {}).state, note: unsentNote && unsentNote.body });
+    const late2hArrived = jobGone(hand.late2h) ? await findById('INBOX', SCHED.late2h, hand.late2h.message.messageId, 20000) : null;
+    const lateNote = notes().find((n) => n.scheduled === hand.late2h.id);
+    ok('schedLate2hSent', !!late2hArrived && !!lateNote && /^Enviado com atraso · /.test(String(lateNote.title)), { arrived: !!late2hArrived, note: lateNote && lateNote.title });
+    const held = readJob(hand.late30h.id);
+    const heldNote = notes().find((n) => n.scheduled === hand.late30h.id && n.failure);
+    ok('schedLate30hHeld', !!held && held.state === 'held' && held.heldReason === 'late' && (await countIn('INBOX', SCHED.late30h)) === 0 && !!heldNote && /^Passou mais de um dia do horário agendado/.test(heldNote.body), { state: held && held.state, reason: held && held.heldReason, note: heldNote && heldNote.body });
+    // O "!" âmbar no painel; o clique no aviso do atrasado abre Agendados nele, com o chip e as ações
+    const alert = await waitFor(async () => (((await view.state()) || {}).scheduled || {}).alert === true, 5000);
+    await openFolder('INBOX');
+    if (heldNote && typeof heldNote.onClick === 'function') await heldNote.onClick();
+    const heldOpen = await waitFor(async () => {
+      const s = await view.state();
+      return s && s.schedOpen && s.schedOpen.id === hand.late30h.id && s.schedOpen.actions.length ? s : null;
+    }, 8000);
+    const heldRow = heldOpen && (heldOpen.sched || []).find((j) => j.id === hand.late30h.id);
+    ok('schedFailureClickOpens', !!alert && !!heldOpen && !!heldRow && heldRow.status === 'Atrasado — aguardando você' && ['sendNow', 'edit', 'reschedule', 'cancel', 'delete'].every((a) => heldOpen.schedOpen.actions.includes(a)), { alert: !!alert, row: heldRow, actions: heldOpen && heldOpen.schedOpen.actions });
+    await shot('mail-scheduled-held.png', wc);
+    await schedAction('delete');
+    if (await confirmShown()) await view.click('#confirm-ok');
+    const heldGone = await waitFor(() => jobGone(hand.late30h), 8000);
+    // Incerto: Conferir em Enviados (não está) e Enviar mesmo assim (pergunta, começando no Cancelar): sai uma vez
+    const unOpen = await openJobRow(hand.unsent.id);
+    const unActions = unOpen ? unOpen.actions : [];
+    await schedAction('check');
+    const checkToast = await waitToast((t) => t === 'Não está em Enviados.', 20000);
+    await waitFor(async () => {
+      const s = await view.state();
+      return s && s.schedOpen && s.schedOpen.actions.includes('sendAnyway');
+    }, 5000);
+    await schedAction('sendAnyway');
+    const confirm = await confirmShown();
+    if (confirm) await view.click('#confirm-ok');
+    const unsentGone = await waitFor(() => jobGone(hand.unsent), 60000, 500);
+    const unsentArrived = unsentGone ? await findById('INBOX', SCHED.unsent, hand.unsent.message.messageId) : null;
+    if (unsentArrived) await delay(3000);
+    ok('schedUncertainCheckAndSend', !!heldGone && unActions.includes('check') && unActions.includes('sendAnyway') && !unActions.includes('sendNow') && !!checkToast && !!confirm && confirm.ok === 'Enviar mesmo assim' && confirm.focus === 'confirm-cancel' && !!unsentArrived && (await countIn('INBOX', SCHED.unsent)) === 1, { heldGone: !!heldGone, actions: unActions, checkToast: !!checkToast, confirm, arrived: !!unsentArrived });
+    await openFolder('INBOX');
+    // 9. Um agendado para amanhã fica para a etapa "remover" (sai com a conta)
+    keepJob = handJob(SCHED.keep, { sendAt: Date.now() + 20 * 3600000, createdAt: Date.now() });
+    ok('schedKeepLoaded', mail.scheduler.rescan() === 1 && mail.scheduledCount(id) === 1, mail.scheduledCount(id));
+    // 10. calls.log: os passos do agendador só com códigos e contagens
+    const log = fs.existsSync(callsLog) ? fs.readFileSync(callsLog).subarray(logStart).toString('utf8') : '';
+    const lines = log.split('\n').filter((l) => /agendad/.test(l));
+    const leaks = [...Object.values(SCHED), 'Ana Teste', 'smoke-icon', 'rodape-agendado', 'Logo do agendado', 'Resposta agendada', 'escrito à mão', 'Enviar mais tarde.'].filter((t) => lines.some((l) => l.includes(t)));
+    ok('schedCallsLog', /agendado criado anexos=1 assinatura=snapshot/.test(log) && /agendado enviado/.test(log) && /agendado conferido em Enviados resultado=saiu/.test(log) && /agendado conferido em Enviados resultado=não está/.test(log) && /agendado esperando você motivo=late/.test(log) && /atraso=/.test(log) && !leaks.length, { lines: lines.length, leaks });
+  });
+
+  // ---------- 12d'''. Agendado com o SMTP fora do ar (1.6.0): uma 2ª conta, com endereço próprio e a mesma caixa da ana,
+  // nasce com o SMTP num proxy TCP local que repassa ao servidor de teste. O proxy fecha a porta (conexão recusada): o
+  // agendado fica "Sem conexão — tenta de novo às …" (recuo de 1 min); a porta volta e ele sai uma vez só. A configuração
+  // da conta nunca muda (servidor/usuário mudou = esperando você); a conta sai no fim. ----------
+  await step('agendado sem conexão', async () => {
+    if (await composeOpen()) await discardCompose();
+    const stored = manager.find(id).mail;
+    const proxy = await startSmtpProxy(stored.smtp.host, stored.smtp.port);
+    const subject = `Palette smoke sem conexao ${stamp}`;
+    const messageId = `<${crypto.randomUUID()}@palette.test>`;
+    let id2 = null;
+    try {
+      await proxy.down(); // fora do ar desde antes do horário
+      const server = (s) => ({ host: s.host, port: s.port, security: s.security, user: s.user });
+      const config = {
+        email: 'ana.agendada@palette.test',
+        displayName: 'Ana Agendada',
+        signature: '',
+        imap: server(stored.imap),
+        smtp: { ...server(stored.smtp), host: '127.0.0.1', port: proxy.port },
+        provider: null,
+        pins: { imap: stored.pins.imap, smtp: stored.pins.smtp || stored.pins.imap },
+      };
+      id2 = await shellJs(`window.palette.add(${JSON.stringify({ service: 'mail', name: 'Agendada (smoke)', mail: config, password })})`);
+      if (typeof id2 !== 'string') throw new Error('a 2ª conta não foi criada');
+      manager.select(id);
+      const state2 = () => {
+        const st = mail.state(id2);
+        return typeof st === 'string' ? st : st && st.state;
+      };
+      const online = await waitFor(() => state2() === 'online', 40000, 300);
+      const keyBefore = JSON.stringify(manager.find(id2).mail.smtp);
+      const r = await mail.scheduler.schedule(id2, { message: { to: self, cc: [], bcc: [], subject, text: 'Agendado do smoke com o SMTP fora do ar.', messageId }, sendAt: Date.now() + schedMinLead() + 2000 });
+      const jid = r && r.ok ? r.value.id : null;
+      const job = () => (jid ? readJob(jid) : null);
+      // Na hora: a conexão é recusada → recuo, nada enviado
+      const retry = jid ? await waitFor(() => (job() && job().state === 'retry' ? job() : null), schedMinLead() + 60000, 300) : null;
+      // A conta na tela (como quem confere): Agendados dela, clicado até a pasta aparecer e abrir
+      const wc2 = manager.entries.get(id2) && manager.entries.get(id2).view.webContents;
+      const js2 = (code) => (wc2 && !wc2.isDestroyed() ? wc2.executeJavaScript(code, true).catch(() => null) : Promise.resolve(null));
+      if (retry) manager.select(id2);
+      let seen = null;
+      const chip = retry
+        ? await waitFor(async () => {
+            seen = await js2(`(() => { const s = window.__mailSmoke && window.__mailSmoke.state(); if (!s) return { smoke: false }; if (!Array.isArray(s.sched)) { const b = document.querySelector('#folders .sched-folder'); if (b) b.click(); return { view: s.view && s.view.kind, button: !!b }; } const row = s.sched.find((j) => j.id === ${JSON.stringify(jid)}); return { view: 'scheduled', status: row ? row.status : null }; })()`);
+            return seen && seen.status && /^Sem conexão — tenta de novo às \d\d:\d\d$/.test(seen.status) ? seen.status : null;
+          }, 15000, 300)
+        : null;
+      manager.select(id);
+      const backoff = !!retry && retry.nextTry - retry.lastAttemptAt >= 55000 && retry.nextTry - retry.lastAttemptAt <= 65000 && retry.retries === 1 && ['connect', 'offline'].includes(retry.lastError && retry.lastError.code);
+      ok('schedSmtpDownRetry', online && !!jid && backoff && !!chip && proxy.accepted() === 0 && (await countIn('INBOX', subject)) === 0, { online: !!online, scheduled: r && (r.ok || r.error), retry: retry && { state: retry.state, retries: retry.retries, gap: retry.nextTry - retry.lastAttemptAt, code: retry.lastError && retry.lastError.code }, chip, seen: chip ? undefined : seen, accepted: proxy.accepted() });
+      // O servidor volta: sai no próximo recuo, uma vez só (e a conta continua com a mesma configuração)
+      await proxy.up();
+      const gone = jid ? await waitFor(() => !fs.existsSync(path.join(schedRoot, jid)), 90000, 500) : null;
+      const arrived = gone ? await findById('INBOX', subject, messageId, 30000) : null;
+      if (arrived) await delay(4000);
+      const copies = arrived ? await countIn('INBOX', subject) : 0;
+      const same = !!manager.find(id2) && JSON.stringify(manager.find(id2).mail.smtp) === keyBefore;
+      ok('schedSmtpBackSentOnce', !!gone && !!arrived && copies === 1 && proxy.accepted() >= 1 && same, { gone: !!gone, arrived: !!arrived, copies, accepted: proxy.accepted(), sameConfig: same });
+      const log = fs.existsSync(callsLog) ? fs.readFileSync(callsLog).subarray(logStart).toString('utf8') : '';
+      ok('schedSmtpDownLog', /agendado falhou código=(connect|offline) tentativa=1 próxima=/.test(log) && !log.split('\n').some((l) => l.includes(subject) || l.includes('ana.agendada')), null);
+    } finally {
+      if (id2 && manager.find(id2)) await manager.remove(id2);
+      manager.select(id);
+      await proxy.close();
     }
   });
 
@@ -1459,7 +2473,7 @@ async function smokeMail({ result, dir, manager, mail, win, shellJs, delay, shot
     const profile = fs.readFileSync(path.join(userData, 'palette.json'), 'utf8');
     ok('profileNoPassword', !profile.includes(password));
     const log = fs.existsSync(callsLog) ? fs.readFileSync(callsLog).subarray(logStart).toString('utf8') : '';
-    const forbidden = [password, 'senha-errada-do-smoke', sentSubject, ...Object.values(SUBJECTS), 'texto grande do smoke', 'Reenvio do mesmo editor', 'Mensagem curta do smoke', 'Envio durante o motor travado', FIXTURES.tracking, FIXTURES.attachments, FIXTURES.latin1Text, 'Mensagem de enchimento', 'golpe.exemplo', 'carla@exemplo', 'jose@exemplo'];
+    const forbidden = [password, 'senha-errada-do-smoke', sentSubject, ...Object.values(SUBJECTS), 'texto grande do smoke', 'Reenvio do mesmo editor', 'Mensagem curta do smoke', 'Envio durante o motor travado', FIXTURES.tracking, FIXTURES.attachments, FIXTURES.latin1Text, 'Mensagem de enchimento', 'golpe.exemplo', 'carla@exemplo', 'jose@exemplo', 'rodape-gps', 'assinatura.htm', 'image001', 'Logo Palette', 'João Açúcar', 'assinatura-remota', 'Palette smoke assinatura', 'Orçamento smoke', 'Modelo smoke', 'orçamento de [serviço]', ...Object.values(SCHED), 'rodape-agendado', 'Logo do agendado', 'Resposta agendada do smoke', 'Agendado escrito à mão', 'Mensagem do smoke do Enviar mais tarde'];
     const leaks = forbidden.filter((text) => log.includes(text));
     if (/remetente\d{3}@/.test(log)) leaks.push('endereço de remetente');
     ok('callsLogNoContent', !leaks.length, leaks);
@@ -1468,8 +2482,12 @@ async function smokeMail({ result, dir, manager, mail, win, shellJs, delay, shot
 
   // ---------- 15. Remover a conta: segredo e motor esquecem ----------
   await step('remover', async () => {
+    // O agendado que ficou (etapa "agendados"): o aviso da remoção conta com ele e a pasta dele sai com a conta
+    const removeNote = mail.scheduledRemoveNote(id);
     await manager.remove(id);
     ok('accountRemoved', !manager.find(id) && !manager.entries.has(id));
+    const keepGone = keepJob ? await waitFor(() => jobGone(keepJob), 8000) : null;
+    ok('schedRemovedWithAccount', removeNote === '1 e-mail agendado será descartado.' && !!keepGone, { removeNote, kept: !!keepJob, gone: !!keepGone });
     ok('secretRemoved', !!(await waitFor(() => !fs.existsSync(secretFile), 8000)));
     // O motor esqueceu de verdade: um pedido pela conta removida falha (antes do 'forget' na fila, ainda responderia).
     // O estado do serviço não serve: onAccountRemoved o apaga na hora, antes do 'forget' rodar.

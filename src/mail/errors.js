@@ -2,7 +2,9 @@
 // Erros do motor de e-mail: um código estável para a tela/barra decidir o que mostrar (contrato §2) e uma frase
 // curta em pt-BR. Nunca levam senha nem conteúdo de e-mail; o host/porta é do próprio usuário e pode aparecer.
 
-const CODES = ['auth', 'tls-untrusted', 'tls-expired', 'tls-pin', 'connect', 'protocol', 'not-found', 'too-large', 'invalid', 'offline', 'canceled', 'unknown'];
+// unsupported (1.6.0): o servidor recusou um critério ou operação que ele não tem (busca por etiqueta, por anexo…); a
+// conexão continua boa
+const CODES = ['auth', 'tls-untrusted', 'tls-expired', 'tls-pin', 'connect', 'protocol', 'not-found', 'too-large', 'invalid', 'offline', 'canceled', 'unsupported', 'unknown'];
 
 const DEFAULT_MESSAGES = {
   auth: 'O servidor recusou o usuário ou a senha.',
@@ -16,6 +18,7 @@ const DEFAULT_MESSAGES = {
   invalid: 'Dados inválidos.',
   offline: 'A conta de e-mail está sem conexão no momento.',
   canceled: 'A operação foi cancelada.',
+  unsupported: 'O servidor não aceita isso.',
   unknown: 'Erro inesperado no e-mail.',
 };
 
@@ -279,15 +282,20 @@ function mapError(err, ctx = {}) {
   if (err && String(err.serverResponseCode || '').toUpperCase() === 'NONEXISTENT') return mailError('not-found', 'A pasta não existe mais no servidor.');
   if (String(err && err.serverResponseCode || '').toUpperCase() === 'TRYCREATE') return mailError('not-found', 'A pasta de destino não existe no servidor.');
 
-  // Tamanho
-  if (codes.includes('EMESSAGE') || codes.includes('LiteralTooLarge') || codes.includes('ResponseTooLarge') || (smtp && Number(err.responseCode) === 552)) {
+  // Tamanho. O "Message failed" (EMESSAGE) do nodemailer é qualquer recusa do servidor depois do DATA: só é tamanho
+  // sem resposta do servidor (o limite do próprio nodemailer), com 552 ou quando a resposta fala de tamanho — limite de
+  // envios, recusa passageira e spam seguem para as recusas do SMTP abaixo (1.6.0: o agendador decide por elas)
+  const smtpCode = smtp ? Number(err && err.responseCode) || 0 : 0;
+  const sizeReply = smtpCode === 552 || SMTP_SIZE_RE.test(serverText(err));
+  if ((codes.includes('EMESSAGE') && (!smtpCode || sizeReply)) || codes.includes('LiteralTooLarge') || codes.includes('ResponseTooLarge') || (smtp && smtpCode === 552)) {
     return mailError('too-large', smtp ? 'O servidor de envio recusou a mensagem pelo tamanho.' : 'A mensagem é grande demais.');
   }
 
-  // Envio: destinatários recusados
-  if (smtp && (codes.includes('EENVELOPE') || codes.includes('EMAXRECIPIENTS'))) {
+  // Envio: destinatários recusados (recusa passageira 4xx ou limite de envios no MAIL FROM/RCPT não são endereço errado)
+  if (smtp && (codes.includes('EENVELOPE') || codes.includes('EMAXRECIPIENTS')) && !(smtpCode >= 400 && smtpCode < 500) && !SEND_LIMIT_RE.test(serverText(err))) {
     return mailError('invalid', 'O servidor de envio recusou os destinatários. Confira os endereços.');
   }
+  if (smtp && smtpCode >= 400 && smtpCode < 600 && SEND_LIMIT_RE.test(serverText(err))) return mailError('protocol', `${label} chegou ao limite de envios (código ${smtpCode}) — tente de novo mais tarde.`);
   if (smtp && Number(err.responseCode) >= 500) return mailError('protocol', `${label} recusou a mensagem (código ${Number(err.responseCode)}).`);
   if (smtp && Number(err.responseCode) >= 400) return mailError('protocol', `${label} não aceitou a mensagem agora (código ${Number(err.responseCode)}) — tente de novo em alguns minutos.`);
 
@@ -303,6 +311,46 @@ function mapError(err, ctx = {}) {
   return mailError('unknown');
 }
 
+// Recusas do servidor ao criar, renomear, apagar ou marcar uma pasta (1.6.0): o código de resposta (RFC 5530) decide;
+// sem código, o texto em inglês que os servidores usam. Rede, certificado e prazo não passam por aqui (mapError).
+const FOLDER_CODES = {
+  ALREADYEXISTS: ['invalid', 'Já existe uma pasta com esse nome.'],
+  CANNOT: ['protocol', 'O servidor não aceita esse nome de pasta.'],
+  NOPERM: ['protocol', 'Sem permissão para mexer nesta pasta.'],
+  NONEXISTENT: ['not-found', 'A pasta não existe mais no servidor.'],
+  TRYCREATE: ['not-found', 'A pasta não existe mais no servidor.'],
+  LIMIT: ['protocol', 'O servidor chegou ao limite de pastas.'],
+  OVERQUOTA: ['protocol', 'A caixa de e-mail está cheia.'],
+  INUSE: ['offline', 'A pasta está em uso no servidor — tente de novo em instantes.'],
+};
+const FOLDER_TEXTS = [
+  [/already exists|exists already|duplicate/i, 'ALREADYEXISTS'],
+  [/permission|not allowed|denied|forbidden|read-?only/i, 'NOPERM'],
+  [/does ?n[o']t exist|not exist|no such|unknown mailbox|not found/i, 'NONEXISTENT'],
+  [/has (?:sub-?folders|children|inferior)|not empty|delete them first/i, 'CHILDREN'],
+  [/invalid|bad (?:mailbox )?name|illegal|not valid/i, 'CANNOT'],
+];
+
+/**
+ * Recusa (NO/BAD) de um comando de pasta → MailError com a frase da tabela; null se não for recusa do servidor (rede,
+ * prazo, MailError…: quem chama deixa seguir como veio). fallback: a frase quando nada casa.
+ */
+function mapFolderError(err, fallback = 'O servidor recusou a operação na pasta.') {
+  if (!err || typeof err !== 'object' || err instanceof MailError) return null;
+  if (err.responseStatus !== 'NO' && err.responseStatus !== 'BAD' && !err.serverResponseCode) return null;
+  const rc = String(err.serverResponseCode || '').toUpperCase();
+  let key = FOLDER_CODES[rc] ? rc : null;
+  if (!key) {
+    const text = serverText(err);
+    const hit = FOLDER_TEXTS.find(([re]) => re.test(text));
+    if (hit && hit[1] === 'CHILDREN') return mailError('protocol', 'O servidor não apaga pasta que ainda tem subpastas.');
+    key = hit ? hit[1] : null;
+  }
+  if (!key) return mailError('protocol', fallback);
+  const [code, message] = FOLDER_CODES[key];
+  return mailError(code, message);
+}
+
 /** Resumo do erro para o log (sem texto do servidor, sem endereços): só códigos. */
 function logCodes(err) {
   const codes = errorCodes(err);
@@ -315,10 +363,30 @@ function logCodes(err) {
   return all.length ? all.join(',') : (err && err.name) || 'erro';
 }
 
+// Envio recusado pelo servidor por limite de envios (Gmail 5.4.5 "Daily user sending limit exceeded", Outlook
+// SubmissionQuotaExceeded, provedores brasileiros "limite de envio"): o agendado espera 1 h antes de tentar de novo
+const SMTP_SIZE_RE = /\b5\.3\.4\b|\bsize\b|too (large|big)|tamanho/i;
+const SEND_LIMIT_RE = /\b5\.4\.5\b|sending (limit|quota)|limit (exceeded|reached)|quota ?exceeded|submissionquota|daily (user )?(sending|limit)|hourly (sending )?limit|rate.?limit(ed)?|too many (messages|mails|e-?mails)|limite (de envio|de mensagens|di[aá]rio|por hora)/i;
+
+/**
+ * Dica para quem tenta de novo um envio que o SMTP recusou (enviar mais tarde, 1.6.0): 'limit' (limite de envios do
+ * servidor: esperar 1 h), 'later' (recusa passageira, 4xx), 'refused' (recusa definitiva, 5xx) ou null (não foi uma
+ * resposta do servidor). Só olha o código e o texto da resposta (nunca vai para o log).
+ */
+function smtpRetryHint(err) {
+  if (!err || typeof err !== 'object') return null;
+  const rc = Number(err.responseCode) || 0;
+  if (rc < 400 || rc > 599) return null;
+  if (SEND_LIMIT_RE.test(serverText(err))) return 'limit';
+  return rc < 500 ? 'later' : 'refused';
+}
+
 module.exports = {
+  smtpRetryHint,
   MailError,
   mailError,
   mapError,
+  mapFolderError,
   certCode,
   isExpiredCertCode,
   errorCodes,

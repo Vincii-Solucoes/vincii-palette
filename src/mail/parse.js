@@ -4,6 +4,7 @@
 // (e-mails brasileiros antigos), e os resumos da lista a partir do ENVELOPE/FLAGS/BODYSTRUCTURE do FETCH.
 const { Transform } = require('node:stream');
 const { MailParser } = require('mailparser');
+const { KEYWORD_RE, REF_ID_RE, THREAD_ID_RE } = require('./criteria');
 
 const INLINE_IMAGE_MAX = 2 * 1024 * 1024; // por imagem
 const INLINE_TOTAL_MAX = 10 * 1024 * 1024; // soma das trocas no HTML
@@ -265,22 +266,88 @@ function structureTextParts(structure) {
 // ---- lista ----
 
 /** Resumo do contrato a partir de uma linha do FETCH (uid, flags, envelope, bodyStructure, size, internalDate). */
+// ---- campos de conversa e etiquetas do resumo (1.6.0) ----
+
+const KEYWORDS_MAX = 12;
+const REFERENCES_KEEP_LAST = 9;
+// Prefixos de resposta e de encaminhamento (pt, en, de, nl, sv/no, fr, es), com contador opcional ("Re[2]:"); só os de
+// resposta contam para `reply`
+const SUBJECT_PREFIX_RE = /^\s*(re|res|resp|aw|sv|antw|enc|fwd?|fw|tr|rv|wg)\s*(?:\[\d{1,4}\]|\(\d{1,4}\))?\s*:\s*/i;
+const REPLY_PREFIXES = new Set(['re', 'res', 'resp', 'aw', 'sv', 'antw']);
+
+/**
+ * Assunto → { key, reply }: key = NFKC, minúsculas, sem invisíveis, espaços juntados e os prefixos de resposta e de
+ * encaminhamento tirados de novo e de novo (até 200 caracteres) — a chave que separa conversas de assuntos diferentes;
+ * reply = tirou um prefixo de resposta.
+ */
+function subjectInfo(subject) {
+  let s = String(subject == null ? '' : subject)
+    .normalize('NFKC')
+    .replace(/\p{Cf}/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  let reply = false;
+  for (let i = 0; i < 30; i++) {
+    const m = SUBJECT_PREFIX_RE.exec(s);
+    if (!m) break;
+    if (REPLY_PREFIXES.has(m[1].toLowerCase())) reply = true;
+    s = s.slice(m[0].length);
+  }
+  return { key: s.trim().slice(0, 200), reply };
+}
+
+/** Palavras-chave do Palette nas flags (etiquetas): minúsculas, sem repetir, só as que batem com KEYWORD_RE, até 12. */
+function keywordsOf(flags) {
+  const out = [];
+  for (const f of flags || []) {
+    if (typeof f !== 'string' || f.length > 60) continue;
+    const k = f.toLowerCase();
+    if (KEYWORD_RE.test(k) && !out.includes(k)) out.push(k);
+    if (out.length >= KEYWORDS_MAX) break;
+  }
+  return out;
+}
+
+/** Ids válidos (REF_ID_RE) de um cabeçalho de ids, na ordem. */
+const refIds = (v) => msgIdList(v).filter((id) => REF_ID_RE.test(id));
+const firstRefId = (v) => refIds(v)[0] || null;
+
+/** References para a conversa: a raiz (o 1º) e os 9 mais novos, só ids válidos. */
+function referencesFrom(headerValueText) {
+  const ids = [...new Set(refIds(headerValueText))];
+  if (ids.length <= REFERENCES_KEEP_LAST + 1) return ids;
+  return [ids[0], ...ids.slice(ids.length - REFERENCES_KEEP_LAST)];
+}
+
+const threadIdOf = (v) => (typeof v === 'string' && THREAD_ID_RE.test(v) ? v : null);
+
 function summaryFromFetch(row) {
   const env = row.envelope || {};
   const flags = row.flags || new Set();
   const from = addrList(env.from)[0] || addrList(env.sender)[0] || null;
+  const subject = cleanText(env.subject, 1000);
+  const subj = subjectInfo(subject);
   return {
     uid: row.uid,
     date: isoOrNull(env.date) || isoOrNull(row.internalDate),
     from,
     to: addrList(env.to).slice(0, 50),
     cc: addrList(env.cc).slice(0, 50),
-    subject: cleanText(env.subject, 1000),
+    subject,
     seen: flags.has('\\Seen'),
     flagged: flags.has('\\Flagged'),
     answered: flags.has('\\Answered'),
+    draft: flags.has('\\Draft'),
+    keywords: keywordsOf(flags),
     size: Number(row.size) || 0,
     hasAttachments: row.bodyStructure ? hasAttachments(row.bodyStructure) : false,
+    messageId: firstRefId(env.messageId),
+    inReplyTo: firstRefId(env.inReplyTo),
+    references: row.headers ? referencesFrom(headerValue(row.headers, 'references')) : [],
+    threadId: threadIdOf(row.threadId),
+    subjectKey: subj.key,
+    reply: subj.reply,
   };
 }
 
@@ -473,11 +540,151 @@ function headerValue(headersBuf, name) {
   return m ? m[1] : '';
 }
 
+// ---- trecho das mensagens da conversa (1.6.0) ----
+
+const SNIPPET_MAX = 200;
+const SNIPPET_PART_RE = /^\d{1,5}(?:\.\d{1,5}){0,20}$/;
+
+/**
+ * Parte de texto do trecho: a 1ª text/plain do corpo (fora anexos), senão a 1ª text/html, com a codificação e o
+ * charset da BODYSTRUCTURE. null = sem texto. O motor pede só os primeiros bytes dela (BODY.PEEK, sem marcar lida).
+ */
+function snippetSource(structure) {
+  let plain = null;
+  let html = null;
+  walkStructure(structure, (node, parentType) => {
+    if (isAttachmentPart(node, parentType) || node.disposition === 'attachment') return;
+    const info = (isHtml) => ({
+      part: String(node.part || '1'),
+      html: isHtml,
+      encoding: String(node.encoding || '').toLowerCase(),
+      charset: String((node.parameters && node.parameters.charset) || '').toLowerCase().slice(0, 40),
+    });
+    if (node.type === 'text/plain' && !plain) plain = info(false);
+    else if (node.type === 'text/html' && !html) html = info(true);
+  });
+  const pick = plain || html;
+  return pick && SNIPPET_PART_RE.test(pick.part) ? pick : null;
+}
+
+/** quoted-printable → bytes (o fim cortado no meio de um "=XX" sai). */
+function decodeQuotedPrintable(bytes) {
+  const s = bytes.toString('latin1').replace(/=\r?\n/g, '');
+  const out = Buffer.alloc(s.length);
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '=') {
+      const hex = s.slice(i + 1, i + 3);
+      if (/^[0-9A-Fa-f]{2}$/.test(hex)) {
+        out[n++] = parseInt(hex, 16);
+        i += 2;
+        continue;
+      }
+      if (i + 3 > s.length) break;
+    }
+    out[n++] = s.charCodeAt(i) & 0xff;
+  }
+  return out.subarray(0, n);
+}
+
+/** Bytes → texto pelo charset; UTF-8 (ou sem charset) tolera o caractere partido no fim e cai para windows-1252. */
+function decodeCharset(bytes, charset) {
+  const cs = String(charset || '').trim();
+  if (cs && !/^(utf-?8|us-ascii|ascii)$/i.test(cs)) {
+    try {
+      return new TextDecoder(cs).decode(bytes);
+    } catch {
+      // charset desconhecido: tenta como UTF-8 e windows-1252
+    }
+  }
+  const strict = new TextDecoder('utf-8', { fatal: true });
+  for (let cut = 0; cut <= 3 && cut < bytes.length; cut++) {
+    try {
+      return strict.decode(cut ? bytes.subarray(0, bytes.length - cut) : bytes);
+    } catch {
+      // tenta o próximo corte
+    }
+  }
+  return decodeAuto(bytes);
+}
+
+// Onde começa a citação (o trecho para ali): "Em … escreveu:" (pt, en, es, fr, de, it, nl), "-----Original Message-----",
+// a linha de traços do Outlook, encaminhada
+const ATTRIBUTION_RE = /^(?:(?:em|on|el|le|am|il|op)\s.{0,400}(?:escreveu|wrote|escribió|escribio|a écrit|schrieb|ha scritto|schreef)\s*:?|-{2,}\s*(?:original message|mensagem original|mensaje original|message d'origine|ursprüngliche nachricht)\s*-{2,}|_{10,}|-{5,}\s*(?:forwarded message|mensagem encaminhada|mensaje reenviado)\s*-*)$/i;
+const FROM_LINE_RE = /^\*?(?:de|from|von)\*?\s*:/i;
+const SENT_LINE_RE = /^\*?(?:enviad[ao](?: em)?|sent|data|date|gesendet)\*?\s*:/i;
+const SNIPPET_STRIP_RE = /[\p{Cf}\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu;
+
+/** Texto → trecho de até 200 caracteres sem as linhas citadas (">"), a atribuição e o que vem depois, nem a assinatura. */
+function snippetOf(text) {
+  const lines = String(text || '').slice(0, 64 * 1024).replace(/\r\n?/g, '\n').split('\n');
+  const keep = [];
+  let size = 0;
+  for (let i = 0; i < lines.length && size < SNIPPET_MAX * 2; i++) {
+    const raw = lines[i].replace(SNIPPET_STRIP_RE, '');
+    const line = raw.trim();
+    if (raw === '-- ' || line === '--') break; // assinatura
+    if (line.startsWith('>')) continue;
+    if (ATTRIBUTION_RE.test(line)) break;
+    // "Em qua., 3 de dez. de 2026 às 10:00, Ana <ana@…>" e o "escreveu:" na linha seguinte
+    if (/^(?:em|on|el|le|am)\s/i.test(line) && i + 1 < lines.length && /^(?:escreveu|wrote|escribió|a écrit|schrieb)\s*:\s*$/i.test(lines[i + 1].trim())) break;
+    // Cabeçalho do Outlook: "De:" com "Enviado:" logo abaixo
+    if (FROM_LINE_RE.test(line) && lines.slice(i + 1, i + 5).some((l) => SENT_LINE_RE.test(l.trim()))) break;
+    if (!line) continue;
+    keep.push(line);
+    size += line.length + 1;
+  }
+  return cleanText(keep.join(' ').replace(/\s+/g, ' '), SNIPPET_MAX);
+}
+
+/** Primeiros bytes da parte (BODY[part]<0.N>) + snippetSource → trecho limpo (texto puro, nunca HTML). */
+function snippetFromPart(buf, src) {
+  if (!buf || !src) return '';
+  let bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  if (src.encoding === 'base64') {
+    const b64 = bytes.toString('latin1').replace(/[^A-Za-z0-9+/]/g, '');
+    bytes = Buffer.from(b64.slice(0, b64.length - (b64.length % 4)), 'base64');
+  } else if (src.encoding === 'quoted-printable') bytes = decodeQuotedPrintable(bytes);
+  let text = decodeCharset(bytes, src.charset);
+  if (src.html) {
+    text = snippetHtml(text);
+    // A citação no HTML não tem ">": corta no primeiro bloco citado (Gmail, Outlook, Thunderbird, Yahoo, Proton)
+    const quote = text.search(/<blockquote\b|<div\b[^>]{0,300}(?:gmail_quote|divRplyFwdMsg|moz-cite-prefix|yahoo_quoted|protonmail_quote)/i);
+    text = htmlToText(quote >= 0 ? text.slice(0, quote) : text);
+  }
+  return snippetOf(text);
+}
+
+/**
+ * Começo de uma parte HTML cortada (BODY[parte]<0.N>) → só o que pode ser texto: a partir do <body> e sem um bloco que
+ * o corte deixou aberto (<head>, <style>, <script>, <title>, comentário) nem a tag cortada no fim ("</ht") — o
+ * htmlToText deixaria o CSS como texto.
+ */
+function snippetHtml(html) {
+  let s = String(html || '').replace(/<[^<>]*$/, '');
+  const body = s.search(/<body\b/i);
+  if (body >= 0) s = s.slice(body);
+  const open = /<(head|style|script|title)\b|<!--/gi;
+  let m;
+  let guard = 0;
+  while ((m = open.exec(s)) && guard++ < 200) {
+    const close = m[1] ? new RegExp(`</${m[1]}\\s*>`, 'i') : /-->/;
+    const rest = s.slice(open.lastIndex);
+    const c = close.exec(rest);
+    if (!c) return s.slice(0, m.index);
+    open.lastIndex += c.index + c[0].length;
+  }
+  return s;
+}
+
 module.exports = {
   parseSource,
   messageFromParsed,
   messageFromEnvelope,
   summaryFromFetch,
+  subjectInfo,
+  keywordsOf,
+  threadIdOf,
   structureAttachments,
   structureTextParts,
   hasAttachments,
@@ -486,6 +693,9 @@ module.exports = {
   htmlToText,
   addrList,
   decodeAuto,
+  snippetSource,
+  snippetFromPart,
+  snippetOf,
   INLINE_IMAGE_MAX,
   INLINE_TOTAL_MAX,
 };

@@ -41,6 +41,7 @@
       <div id="drawer-backdrop" hidden></div>
       <section id="list-pane" aria-label="Mensagens">
         <div id="list-head" class="list-head"></div>
+        <div id="filter-bar" class="filter-bar" role="toolbar" aria-label="Filtros"></div>
         <div id="list" class="list" role="listbox" tabindex="0" aria-label="Mensagens"></div>
       </section>
       <section id="reader" aria-label="Mensagem"></section>
@@ -71,18 +72,23 @@
           <input id="c-bcc" name="bcc" type="text" autocomplete="off" spellcheck="false" maxlength="10000">
         </div>
         <div id="addr-error" class="addr-error" role="alert" hidden></div>
+        <div id="addr-suggest" class="suggest-list addr-suggest" role="listbox" aria-label="Sugestões de endereços" hidden></div>
         <div class="cfield">
           <label for="c-subject">Assunto</label>
           <input id="c-subject" name="subject" type="text" autocomplete="off" spellcheck="true" maxlength="1000">
         </div>
         <textarea id="c-body" name="body" spellcheck="true" aria-label="Mensagem"></textarea>
+        <div id="compose-sig" class="compose-sig" role="group" aria-label="Assinatura" hidden></div>
         <div id="compose-files" class="compose-files" hidden></div>
         <div id="compose-error" class="compose-error" role="alert" hidden></div>
       </div>
       <footer class="compose-foot">
         <button id="compose-send" class="btn primary" type="button"><span class="ico-slot" aria-hidden="true"></span><span class="lbl">Enviar</span></button>
+        <button id="compose-later" class="icon-btn" type="button" title="Enviar mais tarde (⌘⇧Enter)" aria-label="Enviar mais tarde"></button>
         <button id="compose-attach" class="icon-btn" type="button" title="Anexar arquivos" aria-label="Anexar arquivos"></button>
+        <button id="compose-templates" class="icon-btn" type="button" title="Modelos (⌘⇧M)" aria-label="Modelos" aria-haspopup="true" aria-expanded="false"></button>
         <span id="compose-hint" class="compose-hint"></span>
+        <span id="compose-fields" class="compose-fields" hidden></span>
         <span class="spacer"></span>
         <button id="compose-discard" class="icon-btn" type="button" title="Descartar" aria-label="Descartar"></button>
       </footer>
@@ -91,6 +97,7 @@
   <div id="modal-root"></div>
   <div id="toasts" aria-live="polite"></div>
   <script src="sanitize.js"></script>
+  <script src="threads.js"></script>
   <script src="mail.js"></script>
 </body>
 </html>

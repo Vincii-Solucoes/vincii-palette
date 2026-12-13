@@ -1736,6 +1736,18 @@ function settingsPanel() {
       checked: settings.mailShowSubject !== false,
       onchange: (value) => api.setSetting('mailShowSubject', value),
     }),
+    toggle({
+      label: 'Agrupar conversas na lista',
+      hint: 'Respostas ficam juntas num bloco só.',
+      checked: settings.mailConversations !== false,
+      onchange: (value) => api.setSetting('mailConversations', value),
+    }),
+    toggle({
+      label: 'Avisar ao sair com e-mails agendados',
+      hint: 'Com o Palette fechado, os agendados não saem: eles saem quando você abrir de novo.',
+      checked: settings.mailScheduleQuitWarn !== false,
+      onchange: (value) => api.setSetting('mailScheduleQuitWarn', value),
+    }),
   );
   const storage = state.mailStorage;
   // O chaveiro só é consultado quando existe conta de e-mail (antes disso o estado é 'unknown', não "sem cifra")

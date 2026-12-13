@@ -27,9 +27,34 @@ if (!mail || !mail.checks) {
 // smoke.json é de uma versão anterior. rescueKeepsEdited só existe quando a etapa "anexos" abriu um anexo: aparece no
 // resumo, mas não é obrigatória. 1.5.1: abrir uma pasta comum com mensagens (Clientes/2026) lista as linhas, sem o
 // "Não foi possível carregar" (customFolderRows); a mãe implícita "Recibos & Notas" é título no painel, não botão
-// (foldersImplicitParentHeading).
-const REQUIRED = ['editFormSmtpVisible', 'smtpRowNoSecret', 'smtpOnlyPassword', 'smtpToastCleared', 'rescueSkipsUnopened', 'rescueSaveAs', 'quitTwiceSamePromise', 'customFolderRows', 'foldersImplicitParentHeading'];
-const NEW_CHECKS = ['editFormSmtpVisible', 'smtpRowNoSecret', 'smtpOnlyPassword', 'smtpToastCleared', 'rescueSkipsUnopened', 'rescueKeepsEdited', 'rescueSaveAs', 'quitTwiceSamePromise', 'customFolderRows', 'foldersImplicitParentHeading'];
+// (foldersImplicitParentHeading). 1.6.0, etapa "pastas": criar pelo "+" (nome com o separador fica no modal), menu da
+// pasta, subpasta, mover com V e arrastando, marcar tudo como lida, renomear com a filha aberta (a tela segue), "…" à
+// vista na janela estreita, apagar (Lixeira, volta para a Entrada), Lixeira sem Renomear/Apagar e o vigia de pé.
+// 1.6.0, etapa "assinatura": JPEG com GPS escolhido pelo seletor do Palette (o guardado sem EXIF, 0600), prévia com
+// sandbox e CSP, faixa do editor (colocada, editada/Recolocar, Tirar), envio para si (imagem embutida, sem chip), HTML
+// em windows-1252 (texto, notas, "Baixar imagens" recusando o endereço local), o HTML guardado lido pelo DOMParser,
+// "desatualizada" + Usar a nova e "Só texto" apagando a pasta.
+// 1.6.0, etapa "modelos": salvar a mensagem como modelo pela tela (popover sem modelos; arquivo 0600 sem a conta, sem a
+// assinatura), inserir pelo menu (assunto, texto + a assinatura uma vez, 1º campo selecionado e a dica), Tab para o
+// próximo campo, enviar com campo sobrando pergunta ("Voltar e preencher" seleciona), renomear (mesmo id) e excluir no
+// Gerenciar, e pela API da tela: 70 KB recusado, a conta vinda da tela ignorada, o 101º recusado; os do smoke saem.
+// 1.6.0, etapas "agendar" e "agendados" (com PALETTE_SCHEDULE_MIN_MS): agendar pela tela com anexo e assinatura de
+// imagem (modal, horário cedo demais, ↑ na hora, aviso com Desfazer), o agendado no disco (0700/0600, a cópia do anexo,
+// o instantâneo da assinatura), Agendados com a linha e o leitor, a saída na hora (uma cópia na Entrada e uma em
+// Enviados, a imagem embutida, o aviso) e a pasta sumindo; Desfazer, Editar e Reagendar no editor, fechar devolvendo,
+// Reagendar… e Enviar agora no leitor, Cancelar envio, Excluir; a resposta saindo com o instantâneo depois de a conta
+// voltar a "Só texto"; escritos à mão: "sending" já em Enviados (sem segunda cópia), "sending" fora (incerto, Conferir e
+// Enviar mesmo assim), 2 h de atraso (sai, "Enviado com atraso") e 30 h (espera, "!" no painel, o clique no aviso abre
+// nele); o calls.log sem assunto nem destinatário e o agendado que ficou saindo com a conta. Etapa "agendado sem conexão"
+// (revisão final): uma 2ª conta com o SMTP num proxy local; a porta fechada dá "Sem conexão — tenta de novo às …" e o
+// recuo de 1 min, sem nada enviado; a porta de volta, sai uma vez só, com a mesma configuração da conta; o log só com
+// o código.
+const SIG_CHECKS = ['sigFixtureHasGps', 'sigImagePicked', 'sigPreviewSandboxed', 'sigFooterNoExif', 'sigFilesPrivate', 'sigBandPlaced', 'sigBandEditReinsertRemove', 'sigSent', 'sigArrivesInline', 'sigReaderNoChip', 'sigImportCharset', 'sigImportNotes', 'sigFetchRefusesPrivate', 'sigHtmlFiles', 'sigStoredDomSafe', 'sigBandStaleAfterSave', 'sigTextOnlyDeletesFolder'];
+const FOLDER_CHECKS = ['folderNameRefusedLocally', 'folderCreated', 'folderMenu', 'folderSubCreated', 'folderMoveKey', 'folderDrop', 'folderMarkRead', 'folderRenameFollows', 'folderMoreNarrow', 'folderDeleted', 'folderSpecialMenu', 'folderWatcherOnline'];
+const TEMPLATE_CHECKS = ['tplPopoverWhenEmpty', 'tplSavedFromScreen', 'tplInserted', 'tplTabNextField', 'tplLeftoverConfirm', 'tplRenamed', 'tplDeleted', 'tplBodyTooLarge', 'tplIgnoresScreenAccount', 'tplLimit101', 'tplCleanup'];
+const SCHEDULE_CHECKS = ['schedImageSignature', 'schedModalOpens', 'schedModalEarlyAndArrow', 'schedScheduled', 'schedJobOnDisk', 'schedFolderShows', 'schedSentOnce', 'schedArrivesWithSnapshot', 'schedNotified', 'schedFolderHides', 'schedReplyScheduled', 'schedSnapshotSurvivesTextOnly', 'schedUndo', 'schedEditInEditor', 'schedEditCloseRestores', 'schedRescheduleAndSendNow', 'schedCancelSend', 'schedDelete', 'schedReplySnapshotSig', 'schedSendingAlreadySent', 'schedSendingUncertain', 'schedLate2hSent', 'schedLate30hHeld', 'schedFailureClickOpens', 'schedUncertainCheckAndSend', 'schedKeepLoaded', 'schedCallsLog', 'schedRemovedWithAccount', 'schedSmtpDownRetry', 'schedSmtpBackSentOnce', 'schedSmtpDownLog'];
+const REQUIRED = ['editFormSmtpVisible', 'smtpRowNoSecret', 'smtpOnlyPassword', 'smtpToastCleared', 'rescueSkipsUnopened', 'rescueSaveAs', 'quitTwiceSamePromise', 'customFolderRows', 'foldersImplicitParentHeading', ...FOLDER_CHECKS, ...SIG_CHECKS, ...TEMPLATE_CHECKS, ...SCHEDULE_CHECKS];
+const NEW_CHECKS = ['editFormSmtpVisible', 'smtpRowNoSecret', 'smtpOnlyPassword', 'smtpToastCleared', 'rescueSkipsUnopened', 'rescueKeepsEdited', 'rescueSaveAs', 'quitTwiceSamePromise', 'customFolderRows', 'foldersImplicitParentHeading', ...FOLDER_CHECKS, ...SIG_CHECKS, ...TEMPLATE_CHECKS, ...SCHEDULE_CHECKS];
 const entries = Object.entries(mail.checks);
 const failed = entries.filter(([, value]) => !value);
 const missing = REQUIRED.filter((key) => !(key in mail.checks));

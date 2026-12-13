@@ -70,12 +70,12 @@ function createSecrets({ dir, safeStorage, memoryOnly = false, platform = proces
   const goMemoryOnly = (why) => {
     if (state.memoryOnly) return;
     state.memoryOnly = true;
-    onLog(`senhas só na memória (${why})`);
+    onLog(`cofre só na memória (${why})`); // "senhas…" é a linha da 1.5.x: o Store a procura no calls.log (outra versão abriu)
     onChange();
   };
 
   let readyPromise = null;
-  const init = () => readyPromise || (readyPromise = check().then(() => onLog(`senhas: ${JSON.stringify(status())}`)));
+  const init = () => readyPromise || (readyPromise = check().then(() => onLog(`cofre: ${JSON.stringify(status())}`)));
   const check = async () => {
     if (state.memoryOnly) {
       state.checked = true;
