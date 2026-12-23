@@ -299,8 +299,9 @@ ipcRenderer.on('wa:trim', (_event, token) => {
   ipcRenderer.send('wa:trim-done', String(token), { before, after: blink() });
 });
 
-// Linha "memória" do calls.log (1.7): o main pede (wa:mem) e o preload responde só números do próprio processo — o
-// privado (≈ a coluna "Memória" do Monitor de Atividade), o heap do V8 (a página inteira: o isolate é um só) e o Blink.
+// Linha "memória" do calls.log (1.7): o main pede (wa:mem) e o preload responde só números do próprio processo — o heap
+// do V8 (a página inteira: o isolate é um só) e o Blink. O privado do processo o main pergunta ao sistema (procmem.js):
+// process.getProcessMemoryInfo() aqui fica 15 s preso e falha se um worker da página estiver parado (1.7.2).
 ipcRenderer.on('wa:mem', (_event, token, opts) => {
   const o = opts && typeof opts === 'object' ? opts : {};
   const since = Number(o.since) || 0;
@@ -311,18 +312,15 @@ ipcRenderer.on('wa:mem', (_event, token, opts) => {
     recentN++;
     if (gap > recentMax) recentMax = gap;
   }
-  const reply = (data) => ipcRenderer.send('wa:mem', String(token), data);
-  Promise.resolve()
-    .then(() => process.getProcessMemoryInfo())
-    .then(
-      (info) => {
-        const heap = process.getHeapStatistics();
-        const blink = process.getBlinkMemoryInfo();
-        reply({ private: info.private, heapUsed: heap.usedHeapSize, heapTotal: heap.totalHeapSize, blink: blink.allocated, pollMax: pollMaxLine, pollRecentMax: recentMax, pollRecentN: recentN });
-        if (o.line) pollMaxLine = 0;
-      },
-      () => reply(null),
-    );
+  let data = null;
+  try {
+    const heap = process.getHeapStatistics();
+    data = { heapUsed: heap.usedHeapSize, heapTotal: heap.totalHeapSize, blink: process.getBlinkMemoryInfo().allocated, pollMax: pollMaxLine, pollRecentMax: recentMax, pollRecentN: recentN };
+  } catch {
+    // sem os números: a linha diz "sem-resposta"
+  }
+  ipcRenderer.send('wa:mem', String(token), data);
+  if (data && o.line) pollMaxLine = 0;
 });
 
 // Notification da página com texto de chamada (o proxy avisa por evento DOM): entra como sinal por 12 s

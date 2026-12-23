@@ -31,16 +31,14 @@ ipcRenderer.on('mail:event', (_event, name, data) => {
 });
 
 ipcRenderer.on('wa:mem', (_event, token) => {
-  const reply = (data) => ipcRenderer.send('wa:mem', String(token), data);
-  Promise.resolve()
-    .then(() => process.getProcessMemoryInfo())
-    .then(
-      (info) => {
-        const heap = process.getHeapStatistics();
-        reply({ private: info.private, heapUsed: heap.usedHeapSize, heapTotal: heap.totalHeapSize, blink: process.getBlinkMemoryInfo().allocated });
-      },
-      () => reply(null),
-    );
+  let data = null;
+  try {
+    const heap = process.getHeapStatistics();
+    data = { heapUsed: heap.usedHeapSize, heapTotal: heap.totalHeapSize, blink: process.getBlinkMemoryInfo().allocated };
+  } catch {
+    // sem os números: a linha diz "sem-resposta"
+  }
+  ipcRenderer.send('wa:mem', String(token), data);
 });
 
 const text = (value) => (typeof value === 'string' ? value : value == null ? '' : String(value));

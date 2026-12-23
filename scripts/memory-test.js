@@ -42,11 +42,11 @@ try {
     { pid: 130, type: 'Utility', serviceName: 'storage.mojom.StorageService', memory: { workingSetSize: 12 * K } },
   ];
   const accounts = [
-    { pos: 1, service: 'whatsapp', name: 'Conta teste', active: true, shown: true, hidden: false, pid: 111, framePids: [113, 111], mem: { private: 667 * K, heapUsed: 370 * K, heapTotal: 420 * K, blink: 25 * K, pollMax: 1040 } },
-    { pos: 2, service: 'telegram', name: 'Telegram Fulano', active: false, shown: false, hidden: true, pid: 112, framePids: [], mem: { private: 48 * K, heapUsed: 15 * K, heapTotal: 20 * K, blink: 3 * K, pollMax: 1450 } },
+    { pos: 1, service: 'whatsapp', name: 'Conta teste', active: true, shown: true, hidden: false, pid: 111, framePids: [113, 111], privateKB: 667 * K, mem: { heapUsed: 370 * K, heapTotal: 420 * K, blink: 25 * K, pollMax: 1040 } },
+    { pos: 2, service: 'telegram', name: 'Telegram Fulano', active: false, shown: false, hidden: true, pid: 112, framePids: [], privateKB: 48 * K, mem: { heapUsed: 15 * K, heapTotal: 20 * K, blink: 3 * K, pollMax: 1450 } },
     { pos: 3, service: 'outlook', name: 'ana@empresa.com.br', active: false, shown: true, hidden: false, pid: 0, framePids: [], mem: null },
-    { pos: 4, service: 'mail', name: 'Pessoal', active: false, shown: false, hidden: false, pid: 140, framePids: [], mem: null },
-    { pos: 5, service: 'mail', name: 'Trabalho', active: false, shown: true, hidden: false, pid: 141, framePids: [], mem: { private: 37 * K, heapUsed: 9 * K, heapTotal: 12 * K, blink: 2 * K, pollMax: 0 } },
+    { pos: 4, service: 'mail', name: 'Pessoal', active: false, shown: false, hidden: false, pid: 140, privateKB: 41 * K, framePids: [], mem: null },
+    { pos: 5, service: 'mail', name: 'Trabalho', active: false, shown: true, hidden: false, pid: 141, framePids: [], privateKB: 37 * K, mem: { heapUsed: 9 * K, heapTotal: 12 * K, blink: 2 * K, pollMax: 0 } },
   ];
   const line = M.formatMemoryLine({
     reason: 'intervalo',
@@ -65,7 +65,7 @@ try {
   check('1.3 main, motor, gpu, rede, barra e a11y', / main=155 motor=35\(rss\) gpu=210\(rss\) rede=20\(rss\) barra=33\(rss\) a11y=não \| /.test(line), line);
   check('1.4 conta da tela', line.includes('| wa#1 privado=667 v8=370/420 blink=25 tela=sim mostrada=sim escondida=não poll=1.0 |'), line);
   check('1.5 conta escondida de verdade', line.includes('| tg#2 privado=48 v8=15/20 blink=3 tela=não mostrada=não escondida=sim poll=1.5 |'), line);
-  check('1.6 sem processo e sem resposta', line.includes('| ol#3 sem-processo tela=não') && line.includes('| ml#4 sem-resposta tela=não'), line);
+  check('1.6 sem processo e sem resposta', line.includes('| ol#3 sem-processo tela=não') && line.includes('| ml#4 privado=41 sem-resposta tela=não'), line);
   check('1.7 e-mail sem poll', line.includes('| ml#5 privado=37 v8=9/12 blink=2 tela=não mostrada=sim escondida=não |'), line);
   const outros = (/ outros=(\S+) sw=\d+$/.exec(line) || [])[1] || '';
   check('1.8 outros: iframe e janela atribuídos à conta, os sem conta pelo tipo', outros === 'iframe.wa#1:30,janela.wa#1:90,audio:8,tab:47,tab:45,storage:12(rss)' && line.endsWith(' sw=0'), line);
@@ -112,5 +112,41 @@ try {
   check('1.21 linha fora do formato reprova', !malformed.ok && malformed.bad === 1, malformed);
 }
 
-console.log(`memory-test: ${passed} PASS, ${failed} FAIL`);
-process.exit(failed ? 1 : 0);
+// ---------- Memória privada perguntada ao sistema (1.7.2, src/main/procmem.js) ----------
+(async () => {
+  let P = null;
+  try {
+    P = require(path.join(root, 'src', 'main', 'procmem.js'));
+  } catch (e) {
+    check('2.0 carregar src/main/procmem.js', false, e.message);
+  }
+  if (P) {
+    // Cabeçalho do top com números e o nosso pid no meio: só as linhas da tabela contam
+    const top = 'Processes: 612 total, 3 running\n2026/12/23 15:59:39\nPhysMem: 23G used (2103M wired), 214M unused.\n\nPID    MEM\n16461  45M \n16249  7857K\n15953  489M+\n15928* 1.5G-\n15920  2048B\n700    N/A\n';
+    const parsed = P.parseTop(top);
+    check('2.1 top: K, M, G com casa, B, "+", "-" e "*"', parsed.size === 5 && parsed.get(16461) === 45 * 1024 && parsed.get(16249) === 7857 && parsed.get(15953) === 489 * 1024 && parsed.get(15928) === 1.5 * 1024 * 1024 && parsed.get(15920) === 2, [...parsed]);
+    check('2.2 top vazio ou estranho', P.parseTop('').size === 0 && P.parseTop(null).size === 0 && P.parseTop('top: invalid argument').size === 0);
+    check('2.3 /proc status: RssAnon + VmSwap', P.parseStatus('Name:\tpalette\nVmRSS:\t  300000 kB\nRssAnon:\t  180000 kB\nRssFile:\t  120000 kB\nVmSwap:\t    2000 kB\n') === 182000);
+    check('2.4 /proc status sem VmSwap, sem RssAnon e vazio', P.parseStatus('RssAnon:\t  10 kB\n') === 10 && P.parseStatus('VmRSS:\t 5 kB\n') === null && P.parseStatus('') === null);
+    const asked = [];
+    const mac = await P.privateMemory([16461, 0, null, 16461, 999, 15953], { platform: 'darwin', readTop: async (pids) => { asked.push(pids); return top; } });
+    check('2.5 macOS: um top só, sem repetidos nem pid zero; o que não veio fica de fora', JSON.stringify(asked) === '[[16461,999,15953]]' && mac.size === 2 && mac.get(15953) === 489 * 1024 && !mac.has(999), { asked, mac: [...mac] });
+    const linux = await P.privateMemory([10, 11], { platform: 'linux', readStatus: async (pid) => { if (pid === 11) throw new Error('ENOENT'); return 'RssAnon:\t 7000 kB\nVmSwap:\t 24 kB\n'; } });
+    check('2.6 Linux: processo que sumiu não derruba os outros', linux.size === 1 && linux.get(10) === 7024, [...linux]);
+    const win = await P.privateMemory([3, 4], { platform: 'win32', metrics: [{ pid: 3, memory: { workingSetSize: 90, privateBytes: 55 } }, { pid: 4, memory: { workingSetSize: 90 } }, { pid: 5, memory: { privateBytes: 1 } }] });
+    check('2.7 Windows: privateBytes do getAppMetrics', win.size === 1 && win.get(3) === 55, [...win]);
+    const broken = await P.privateMemory([1], { platform: 'darwin', readTop: async () => { throw new Error('x'); } });
+    const none = await P.privateMemory([], { platform: 'darwin', readTop: async () => { throw new Error('não era para chamar'); } });
+    check('2.8 falha do sistema e nenhuma conta: mapa vazio, sem erro', broken.size === 0 && none.size === 0);
+    if (process.platform === 'darwin' || process.platform === 'linux') {
+      const t0 = Date.now();
+      const own = (await P.privateMemory([process.pid])).get(process.pid);
+      check('2.9 o próprio processo, de verdade, em até 8 s', own > 1024 && own < 4 * 1024 * 1024 && Date.now() - t0 < 8000, { own, ms: Date.now() - t0 });
+    }
+    // A linha com o privado do sistema e a página sem responder passa na conferência do smoke
+    const silent = M.formatMemoryLine({ accounts: [{ pos: 1, service: 'whatsapp', pid: 9, privateKB: 489 * 1024, framePids: [], mem: null }, { pos: 2, service: 'telegram', pid: 8, privateKB: null, framePids: [], mem: null }], platform: 'darwin' });
+    check('2.10 página sem resposta ainda mostra o privado', silent.includes('| wa#1 privado=489 sem-resposta tela=') && silent.includes('| tg#2 privado=- sem-resposta tela=') && M.MEMORY_LINE_RE.test(silent), silent);
+  }
+  console.log(`memory-test: ${passed} PASS, ${failed} FAIL`);
+  process.exit(failed ? 1 : 0);
+})();

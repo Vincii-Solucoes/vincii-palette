@@ -480,6 +480,7 @@ class AccountManager extends EventEmitter {
     });
     wc.on('did-finish-load', () => this.pushBackground(account.id));
     this.trackShown(entry);
+    wc.on('did-navigate', () => this.giveFrames(entry)); // depois do trackShown, que zera o "mostrada"
 
     this.win.contentView.addChildView(view);
     // Contas fora da tela carregam escalonadas; qualquer carga explícita antes disso cancela a adiada
@@ -866,6 +867,22 @@ class AccountManager extends EventEmitter {
   }
 
   /**
+   * Página nova numa conta fora da tela (1.7.2): até a view aparecer uma vez, o Chromium não entrega nenhum quadro ao
+   * documento novo (visibilityState "visible", mas zero requestAnimationFrame), mesmo com backgroundThrottling: false — na
+   * abertura do app e em toda recarga. O Telegram Web K espera um quadro para montar: a conta ficava na tela de
+   * carregamento, sem avisar mensagens, o vigia a recarregava duas vezes e desistia ("não carregou"), até alguém abri-la.
+   * Ligar e desligar o throttling acorda o widget sem mostrar nada na tela; a conta volta a ser escondida de verdade 60 s
+   * depois de assentar (refreshHiding).
+   */
+  giveFrames(entry) {
+    const wc = entry.view.webContents;
+    if (wc.isDestroyed() || entry.trueHidden) return;
+    wc.setBackgroundThrottling(true);
+    wc.setBackgroundThrottling(false);
+    entry.shown = true; // para o Chromium é o mesmo que ter aparecido
+  }
+
+  /**
    * O que cada conta ocupa, na ordem da barra (src/main/memory.js monta a linha): o processo da view, os de quadros de
    * outro site, e o que o preload responde (wa:mem → memoryReply). Nunca o nome da conta.
    */
@@ -886,7 +903,7 @@ class AccountManager extends EventEmitter {
     );
   }
 
-  /** Pede ao preload da view os números do próprio processo; null sem resposta em 3 s. */
+  /** Pede ao preload da view o V8 e o Blink da página (o privado vem do sistema: procmem.js); null sem resposta em 3 s. */
   requestMemory(id, { since = 0, line = true } = {}) {
     const entry = this.entries.get(id);
     if (!entry || entry.view.webContents.isDestroyed()) return Promise.resolve(null);
@@ -918,7 +935,6 @@ class AccountManager extends EventEmitter {
     wait.resolve(
       d
         ? {
-            private: num(d.private),
             heapUsed: num(d.heapUsed),
             heapTotal: num(d.heapTotal),
             blink: num(d.blink),

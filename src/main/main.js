@@ -19,6 +19,7 @@ const { createCallPopup } = require('./callpopup');
 const { createMailService, sanitizeMailConfig, connectionChanged, hasSeparateSmtp } = require('./mail/service');
 const { quitWarnCount } = require('./mail/scheduler');
 const { formatMemoryLine, checkMemoryLines, MEMORY_LINE_RE } = require('./memory');
+const { privateMemory } = require('./procmem');
 const { migrateSpellSettings } = require('./spell');
 const { APP_NAME, APP_ID, BG, ACCOUNT_COLORS, ACCOUNT_ICON_KEYS, DEFAULT_SPELL_LANGUAGES, SPELL_LANGUAGE_OPTIONS, SERVICES, MAX_NAME_LENGTH } = require('./constants');
 
@@ -1436,7 +1437,10 @@ async function runSmoke(dir) {
     info.telegram.erro = e.message;
   });
   // Ligação em curso no Telegram (o cenário do achado main-1): conta junto com as da conta escondida
-  if (info.trueHide && info.trueHide.checks) info.trueHide.checks.trueHideInCallTg = !!(info.telegram.inCall && info.telegram.inCall.ok);
+  if (info.trueHide && info.trueHide.checks) {
+    info.trueHide.checks.trueHideInCallTg = !!(info.telegram.inCall && info.telegram.inCall.ok);
+    info.trueHide.checks.trueHideBootTg = !!(info.telegram.bootHidden && info.telegram.bootHidden.ok);
+  }
   await step('telegram testado');
   mark('outlook');
   info.outlook = {};
@@ -1853,7 +1857,7 @@ async function smokeExtras({ result, dir, wc, shellJs, probe, delay }) {
  */
 const SMOKE_REQUIRED = {
   memory: ['memMeasured', 'memAccounts', 'memWorkers', 'memLine'],
-  trueHide: ['trueHideThrottled', 'trueHideTimers', 'trueHideTimerAlign', 'trueHideCall', 'trueHideNotify', 'trueHideBack', 'trueHideTrim', 'trueHideWake', 'trueHideInCall', 'trueHideInCallTg'],
+  trueHide: ['trueHideThrottled', 'trueHideTimers', 'trueHideTimerAlign', 'trueHideCall', 'trueHideNotify', 'trueHideBack', 'trueHideTrim', 'trueHideWake', 'trueHideInCall', 'trueHideInCallTg', 'trueHideBootTg'],
   spell: ['spellDefault'],
 };
 function smokeRequired() {
@@ -1949,7 +1953,7 @@ async function smokeMemory() {
   result.workers = measured.workers; // serviço de cada service worker em processo próprio
   result.unknownRenderers = unknown.length;
   result.checks.memMeasured = true;
-  result.checks.memAccounts = measured.accounts.length === manager.accounts.length && measured.accounts.every((a) => a.pid && a.mem && Number.isFinite(a.mem.private) && a.mem.private > 0);
+  result.checks.memAccounts = measured.accounts.length === manager.accounts.length && measured.accounts.every((a) => a.pid && a.mem && Number.isFinite(a.privateKB) && a.privateKB > 0);
   // Todo renderer sem página é um worker (contagem igual) — a linha os mostra como sw.wa
   result.checks.memWorkers = unknown.length === measured.workers.length && (!unknown.length || / outros=\S*sw[.:]/.test(measured.line));
   return result;
@@ -1978,6 +1982,7 @@ async function smokeMemory() {
  *                      fora da tela, a conta continua acordada depois do prazo + 2 s (motivo ligacao); terminada, volta a
  *                      esconder. A do Telegram (popup do K aberto e, numa 2ª fase, fechado no X com a ligação seguindo:
  *                      só body.is-calling) é a trueHideInCallTg, no smokeTelegram
+ *   trueHideBootTg     (no smokeTelegram) recarregada já escondida, a conta do Telegram chega ao QR sem aparecer na tela
  */
 async function smokeTrueHide({ first, secondId, delay, shellJs, closeModal, fakeCall, popupClick }) {
   const result = { checks: {} };
@@ -2372,6 +2377,35 @@ async function smokeTelegram({ result, first, shellJs, delay, shot }) {
     inCall.ok = inCall.atRest && inCall.ringing && inCall.accepted && inCall.popupStays && !inCall.audible && inCall.during.trueHidden === false && inCall.during.throttled === false && inCall.during.keepAwake === 'ligacao' && inCall.during.inCall === true && inCall.closedPopup.ok && inCall.again && inCall.after.inCall === false;
     result.inCall = inCall;
   }
+  // Carga fora da tela (1.7.2) com o Web K de verdade: sem quadros ele não monta nem a tela de entrada (a conta ficava
+  // carregando até ser aberta). Recarregada já escondida de verdade, chega ao QR sem a view aparecer nenhuma vez
+  {
+    const boot = { ok: false };
+    result.bootHidden = boot;
+    const until = async (test, ms) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (await test()) return true;
+        await delay(250);
+      }
+      return !!(await test());
+    };
+    manager.select(first);
+    boot.hiddenBefore = await until(() => (manager.hideInfo(tg.id) || {}).trueHidden === true, manager.hideTiming.hideAfter + 15000);
+    boot.everVisible = entry.view.getVisible();
+    manager.autoReload(tg.id); // a recarga do vigia
+    boot.reloaded = await until(() => !entry.booted, 5000); // sem a recarga, a página velha passaria em tudo
+    const t0 = Date.now();
+    boot.settled = await until(async () => {
+      if (entry.view.getVisible()) boot.everVisible = true;
+      // booted vem do checkLogin (2,5 s) e o bootState do checkBoot (a cada 5 s): espera os dois
+      return entry.booted && entry.bootState === 'entrar' && (await tgJs(`!!document.querySelector('#auth-pages canvas')`)) === true;
+    }, 30000);
+    boot.ms = Date.now() - t0;
+    boot.state = entry.bootState;
+    boot.hiddenAgain = await until(() => (manager.hideInfo(tg.id) || {}).trueHidden === true, manager.hideTiming.hideAfter + 15000);
+    boot.ok = boot.hiddenBefore && boot.reloaded && boot.settled && boot.state === 'entrar' && !boot.everVisible && boot.hiddenAgain;
+  }
   // Remover apaga a conta e a sessão do Telegram
   await manager.remove(tg.id);
   await delay(300);
@@ -2631,6 +2665,9 @@ async function measureMemory(reason) {
     mail ? mail.memory().catch(() => null) : null,
     manager.memorySnapshot({ since }),
   ]);
+  const privates = await privateMemory(accounts.map((a) => a.pid), { metrics: app.getAppMetrics() });
+  for (const a of accounts) a.privateKB = privates.has(a.pid) ? privates.get(a.pid) : null;
+  // Daqui em diante sem nenhuma espera: processos, quadros e service workers têm de ser do mesmo instante
   const metrics = app.getAppMetrics();
   // Quadros de todas as páginas (ids internos do Chromium): o que sobra nos workers é processo só de worker
   const knownRph = new Set();

@@ -317,7 +317,7 @@ process.on('exit', save);`,
     const notWritten = [...names].filter((n) => !written.has(n));
     check('E1 toda conferência mem*/trueHide*/spell* gravada está na lista', !notListed.length && written.size >= 14, { notListed, written: written.size });
     check('E2 toda a lista é gravada por alguma etapa', !notWritten.length, notWritten);
-    check('E3 a lista tem a ligação em curso (WhatsApp e Telegram) e as 4 de memória', ['trueHideInCall', 'trueHideInCallTg', 'trueHideBack', 'memMeasured', 'memAccounts', 'memWorkers', 'memLine'].every((n) => names.has(n)) && list.memory.length === 4);
+    check('E3 a lista tem a ligação em curso (WhatsApp e Telegram) e as 4 de memória', ['trueHideInCall', 'trueHideInCallTg', 'trueHideBootTg', 'trueHideBack', 'memMeasured', 'memAccounts', 'memWorkers', 'memLine'].every((n) => names.has(n)) && list.memory.length === 4);
     check('E4 a lista é montada antes das etapas (info.required; uma etapa que nem rodou aparece como ausente)', /const info = \{ required: smokeRequired\(\)/.test(mainJs));
   }
 

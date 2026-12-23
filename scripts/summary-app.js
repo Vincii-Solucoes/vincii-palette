@@ -42,6 +42,11 @@ const DETAIL = {
     if (!steps.length && inCall.during === undefined && inCall.closedPopup === undefined) return undefined;
     return { ...(steps.length ? { falhou: steps } : {}), during: pick(inCall.during, PHASE), closedPopup: pick(inCall.closedPopup, PHASE) };
   },
+  // a carga fora da tela com o Web K de verdade (info.telegram.bootHidden, gravada pelo runSmoke como a de cima)
+  trueHideBootTg: (data, info) => {
+    const tg = info && info.telegram && typeof info.telegram === 'object' ? info.telegram : null;
+    return tg && tg.bootHidden ? tg.bootHidden : tg && tg.erro ? { erro: String(tg.erro).split('\n')[0] } : undefined;
+  },
   memAccounts: 'line',
   memWorkers: 'workers',
   memLine: 'lines',

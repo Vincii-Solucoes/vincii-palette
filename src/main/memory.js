@@ -1,8 +1,9 @@
 'use strict';
 // Memória (1.7), sem Electron (testado por scripts/memory-test.js):
 // - formatMemoryLine: a linha "memória:" do calls.log — só números, a posição da conta na barra (wa#1, tg#3…) e
-//   códigos; nunca nome, endereço, URL nem título. Diz de onde vem cada número: o privado de cada conta e do main
-//   (process.getProcessMemoryInfo, ≈ a coluna "Memória" do Monitor de Atividade no macOS) e o RSS do motor, da GPU, da
+//   códigos; nunca nome, endereço, URL nem título. Diz de onde vem cada número: o privado de cada conta (procmem.js,
+//   perguntado ao sistema) e do main (process.getProcessMemoryInfo) — ≈ a coluna "Memória" do Monitor de Atividade no
+//   macOS — e o RSS do motor, da GPU, da
 //   rede, da barra e dos processos que não são de nenhuma conta (app.getAppMetrics: no macOS e no Linux é RSS, por isso
 //   o "(rss)"; no Windows o privateBytes, "(priv)").
 // - checkMemoryLines: a conferência do smoke (formato e nenhum nome de conta).
@@ -49,7 +50,7 @@ const seconds = (ms) => (Number.isFinite(ms) && ms > 0 ? (Math.round(ms / 100) /
  *   shellPid    processo da barra lateral
  *   windowPids  [{ pid, owner }] processos de outras janelas (owner = posição da conta dona: pop-out, janela do Outlook;
  *               null = do app, como a janelinha de chamada)
- *   accounts    [{ pos, service, active, shown, hidden, pid, framePids, mem: { private, heapUsed, heapTotal, blink,
+ *   accounts    [{ pos, service, active, shown, hidden, pid, privateKB, framePids, mem: { heapUsed, heapTotal, blink,
  *               pollMax } | null }] na ordem da barra
  *   a11y        app.isAccessibilitySupportEnabled()
  *   platform    process.platform
@@ -97,9 +98,9 @@ function formatMemoryLine({ reason = 'intervalo', uptimeMin = null, mainKB = nul
     const fields = [tag];
     const mem = account.mem;
     if (!account.pid) fields.push('sem-processo');
-    else if (!mem) fields.push('sem-resposta');
-    else {
-      fields.push(`privado=${show(mb(mem.private))}`);
+    else fields.push(`privado=${show(mb(account.privateKB))}`); // do sistema: vale também quando a página não responde
+    if (account.pid && !mem) fields.push('sem-resposta');
+    else if (mem) {
       fields.push(`v8=${show(mb(mem.heapUsed))}/${show(mb(mem.heapTotal))}`);
       fields.push(`blink=${show(mb(mem.blink))}`);
     }
