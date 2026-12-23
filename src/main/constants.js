@@ -43,7 +43,9 @@ module.exports = {
   isService: (key) => typeof key === 'string' && Object.hasOwn(module.exports.SERVICES, key),
   /** Cores de conta: a paleta de acentos da identidade Vincii. */
   ACCOUNT_COLORS: ['#00C9B1', '#5EB0FF', '#B48CFF', '#FF7AA8', '#FF9F5A', '#FFC24B', '#FF6B6B', '#C9D1D9'],
-  DEFAULT_SPELL_LANGUAGES: ['pt-BR', 'en-US'],
+  // Só português: com pt-BR e en-US juntos (padrão até a 1.6.0) o Hunspell do Windows/Linux mistura as sugestões e a
+  // primeira costuma ser inglesa ("nao" → "nap", "não"…; "voce" → "cove", "você"…). Outros idiomas em Configurações.
+  DEFAULT_SPELL_LANGUAGES: ['pt-BR'],
   SPELL_LANGUAGE_OPTIONS: ['pt-BR', 'pt-PT', 'en-US', 'en-GB', 'es', 'fr', 'de', 'it'],
   MAX_NAME_LENGTH: 32,
   /** Avatar da conta: iniciais (padrão), ícone do conjunto, imagem escolhida ou foto do perfil (lida da própria conta). */

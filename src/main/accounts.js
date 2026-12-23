@@ -14,6 +14,8 @@ const { RAIL_WIDTH, FRAME_MARGIN, FRAME_RADIUS, SERVICES, isService, ACCOUNT_COL
 // Título da aba durante uma chamada recebida (pt-BR usa "Ligação"; "chamada" por garantia)
 const CALL_TITLE_RE = /(liga[çc][ãa]o|chamada) de (voz|v[ií]deo) recebida|incoming (voice|video) call|llamada .*entrante/i;
 const { configureSession, applySpellLanguages, USER_AGENT } = require('./wa-session');
+const { keepAwakeReason, hideTiming, trimBlockReason, trimRetryIn } = require('./hiding');
+const MEM_REPLY_MS = 3000; // linha "memória" (1.7): quanto o main espera a resposta de cada view
 
 const PRELOAD = path.join(__dirname, '..', 'preload', 'account.js');
 const MAIL_PRELOAD = path.join(__dirname, '..', 'preload', 'mail.js');
@@ -99,8 +101,9 @@ function sanitizeAccount(data = {}, fallback = {}) {
 }
 
 class AccountManager extends EventEmitter {
-  constructor({ win, store, isDev, pickFiles = null, pickSave = null, interceptChooser = false }) {
+  constructor({ win, store, isDev, pickFiles = null, pickSave = null, interceptChooser = false, hideAfterMs = 0 }) {
     super();
+    this.hideTiming = hideTiming(hideAfterMs); // conta escondida de verdade (1.7); hideAfterMs só nos testes
     this.win = win;
     this.store = store;
     this.isDev = isDev;
@@ -109,6 +112,7 @@ class AccountManager extends EventEmitter {
     this.interceptChooser = interceptChooser && typeof pickFiles === 'function';
     this.popups = new Map(); // webContents das janelas abertas pela conta (pop-out da chamada) → id da conta
     this.entries = new Map(); // id → { view, unread, loaded }
+    this.memWaits = new Map(); // linha "memória": pedido wa:mem → { id, resolve, timer }
     this.modalOpen = false;
     this.accounts = Array.isArray(store.get('accounts')) ? store.get('accounts') : [];
     this.activeId = store.get('activeId') ?? null;
@@ -278,7 +282,7 @@ class AccountManager extends EventEmitter {
     });
     view.setBackgroundColor(BG);
     if (typeof view.setBorderRadius === 'function') view.setBorderRadius(FRAME_RADIUS);
-    const entry = { view, unread: 0, loaded: false, ringing: null, audible: false, loggedIn: null, fullscreen: false };
+    const entry = { view, unread: 0, loaded: false, ringing: null, inCall: false, audible: false, loggedIn: null, fullscreen: false };
     this.entries.set(account.id, entry);
 
     const wc = view.webContents;
@@ -346,6 +350,7 @@ class AccountManager extends EventEmitter {
     wc.on('did-create-window', (child, details) => {
       const popupWc = child.webContents; // dentro de 'closed' a janela já está destruída: guardar a referência antes
       this.popups.set(popupWc, account.id);
+      this.refreshHiding(account.id); // janela aberta (pop-out da ligação, janela do Outlook): a conta fica acordada
       this.emit('popup', account.id, details && details.url);
       // Na janela filha valem as mesmas regras da conta (inclusive o login federado, com estado próprio); destino de fora
       // vai para o navegador (e a janela que só abriu um link externo, ainda em branco, fecha)
@@ -362,6 +367,7 @@ class AccountManager extends EventEmitter {
       popupWc.once('destroyed', () => {
         this.popups.delete(popupWc);
         if (entry.callSource === popupWc) entry.callSource = null;
+        this.refreshHiding(account.id);
       });
     });
     // A view só navega dentro do próprio serviço (WhatsApp Web, Telegram Web ou Outlook, com qualquer caminho, query e
@@ -385,6 +391,7 @@ class AccountManager extends EventEmitter {
       clearTimeout(entry.unreadTimer);
       entry.unreadTimer = setTimeout(() => {
         if (unread === entry.unread) return;
+        if (unread > entry.unread) entry.lastMessageAt = Date.now(); // mensagem nova: a liberação de memória espera
         entry.unread = unread;
         this.emit('change', this.state());
       }, 350);
@@ -392,10 +399,12 @@ class AccountManager extends EventEmitter {
     // Vídeo/status em tela cheia: a view ocupa a janela inteira enquanto durar e volta para a moldura depois
     wc.on('enter-html-full-screen', () => {
       entry.fullscreen = true;
+      this.refreshHiding(account.id);
       this.layout();
     });
     wc.on('leave-html-full-screen', () => {
       entry.fullscreen = false;
+      this.refreshHiding(account.id);
       setTimeout(() => this.layout(), 80);
     });
     wc.on('did-finish-load', () => {
@@ -430,6 +439,7 @@ class AccountManager extends EventEmitter {
     // Renderer caiu: recarrega com recuo crescente e desiste depois de 3 vezes seguidas (evita laço de crash)
     wc.on('render-process-gone', (_event, details) => {
       this.emit('diag', `página caiu conta="${account.name}" motivo=${details.reason} código=${details.exitCode}`);
+      this.setInCall(account.id, false); // a ligação da página foi junto
       if (details.reason === 'clean-exit') return;
       entry.crashes = (entry.crashes || 0) + 1;
       if (entry.crashes > 3) return console.error(`[contas] ${account.name}: renderer caiu ${entry.crashes}x (${details.reason}); use Recarregar`);
@@ -439,6 +449,7 @@ class AccountManager extends EventEmitter {
     wc.on('audio-state-changed', (event) => {
       if (entry.audible === !!event.audible) return;
       entry.audible = !!event.audible;
+      this.refreshHiding(account.id); // com som acorda na hora (e não esconde enquanto tocar)
       this.emit('change', this.state());
     });
     wc.on('context-menu', (_event, params) => this.showPageContextMenu(wc, params));
@@ -447,9 +458,14 @@ class AccountManager extends EventEmitter {
     wc.on('did-start-navigation', (details) => {
       if (!details.isMainFrame || details.isSameDocument) return;
       this.clearRinging(account.id); // recarga no meio do toque
+      if (entry.inCall) {
+        entry.inCall = false; // a página nova não está numa ligação até dizer que está (wa:in-call)
+        this.emit('diag', `ligação em curso ${this.tagOf(account.id)} não`);
+      }
       // Diagnóstico (calls.log): cada carga da página, para saber se o serviço recarregou sozinho (ex.: de madrugada)
       entry.navStartedAt = Date.now();
       entry.booted = false; // ainda não mostrou nem as conversas nem a tela de entrada nesta carga
+      this.refreshHiding(account.id); // recarga (do serviço ou nossa): acordada até assentar
       entry.bootState = 'carregando';
       entry.bootSig = '';
       entry.bootChangedAt = Date.now();
@@ -463,6 +479,7 @@ class AccountManager extends EventEmitter {
       this.emit('diag', `carregou conta="${account.name}" em ${secs}s destino=${describeUrl(wc.getURL())}`);
     });
     wc.on('did-finish-load', () => this.pushBackground(account.id));
+    this.trackShown(entry);
 
     this.win.contentView.addChildView(view);
     // Contas fora da tela carregam escalonadas; qualquer carga explícita antes disso cancela a adiada
@@ -562,6 +579,7 @@ class AccountManager extends EventEmitter {
     wc.on('did-start-navigation', (details) => {
       if (details.isMainFrame && !details.isSameDocument) entry.remoteImages = false; // página nova começa bloqueada
     });
+    this.trackShown(entry);
 
     this.win.contentView.addChildView(view);
     if (delay) {
@@ -678,7 +696,13 @@ class AccountManager extends EventEmitter {
 
   applyVisibility() {
     const showViews = !this.modalOpen;
-    for (const [id, { view }] of this.entries) view.setVisible(showViews && id === this.activeId);
+    for (const [id, entry] of this.entries) {
+      const visible = showViews && id === this.activeId;
+      if (visible && entry.trueHidden) this.unhide(id, 'tela'); // acorda antes de aparecer (o 1º quadro já sai normal)
+      entry.view.setVisible(visible);
+      if (visible) entry.shown = true; // linha "memória": para o Chromium, a view mostrada uma vez segue "visível"
+    }
+    this.refreshHiding();
     for (const id of this.entries.keys()) this.pushBackground(id);
     if (showViews) this.focusActive();
   }
@@ -697,6 +721,250 @@ class AccountManager extends EventEmitter {
 
   pushAllBackground() {
     for (const id of this.entries.keys()) this.pushBackground(id);
+  }
+
+  // ---------- conta escondida de verdade (1.7; regras em src/main/hiding.js) ----------
+
+  /** Posição na barra e serviço (wa#2): o que vai ao calls.log no lugar do nome. */
+  tagOf(id) {
+    const index = this.accounts.findIndex((a) => a.id === id);
+    return index < 0 ? '?' : `${SERVICES[serviceOf(this.accounts[index])].partition}#${index + 1}`;
+  }
+
+  keepAwake(id) {
+    const entry = this.entries.get(id);
+    return keepAwakeReason({ service: this.serviceOf(id), active: id === this.activeId, ringing: !!(entry && entry.ringing), inCall: !!(entry && entry.inCall), audible: !!(entry && entry.audible), popup: this.hasCallWindow(id), fullscreen: !!(entry && entry.fullscreen), booting: !(entry && entry.booted), enabled: this.settings.hiddenThrottle !== false });
+  }
+
+  /**
+   * Reavalia uma conta (ou todas): saiu da condição = acorda na hora; entrou = esconde depois de 60 s (o prazo recomeça
+   * se algo mudar no meio). A conta na tela nunca — nem com um diálogo da barra por cima.
+   */
+  refreshHiding(id = null) {
+    if (id == null) {
+      for (const key of this.entries.keys()) this.refreshHiding(key);
+      return;
+    }
+    const entry = this.entries.get(id);
+    if (!entry || entry.mail || !entry.view || entry.view.webContents.isDestroyed()) return;
+    const reason = this.keepAwake(id);
+    if (reason) {
+      clearTimeout(entry.hideTimer);
+      entry.hideTimer = null;
+      if (entry.trueHidden) this.unhide(id, reason);
+      return;
+    }
+    if (entry.trueHidden || entry.hideTimer) return;
+    entry.hideTimer = setTimeout(() => {
+      entry.hideTimer = null;
+      if (this.entries.get(id) !== entry || entry.view.webContents.isDestroyed() || this.keepAwake(id)) return;
+      this.trueHide(id);
+    }, this.hideTiming.hideAfter);
+  }
+
+  trueHide(id) {
+    const entry = this.entries.get(id);
+    if (!entry || entry.trueHidden) return;
+    entry.trueHidden = true;
+    entry.hiddenAt = Date.now();
+    entry.view.webContents.setBackgroundThrottling(true);
+    this.scheduleTrim(id, this.hideTiming.trimFirst);
+    this.emit('diag', `conta escondida ${this.tagOf(id)}`);
+  }
+
+  unhide(id, reason) {
+    const entry = this.entries.get(id);
+    if (!entry || !entry.trueHidden) return;
+    entry.trueHidden = false;
+    clearTimeout(entry.trimTimer);
+    entry.trimTimer = null;
+    if (!entry.view.webContents.isDestroyed()) entry.view.webContents.setBackgroundThrottling(false);
+    this.emit('diag', `conta acordada ${this.tagOf(id)} motivo=${reason}`);
+  }
+
+  /**
+   * Ligação em curso na página (wa:in-call do preload, só da view principal): atendida e ainda aberta sem janela própria
+   * (no Telegram, a ligação 1:1 ou em grupo: body.is-calling ou o popup da ligação aberto; no WhatsApp, a interface de
+   * ligação na página). O som não basta — o Chromium o desliga uns 2 s depois de a outra ponta ficar calada. Enquanto
+   * durar, a conta não é escondida nem passa pela liberação de memória.
+   */
+  setInCall(id, on) {
+    const entry = this.entries.get(id);
+    if (!entry || entry.mail || entry.inCall === !!on) return;
+    entry.inCall = !!on;
+    this.emit('diag', `ligação em curso ${this.tagOf(id)} ${entry.inCall ? 'sim' : 'não'}`);
+    this.refreshHiding(id);
+  }
+
+  /** Mensagem nova numa conta (notificação da página): a liberação de memória espera 30 s. */
+  noteMessage(id) {
+    const entry = this.entries.get(id);
+    if (entry) entry.lastMessageAt = Date.now();
+  }
+
+  scheduleTrim(id, ms) {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    clearTimeout(entry.trimTimer);
+    entry.trimTimer = setTimeout(() => this.trim(id, 'periodo'), ms);
+  }
+
+  /** Libera a memória da página escondida (wa:trim → webFrame.clearCache() no preload), se nada a segura agora. */
+  trim(id, why = 'periodo') {
+    const entry = this.entries.get(id);
+    if (!entry || !entry.trueHidden || entry.view.webContents.isDestroyed()) return false;
+    const wc = entry.view.webContents;
+    const now = Date.now();
+    const { quiet, retry, trimEvery } = this.hideTiming;
+    const blocked = trimBlockReason({ hidden: entry.trueHidden, ringing: !!entry.ringing, inCall: !!entry.inCall, audible: !!entry.audible, popup: this.hasCallWindow(id), loading: wc.isLoading() || !entry.loaded, lastMessageAt: entry.lastMessageAt || 0, now, quiet });
+    if (blocked) {
+      entry.trimBlocked = blocked;
+      this.scheduleTrim(id, trimRetryIn(blocked, { lastMessageAt: entry.lastMessageAt || 0, now, quiet, retry }));
+      return false;
+    }
+    entry.trimBlocked = null;
+    entry.trimToken = crypto.randomUUID();
+    entry.trimWhy = why;
+    wc.send('wa:trim', entry.trimToken);
+    this.scheduleTrim(id, trimEvery);
+    return true;
+  }
+
+  /** Resposta do preload: só da view principal da conta e com o token do pedido; antes/depois em KB (Blink). */
+  trimDone(sender, token, data) {
+    const id = this.viewIdOf(sender);
+    const entry = id && this.entries.get(id);
+    if (!entry || !entry.trimToken || String(token) !== entry.trimToken) return;
+    entry.trimToken = null;
+    entry.trims = (entry.trims || 0) + 1;
+    const d = data && typeof data === 'object' ? data : {};
+    const mb = (v) => (Number.isFinite(v) && v >= 0 && v < 1e10 ? Math.round(v / 1024) : '-');
+    this.emit('diag', `memória: liberada ${this.tagOf(id)} motivo=${entry.trimWhy === 'acordou' ? 'acordou' : 'periodo'} blink=${mb(d.before)}/${mb(d.after)}`);
+    this.emit('trimmed', id);
+  }
+
+  /** 60 s depois de acordar: libera a memória de todas as escondidas (as que nada segura). */
+  trimAfterWake() {
+    for (const [id, entry] of this.entries) if (entry.trueHidden) this.trim(id, 'acordou');
+  }
+
+  /** Smoke: o estado de esconder de uma conta. */
+  hideInfo(id) {
+    const entry = this.entries.get(id);
+    if (!entry || !entry.view || entry.view.webContents.isDestroyed()) return null;
+    return { trueHidden: !!entry.trueHidden, throttled: entry.view.webContents.getBackgroundThrottling(), keepAwake: this.keepAwake(id), inCall: !!entry.inCall, pending: !!entry.hideTimer, trims: entry.trims || 0, trimBlocked: entry.trimBlocked || null };
+  }
+
+  /**
+   * Linha "memória" (1.7): "mostrada" = a view apareceu desde que o documento atual entrou (uma carga nova cria outro
+   * widget, que volta a "nunca mostrado" se a view está escondida).
+   */
+  trackShown(entry) {
+    entry.view.webContents.on('did-navigate', () => {
+      entry.shown = entry.view.getVisible();
+    });
+  }
+
+  /**
+   * O que cada conta ocupa, na ordem da barra (src/main/memory.js monta a linha): o processo da view, os de quadros de
+   * outro site, e o que o preload responde (wa:mem → memoryReply). Nunca o nome da conta.
+   */
+  async memorySnapshot({ since = 0 } = {}) {
+    return Promise.all(
+      this.accounts.map(async (account, index) => {
+        const entry = this.entries.get(account.id);
+        const out = { pos: index + 1, service: serviceOf(account), active: account.id === this.activeId, shown: !!(entry && entry.shown), hidden: !!(entry && entry.trueHidden), pid: 0, framePids: [], mem: null };
+        if (!entry || entry.view.webContents.isDestroyed()) return out;
+        const wc = entry.view.webContents;
+        out.pid = wc.getOSProcessId() || 0;
+        try {
+          out.framePids = [...new Set(wc.mainFrame.framesInSubtree.map((f) => f.osProcessId))].filter((pid) => pid && pid !== out.pid);
+        } catch {}
+        if (out.pid) out.mem = await this.requestMemory(account.id, { since });
+        return out;
+      }),
+    );
+  }
+
+  /** Pede ao preload da view os números do próprio processo; null sem resposta em 3 s. */
+  requestMemory(id, { since = 0, line = true } = {}) {
+    const entry = this.entries.get(id);
+    if (!entry || entry.view.webContents.isDestroyed()) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const token = crypto.randomUUID();
+      const timer = setTimeout(() => {
+        this.memWaits.delete(token);
+        resolve(null);
+      }, MEM_REPLY_MS);
+      this.memWaits.set(token, { id, resolve, timer });
+      try {
+        entry.view.webContents.send('wa:mem', token, { since: Number(since) || 0, line: !!line });
+      } catch {
+        clearTimeout(timer);
+        this.memWaits.delete(token);
+        resolve(null);
+      }
+    });
+  }
+
+  /** Resposta do preload (wa:mem): só da view principal da conta que recebeu o pedido; só números. */
+  memoryReply(sender, token, data) {
+    const wait = this.memWaits.get(String(token));
+    if (!wait || this.viewIdOf(sender) !== wait.id) return;
+    this.memWaits.delete(String(token));
+    clearTimeout(wait.timer);
+    const d = data && typeof data === 'object' ? data : null;
+    const num = (v, max = 1e10) => (Number.isFinite(v) && v >= 0 && v < max ? Math.round(v) : null);
+    wait.resolve(
+      d
+        ? {
+            private: num(d.private),
+            heapUsed: num(d.heapUsed),
+            heapTotal: num(d.heapTotal),
+            blink: num(d.blink),
+            pollMax: num(d.pollMax, 1e9),
+            pollRecentMax: num(d.pollRecentMax, 1e9),
+            pollRecentN: num(d.pollRecentN, 1e6),
+          }
+        : null,
+    );
+  }
+
+  /**
+   * Service workers que rodam num processo só deles (o do WhatsApp Web: a página é isolada por COOP/COEP e o worker
+   * não divide o processo com ela). O Electron não dá o pid de um worker — só o id interno do processo —, então a linha
+   * "memória" os reconhece por exclusão: processo de renderer sem página nem janela conhecida. Devolve a abreviação do
+   * serviço de cada processo de worker cujo id não é de nenhum quadro aberto (knownRph).
+   */
+  serviceWorkerProcesses(knownRph) {
+    const seen = new Map(); // id do processo → serviço
+    for (const account of this.accounts) {
+      const entry = this.entries.get(account.id);
+      if (!entry || entry.view.webContents.isDestroyed()) continue;
+      let running = {};
+      try {
+        running = entry.view.webContents.session.serviceWorkers.getAllRunning() || {};
+      } catch {}
+      for (const info of Object.values(running)) {
+        const rph = info && info.renderProcessId;
+        if (!Number.isInteger(rph) || knownRph.has(rph) || seen.has(rph)) continue;
+        seen.set(rph, SERVICES[serviceOf(account)].partition);
+      }
+    }
+    return [...seen.values()];
+  }
+
+  /** Processos das janelas abertas pelas contas (pop-out da ligação, janelas do Outlook), com a dona. */
+  popupProcesses() {
+    const out = [];
+    for (const [popupWc, owner] of this.popups) {
+      if (popupWc.isDestroyed()) continue;
+      const pos = this.accounts.findIndex((a) => a.id === owner);
+      const account = this.accounts[pos];
+      const pid = popupWc.getOSProcessId();
+      if (pid && account) out.push({ pid, owner: `${SERVICES[serviceOf(account)].partition}#${pos + 1}` });
+    }
+    return out;
   }
 
   /** Atender/recusar pela janelinha de chamada: o preload clica no botão do próprio WhatsApp. */
@@ -848,6 +1116,10 @@ class AccountManager extends EventEmitter {
     const removed = this.accounts[index];
     const partition = partitionOf(removed);
     this.cancelPendingLoad(entry);
+    if (entry) {
+      clearTimeout(entry.hideTimer);
+      clearTimeout(entry.trimTimer);
+    }
     this.accounts.splice(index, 1);
     this.entries.delete(id);
     if (entry) {
@@ -952,6 +1224,7 @@ class AccountManager extends EventEmitter {
     entry.bootSig = sig;
     if (changed) entry.bootChangedAt = Date.now();
     if (state === 'pronto' || state === 'entrar') {
+      if (!entry.booted) setImmediate(() => this.refreshHiding(id)); // assentou: o prazo para esconder começa
       entry.booted = true;
       entry.stuckAttempts = 0;
       entry.stuckNotified = false;
@@ -1094,6 +1367,7 @@ class AccountManager extends EventEmitter {
     if (!entry) return;
     // Outlook chama setAppBadge() sem número a cada e-mail novo: vira um ponto (há novidade, sem contagem)
     if (count === 'dot') {
+      entry.lastMessageAt = Date.now();
       this.emit('badge-dot', id);
       if (entry.dot && !entry.unread) return;
       entry.dot = true;
@@ -1101,6 +1375,7 @@ class AccountManager extends EventEmitter {
       return;
     }
     const value = Math.max(0, Math.min(99999, Math.floor(Number(count) || 0)));
+    if (value > entry.unread) entry.lastMessageAt = Date.now();
     if (entry.unread === value && !entry.dot) return;
     entry.unread = value;
     entry.dot = false;
@@ -1180,6 +1455,7 @@ class AccountManager extends EventEmitter {
   setLoginState(id, loggedIn) {
     const entry = this.entries.get(id);
     if (!entry) return;
+    if (loggedIn !== null && !entry.booted) setImmediate(() => this.refreshHiding(id)); // assentou: o prazo para esconder começa
     if (loggedIn !== null) entry.booted = true; // a página chegou às conversas ou à tela de entrada
     if (entry.loggedIn === loggedIn) return;
     const wasLoggedIn = entry.loggedIn === true;
@@ -1203,6 +1479,7 @@ class AccountManager extends EventEmitter {
     if (!entry) return;
     entry.ringing = text || 'Ligação recebida';
     if (source) entry.callSource = source;
+    this.refreshHiding(id); // tocando: acorda na hora
     this.touchRinging(id);
     this.emit('change', this.state());
   }
@@ -1222,6 +1499,7 @@ class AccountManager extends EventEmitter {
     entry.callSource = null;
     if (!entry.ringing) return;
     entry.ringing = null;
+    this.refreshHiding(id);
     this.emit('call-cleared', id);
     this.emit('change', this.state());
   }

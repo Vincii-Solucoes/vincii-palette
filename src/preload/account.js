@@ -153,6 +153,7 @@ let callTitleKind = '';
 // fazia nada. Solta quando botão e título somem por 4,5 s ou em 20 s (Atender que falhou volta a tocar).
 let actedUntil = 0;
 let actedSeen = 0;
+let actedAccept = false; // a última ação foi Atender (Recusar não abre ligação)
 
 const callKind = (text) => (/v[ií]deo/i.test(text || '') ? 'Ligação de vídeo recebida' : 'Ligação de voz recebida');
 
@@ -203,6 +204,33 @@ function callSnapshot() {
   return { text: caller ? `${kind} · ${caller}` : kind, button: !!accept };
 }
 
+// Ligação em curso (1.7): a conta que está numa ligação atendida e sem janela própria não pode ser escondida de verdade
+// nem passar pela liberação de memória (o som não basta: some uns 2 s depois de a outra ponta ficar calada). Telegram
+// (Web K, lido no código do tweb): a classe is-calling no body, que a faixa do topo põe enquanto existe ligação 1:1 ou
+// em grupo e tira só quando ela termina (topbarCall.tsx) — fechar o popup no X não desliga a ligação —, ou o popup de
+// ligação aberto: o 1:1 (.popup-call) em qualquer estado, tocando, conectando, em curso, e o da ligação em grupo ou
+// chat de voz (.popup-group-call). WhatsApp: a interface de ligação da página (algum [data-testid^="voip-"] com tamanho
+// na tela; os contêineres vazios de portal não contam). Depois de Atender, a trava acima (actedUntil) conta como
+// ligação até a interface sumir. Vai ao main só na mudança (e uma vez na carga, para a página nova desfazer um "sim"
+// que tenha chegado da anterior).
+let inCall = null;
+function callUiShown() {
+  if (IS_TELEGRAM) return !!(document.body && document.body.classList.contains('is-calling')) || !!document.querySelector('.popup-call, .popup-group-call');
+  if (!IS_WHATSAPP) return false;
+  for (const el of document.querySelectorAll('[data-testid^="voip-"]')) {
+    if (/portal/i.test(el.getAttribute('data-testid') || '')) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) return true;
+  }
+  return false;
+}
+function pollInCall() {
+  const now = callUiShown() || (actedAccept && Date.now() < actedUntil);
+  if (now === inCall) return;
+  inCall = now;
+  ipcRenderer.send('wa:in-call', now);
+}
+
 function stopRinging() {
   if (!ringing) return;
   ringing = null;
@@ -229,7 +257,73 @@ function pollCall() {
   }
   if (ringing && ++callMisses >= 3) stopRinging(); // 3 s sem botão, título ou notificação: atendida, recusada ou perdida
 }
-setInterval(pollCall, 1000);
+
+// Ritmo do poll (1.7): a conta escondida de verdade tem de continuar no 1 s (ligação, login, vigia de carga). Guarda os
+// intervalos dos últimos 4 min (smoke) e o maior desde a última linha "memória" do calls.log, sem os buracos de sono
+// (> 5 min). Só números; vai junto da resposta wa:mem.
+const POLL_RING = 240;
+const pollRing = []; // [fim, intervalo] em ms
+let pollLast = 0;
+let pollMaxLine = 0;
+function notePoll() {
+  const now = Date.now();
+  if (pollLast) {
+    const gap = now - pollLast;
+    pollRing.push([now, gap]);
+    if (pollRing.length > POLL_RING) pollRing.shift();
+    if (gap <= 300000 && gap > pollMaxLine) pollMaxLine = gap;
+  }
+  pollLast = now;
+}
+setInterval(() => {
+  notePoll();
+  pollCall();
+  pollInCall();
+}, 1000);
+
+// Conta escondida de verdade (1.7): o main pede (wa:trim) para liberar o que a página refaz sozinha — o cache de
+// recursos do Blink (imagens decodificadas, folhas de estilo, scripts) e um aviso de pouca memória ao V8 e ao Blink
+// (webFrame.clearCache). Só com a conta escondida e quieta (sem toque, som, janela, carga nem mensagem há 30 s).
+ipcRenderer.on('wa:trim', (_event, token) => {
+  const blink = () => {
+    try {
+      return process.getBlinkMemoryInfo().allocated;
+    } catch {
+      return null;
+    }
+  };
+  const before = blink();
+  try {
+    webFrame.clearCache();
+  } catch {}
+  ipcRenderer.send('wa:trim-done', String(token), { before, after: blink() });
+});
+
+// Linha "memória" do calls.log (1.7): o main pede (wa:mem) e o preload responde só números do próprio processo — o
+// privado (≈ a coluna "Memória" do Monitor de Atividade), o heap do V8 (a página inteira: o isolate é um só) e o Blink.
+ipcRenderer.on('wa:mem', (_event, token, opts) => {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const since = Number(o.since) || 0;
+  let recentMax = 0;
+  let recentN = 0;
+  for (const [end, gap] of pollRing) {
+    if (end - gap < since) continue;
+    recentN++;
+    if (gap > recentMax) recentMax = gap;
+  }
+  const reply = (data) => ipcRenderer.send('wa:mem', String(token), data);
+  Promise.resolve()
+    .then(() => process.getProcessMemoryInfo())
+    .then(
+      (info) => {
+        const heap = process.getHeapStatistics();
+        const blink = process.getBlinkMemoryInfo();
+        reply({ private: info.private, heapUsed: heap.usedHeapSize, heapTotal: heap.totalHeapSize, blink: blink.allocated, pollMax: pollMaxLine, pollRecentMax: recentMax, pollRecentN: recentN });
+        if (o.line) pollMaxLine = 0;
+      },
+      () => reply(null),
+    );
+});
 
 // Notification da página com texto de chamada (o proxy avisa por evento DOM): entra como sinal por 12 s
 document.addEventListener('palette:incoming-call', () => {
@@ -257,6 +351,7 @@ ipcRenderer.on('wa:call-action', (_event, action) => {
     target.click();
     actedUntil = Date.now() + 20000;
     actedSeen = Date.now();
+    actedAccept = action === 'accept';
     stopRinging(); // o usuário agiu: encerra o toque na hora
   }
   ipcRenderer.send('wa:call-action-result', action, !!target);

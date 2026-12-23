@@ -92,6 +92,8 @@ const MEDIA_LABELS = {
   unknown: ['Desconhecido', ''],
 };
 
+// Nomes dos idiomas do corretor (Configurações; os códigos vêm do main)
+const SPELL_LANGUAGE_NAMES = { 'pt-BR': 'Português (Brasil)', 'pt-PT': 'Português (Portugal)', 'en-US': 'Inglês (EUA)', 'en-GB': 'Inglês (Reino Unido)', es: 'Espanhol', fr: 'Francês', de: 'Alemão', it: 'Italiano' };
 let state = { accounts: [], activeId: null, settings: {}, platform: api.platform, colors: [], spellOptions: [], media: null, version: '', versions: {} };
 let modal = null; // { type: 'account', id? } | { type: 'settings' }
 let contentKey = '';
@@ -1698,12 +1700,15 @@ function settingsPanel() {
   if (!mac && state.spellOptions.length) {
     const selected = new Set(settings.spellLanguages || []);
     items.push(el('h3', { text: 'Corretor ortográfico' }));
+    items.push(el('p', { class: 'hint small', text: 'Marque só os idiomas em que você escreve: com mais de um, as sugestões se misturam. Sem nenhum marcado, o corretor fica desligado.' }));
     items.push(
       el('div', { class: 'chips' }, state.spellOptions.map((lang) =>
         el('button', {
           type: 'button',
           class: `chip${selected.has(lang) ? ' on' : ''}`,
-          text: lang,
+          text: SPELL_LANGUAGE_NAMES[lang] || lang,
+          title: lang,
+          'aria-pressed': selected.has(lang) ? 'true' : 'false',
           onclick: () => {
             if (selected.has(lang)) selected.delete(lang);
             else selected.add(lang);
@@ -1712,6 +1717,10 @@ function settingsPanel() {
         }),
       )),
     );
+  } else if (mac) {
+    // No macOS o corretor é o do sistema (setSpellCheckerLanguages não faz nada lá): só dá para explicar onde muda
+    items.push(el('h3', { text: 'Corretor ortográfico' }));
+    items.push(el('p', { class: 'hint small', text: 'No Mac, o Palette usa o corretor do sistema: as sugestões saem no primeiro idioma da lista em Ajustes do Sistema › Geral › Idioma e Região. A ortografia fica em Ajustes do Sistema › Teclado › Fontes de Entrada (Editar…) › Ortografia.' }));
   }
 
   // Notificações: teste real + atalho para os ajustes do sistema (no macOS a permissão é pedida na 1ª notificação)

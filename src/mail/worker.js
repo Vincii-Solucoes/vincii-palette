@@ -22,7 +22,17 @@ const log = (message) => post({ type: 'event', account: null, name: 'log', data:
 const engine = createEngine({ send: post, env: process.env });
 
 port.on('message', (event) => {
-  engine.handle(event && event.data);
+  const message = event && event.data;
+  // Linha "memória" do calls.log (1.7): só o main pede, e a resposta é só o RSS deste processo (o motor não é tocado)
+  if (message && message.type === 'call' && message.method === 'memory') {
+    let rss = null;
+    try {
+      rss = process.memoryUsage.rss();
+    } catch {}
+    post({ type: 'result', id: message.id, ok: true, value: { rss } });
+    return;
+  }
+  engine.handle(message);
 });
 
 process.on('unhandledRejection', (reason) => {

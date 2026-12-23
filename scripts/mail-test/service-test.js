@@ -85,6 +85,34 @@
 //      serviço (o atrasado vira held 'version'; sem ele, continua agendado); salvar "Nome e assinatura" com um sig de
 //      uma versão mais nova (a tela mostra "Só texto") grava o nome e o texto e não apaga o sig nem a pasta dele.
 //      (Roda antes da 7.)
+//  19. Painel de pastas recolhível (1.7): setFoldersCollapsed pela tabela da tela — o que não é booleano (texto, número,
+//      null, sem "on", corpo cru) = invalid sem gravar nem avisar; o válido grava só mailFoldersCollapsed pelo
+//      setSetting do main, o prefs { conversations, foldersCollapsed } chega às duas telas de e-mail (não à do
+//      WhatsApp), o mail:info traz foldersCollapsed (false sem a chave), de fora da tela não grava, o log diz "painel de
+//      pastas: recolhido|ao lado" e o mail:set-conversations continua igual. (Roda antes da 7.)
+//  20. Esvaziar a Lixeira e o Spam (1.7): SCREEN.emptyFolder com motor falso — o plano vai só com a pasta e dryRun; a
+//      fatia exige expect inteiro (0 a 10 milhões), maxUid UID e uidValidity só de dígitos (senão invalid sem RPC); a
+//      conta e o prazo (60 s − 2 s) são do main, nunca da tela; o resultado volta como veio e o canceled sem detail; de
+//      fora da tela de e-mail nada vai ao motor. (Roda antes da 7.)
+//  21. Mover com o mapa (1.7): SCREEN.move com uidValidity — texto de dígitos (até 20) vai ao motor; número, null,
+//      texto com letra, vazio e 21 dígitos = invalid sem RPC; sem ela, o pedido é o da 1.6.0 (sem a chave); 501 UIDs =
+//      invalid; o resultado { to, uidValidity, map } volta inteiro; 'stale' do motor chega à tela com o código e a frase
+//      (sem detail). (Roda antes da 7.)
+//  22. Pedaço dos lotes da seleção (1.7): mail:info traz batchChunk só no smoke e com PALETTE_MAIL_BATCH_CHUNK inteiro
+//      de 1 a 500 ('2', '500'); '0', '501', '2.5', 'abc', '', ' 2', '0002' e sem a variável não trazem a chave; fora do
+//      smoke ('2') também não. (Roda antes da 7.)
+//  23. A caixa e a contagem (1.7, revisão W2: motor-1/seg-1, seg-2, tela-2), com motor falso: mover e apagar de vez
+//      levam uidValidity (dígitos) e box (16 hex) ao motor; uidValidity sem box, box malformado (maiúsculas, 15 ou 17,
+//      número, null) e uidValidity número = invalid sem RPC; sem os dois, o pedido da 1.6.0; 'stale' do apagar de vez
+//      chega com a frase e sem detail; o erro da fatia do esvaziar leva só detail.deleted inteiro (1 a 10 milhões) à
+//      tela como error.deleted (texto, fração, 0, negativo, acima do limite e o resto do detail ficam de fora); o
+//      mail:info traz box = sha256(host|porta|usuário) da conta, e editar o servidor manda o evento 'account' com a
+//      caixa nova (só o nome do remetente: a mesma caixa). (Roda antes da 7.)
+//  24. O apagar pasta preso à caixa (1.7, revisão W3: delta-motor-1), com motor falso: o plano vai só com
+//      { folder, dryRun } (expect, modo, subpastas e caixa da tela ficam de fora) e volta com a caixa; a execução leva
+//      expect, modo, subpastas e caixa; sem caixa, caixa malformada (maiúsculas, 15, 17, número, null), sem subpastas ou
+//      subpastas fora do formato (texto, fração, negativa, acima de 10 milhões) = invalid sem RPC; 'canceled' do motor
+//      chega com a frase. (Roda antes da 7.)
 // Imprime PASS/FAIL por conferência; código de saída ≠ 0 se alguma falhar. Leva poucos segundos.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -320,10 +348,10 @@ async function main() {
     renomear: await callOf('renameFolder', { folder: 'Clientes', name: 'Clientes antigos' }),
     mover: await callOf('renameFolder', { folder: 'Clientes', name: 'Clientes', parent: null }),
     plano: await callOf('deleteFolder', { folder: 'Clientes', dryRun: true }),
-    apagar: await callOf('deleteFolder', { folder: 'Clientes', expect: 3, mode: 'trash' }),
+    apagar: await callOf('deleteFolder', { folder: 'Clientes', expect: 3, mode: 'trash', subfolders: 1, box: '0123456789abcdef' }),
     marcar: await callOf('markFolderRead', { folder: 'Clientes' }),
   };
-  const noMode = { semModo: await callOf('deleteFolder', { folder: 'Clientes', expect: 3 }), modoRuim: await callOf('deleteFolder', { folder: 'Clientes', expect: 3, mode: 'apagar' }) };
+  const noMode = { semModo: await callOf('deleteFolder', { folder: 'Clientes', expect: 3, subfolders: 1, box: '0123456789abcdef' }), modoRuim: await callOf('deleteFolder', { folder: 'Clientes', expect: 3, mode: 'apagar', subfolders: 1, box: '0123456789abcdef' }) };
   check('apagar sem o modo confirmado (ou com modo desconhecido): invalid no main', Object.values(noMode).every((r) => r && r.ok === false && r.error.code === 'invalid'), Object.fromEntries(Object.entries(noMode).map(([k, v]) => [k, code(v)])));
   check('pedidos de pasta válidos passam para o motor', Object.values(folderOk).every((r) => r && (r.ok === true || (r.ok === false && r.error.code !== 'invalid'))), Object.fromEntries(Object.entries(folderOk).map(([k, v]) => [k, code(v)])));
 
@@ -333,7 +361,7 @@ async function main() {
   const posted = [];
   const reply = (method, params) => {
     if (method === 'search') return { ok: false, error: { code: 'unsupported', message: 'Este servidor não busca por anexo.' } };
-    if (method === 'deleteFolder' && params.dryRun) return { ok: true, value: { mode: 'trash', messages: 3, subfolders: 1 } };
+    if (method === 'deleteFolder' && params.dryRun) return { ok: true, value: { mode: 'trash', messages: 3, subfolders: 1, box: '0123456789abcdef' } };
     if (method === 'deleteFolder') return { ok: false, error: { code: 'protocol', message: 'Sem permissão para mexer nesta pasta.', detail: { moved: [{ from: 'Clientes/A', to: null }, { from: 'Ruim\u0000', to: null }, 'x', { from: 'Clientes/B', to: 7 }], host: 'segredo.exemplo.test' } } };
     if (method === 'list') return { ok: false, error: { code: 'protocol', message: 'O servidor recusou.', detail: { host: 'segredo.exemplo.test', moved: 'x' } } };
     return { ok: true, value: null };
@@ -364,14 +392,14 @@ async function main() {
     check('a busca chega ao motor com texto, cursor, limite, filtros, a conta do main e o prazo', sp.account === 'm1' && sp.folder === 'INBOX' && sp.query === 'relatório' && sp.cursor === '5.100' && sp.limit === 50 && JSON.stringify(sp.filters) === JSON.stringify({ unseen: true, keyword: 'palette_trabalho', contact: 'ana@exemplo.test', since: '2026-01-01' }) && Number.isFinite(sp.deadline), sp);
     check("'unsupported' do motor chega à tela como veio (código e frase)", !!search && search.ok === false && search.error.code === 'unsupported' && search.error.message === 'Este servidor não busca por anexo.', search);
     const before9 = engineCalls('deleteFolder').length;
-    const refusedNoMode = await callOf('deleteFolder', { folder: 'Clientes', expect: 3 });
+    const refusedNoMode = await callOf('deleteFolder', { folder: 'Clientes', expect: 3, subfolders: 1, box: '0123456789abcdef' });
     check('apagar sem o modo: invalid e nada vai ao motor', refusedNoMode && refusedNoMode.ok === false && refusedNoMode.error.code === 'invalid' && engineCalls('deleteFolder').length === before9, code(refusedNoMode));
     await callOf('deleteFolder', { folder: 'Clientes', dryRun: true });
     sent.length = 0;
-    const del = await callOf('deleteFolder', { folder: 'Clientes', expect: 3, mode: 'trash' });
+    const del = await callOf('deleteFolder', { folder: 'Clientes', expect: 3, mode: 'trash', subfolders: 1, box: '0123456789abcdef' });
     const dp = engineCalls('deleteFolder');
     const changed = sent.filter(([n]) => n === 'folder-changed').map(([, d]) => d);
-    check('o plano vai sem modo nem contagem; o apagar leva expect e o modo confirmado', JSON.stringify(Object.keys(dp[dp.length - 2] || {}).sort()) === JSON.stringify(['account', 'deadline', 'dryRun', 'folder']) && dp[dp.length - 1].mode === 'trash' && dp[dp.length - 1].expect === 3, dp.slice(-2));
+    check('o plano vai sem modo nem contagem; o apagar leva expect, o modo, as subpastas e a caixa confirmados', JSON.stringify(Object.keys(dp[dp.length - 2] || {}).sort()) === JSON.stringify(['account', 'deadline', 'dryRun', 'folder']) && JSON.stringify(Object.keys(dp[dp.length - 1] || {}).sort()) === JSON.stringify(['account', 'box', 'deadline', 'expect', 'folder', 'mode', 'subfolders']) && dp[dp.length - 1].mode === 'trash' && dp[dp.length - 1].expect === 3 && dp[dp.length - 1].subfolders === 1 && dp[dp.length - 1].box === '0123456789abcdef', dp.slice(-2));
     check('apagar que parou no meio: a tela recebe o erro com moved limpo (sem detail) e o main avisa folder-changed da que saiu', !!del && del.ok === false && del.error.code === 'protocol' && JSON.stringify(del.error.moved) === JSON.stringify([{ from: 'Clientes/A', to: null }]) && !('detail' in del.error) && !JSON.stringify(del).includes('segredo') && JSON.stringify(changed) === JSON.stringify([{ from: 'Clientes/A', to: null }]), { del, changed });
     const listed = await callOf('list', { folder: 'INBOX', limit: 50 });
     check('detail de outros erros não chega à tela', !!listed && listed.ok === false && listed.error.code === 'protocol' && !('detail' in listed.error) && !('moved' in listed.error), listed);
@@ -1411,6 +1439,12 @@ async function main() {
 
   await reviewFixes();
   await eveFixes();
+  await paneFixes();
+  await emptyFixes();
+  await moveFixes();
+  await batchChunkFixes();
+  await boxFixes();
+  await folderBoxFixes();
 
   // 7. Logs
   console.log('== 7. logs');
@@ -1418,6 +1452,513 @@ async function main() {
   check('logs sem endereço, assunto, nome de pasta, assinatura, modelo ou anexo (também os do agendador)', leak.length === 0, leak.slice(0, 5));
 
   await Promise.race([svc2.shutdown(), new Promise((r) => setTimeout(r, 4000))]);
+}
+
+// ---------- 19. (1.7) painel de pastas recolhível ----------
+
+async function paneFixes() {
+  console.log('== 19. painel de pastas recolhível (setFoldersCollapsed)');
+  const code = (r) => (r && r.ok === false ? `${r.error.code}:${r.error.message}` : r && r.ok ? 'ok' : String(r));
+  // Duas contas de e-mail (duas telas) e uma de WhatsApp: a preferência vale para todas as telas de e-mail
+  const sent19 = { m1: [], m2: [], w1: [] };
+  const frame19 = { m2: { processId: 8, routingId: 1, url: MAIL_HOME } };
+  const wc19 = {
+    m1: { isDestroyed: () => false, send: (_c, name, data) => sent19.m1.push([name, data]), mainFrame },
+    m2: { isDestroyed: () => false, send: (_c, name, data) => sent19.m2.push([name, data]), mainFrame: frame19.m2 },
+    w1: { isDestroyed: () => false, send: (_c, name, data) => sent19.w1.push([name, data]), mainFrame: { processId: 9, routingId: 1, url: 'https://web.whatsapp.com/' } },
+  };
+  const manager19 = makeManager();
+  manager19.accounts.push({ id: 'm2', service: 'mail', name: 'Outra', color: '#00C9B1', mail: { ...manager19.accounts[0].mail, email: 'outra@exemplo.test' } });
+  manager19.accounts.push({ id: 'w1', service: 'whatsapp', name: 'Zap', color: '#00C9B1' });
+  manager19.entries = new Map(Object.keys(wc19).map((id) => [id, { view: { webContents: wc19[id] }, loaded: true }]));
+  manager19.serviceOf = (id) => (manager19.find(id) ? manager19.find(id).service : null);
+  manager19.viewIdOf = (wc) => Object.keys(wc19).find((id) => wc19[id] === wc) || null;
+  const prefs19 = { mailConversations: true };
+  const setCalls19 = [];
+  let pSvc = null;
+  const handlersBefore = new Map(handlers);
+  pSvc = createMailService({
+    app,
+    store: { get: (key) => (key === 'settings' ? prefs19 : {}) },
+    manager: manager19,
+    notify: () => {},
+    showAccount: () => {},
+    logCall: (line) => logs.push(String(line)),
+    getWin: () => null,
+    isSmoke: true,
+    // como o applySetting do main: grava e avisa as telas de e-mail
+    setSetting: (key, value) => {
+      setCalls19.push([key, value]);
+      prefs19[key] = value;
+      if (key === 'mailConversations' || key === 'mailFoldersCollapsed') pSvc.prefsChanged(key);
+    },
+  });
+  pSvc.registerIpc(() => {});
+  const g1 = { sender: wc19.m1, senderFrame: mainFrame };
+  const g2 = { sender: wc19.m2, senderFrame: frame19.m2 };
+  const call19 = (event, params) => invoke('mail:call', event, 'setFoldersCollapsed', params);
+  try {
+    const info0 = await invoke('mail:info', g1);
+    check('mail:info traz foldersCollapsed (false sem a chave no perfil, como numa 1.6.x)', !!info0 && info0.foldersCollapsed === false, info0 && info0.foldersCollapsed);
+    const bad = {
+      texto: await call19(g1, { on: 'sim' }),
+      numero: await call19(g1, { on: 1 }),
+      nulo: await call19(g1, { on: null }),
+      semOn: await call19(g1, {}),
+      cru: await call19(g1, true),
+      lista: await call19(g1, [true]),
+    };
+    check('setFoldersCollapsed: o que não é booleano é recusado (invalid, "Pedido inválido.") sem gravar nem avisar', Object.values(bad).every((r) => r && r.ok === false && r.error.code === 'invalid' && r.error.message === 'Pedido inválido.') && setCalls19.length === 0 && sent19.m1.length + sent19.m2.length === 0, { codes: Object.fromEntries(Object.entries(bad).map(([k, v]) => [k, code(v)])), setCalls19 });
+    const logs0 = logs.length;
+    const on = await call19(g1, { on: true, account: 'm2', extra: 1 });
+    const ev1 = sent19.m1.filter(([n]) => n === 'prefs');
+    const ev2 = sent19.m2.filter(([n]) => n === 'prefs');
+    check('setFoldersCollapsed { on: true }: grava só a chave do main com o booleano e devolve o valor gravado', !!on && on.ok === true && on.value === true && JSON.stringify(setCalls19) === '[["mailFoldersCollapsed",true]]' && prefs19.mailFoldersCollapsed === true, { on, setCalls19 });
+    check('... o evento prefs chega às duas telas de e-mail com os dois campos (e nunca à do WhatsApp)', ev1.length === 1 && ev2.length === 1 && JSON.stringify(ev1[0][1]) === '{"conversations":true,"foldersCollapsed":true}' && JSON.stringify(ev2[0][1]) === '{"conversations":true,"foldersCollapsed":true}' && sent19.w1.length === 0, { ev1, ev2, w1: sent19.w1.length });
+    const info1 = await invoke('mail:info', g2);
+    check('... e o mail:info da outra tela já vem recolhido', !!info1 && info1.foldersCollapsed === true && info1.conversations === true, { foldersCollapsed: info1 && info1.foldersCollapsed });
+    const off = await call19(g2, { on: false });
+    const ev1b = sent19.m1.filter(([n]) => n === 'prefs');
+    check('setFoldersCollapsed { on: false } de outra tela: grava e avisa as duas', !!off && off.ok === true && off.value === false && prefs19.mailFoldersCollapsed === false && ev1b.length === 2 && ev1b[1][1].foldersCollapsed === false && ev1b[1][1].conversations === true, { off, ev1b });
+    const paneLogs = logs.slice(logs0);
+    check('log: "painel de pastas: recolhido" e "painel de pastas: ao lado" (sem "agrupar conversas")', JSON.stringify(paneLogs) === JSON.stringify(['e-mail painel de pastas: recolhido', 'e-mail painel de pastas: ao lado']), paneLogs);
+    // De fora: a view do WhatsApp nunca chega à tabela da tela
+    const stranger = await invoke('mail:call', { sender: wc19.w1, senderFrame: wc19.w1.mainFrame }, 'setFoldersCollapsed', { on: true });
+    check('de uma tela que não é de e-mail não grava', (stranger === null || (stranger && stranger.ok === false)) && prefs19.mailFoldersCollapsed === false && setCalls19.length === 2, { stranger, setCalls19 });
+    // A outra preferência continua igual (e o prefs dela também leva os dois campos)
+    sent19.m1.length = 0;
+    const conv = await invoke('mail:set-conversations', g1, false);
+    const ev1c = sent19.m1.filter(([n]) => n === 'prefs');
+    check('"Agrupar conversas" continua pelo mail:set-conversations e o prefs dele também leva foldersCollapsed', conv === false && ev1c.length === 1 && JSON.stringify(ev1c[0][1]) === '{"conversations":false,"foldersCollapsed":false}' && logs[logs.length - 1] === 'e-mail agrupar conversas: desligado', { conv, ev1c, last: logs[logs.length - 1] });
+  } finally {
+    await Promise.race([pSvc.shutdown(), new Promise((r) => setTimeout(r, 4000))]);
+    // os canais voltam a ser os do serviço de antes (o section 7 e o resto usam a mesma tabela capturada)
+    handlers.clear();
+    for (const [k, v] of handlersBefore) handlers.set(k, v);
+  }
+}
+
+// ---------- 20. (1.7) esvaziar a Lixeira e o Spam ----------
+
+async function emptyFixes() {
+  console.log('== 20. esvaziar a Lixeira e o Spam (SCREEN.emptyFolder)');
+  const code = (r) => (r && r.ok === false ? `${r.error.code}:${r.error.message}` : r && r.ok ? 'ok' : String(r));
+  const posted = [];
+  const BOX = '0123456789abcdef'; // a caixa (1.7, revisão W2): 16 hex, conferida pelo motor
+  const reply = (method, params) => {
+    if (method !== 'emptyFolder') return { ok: true, value: null };
+    if (params.dryRun) return { ok: true, value: { kind: 'trash', messages: 1234, maxUid: 5000, uidValidity: '7', uidplus: true, canDelete: true, subfolders: 0 } };
+    if (params.uidValidity === '8') return { ok: false, error: { code: 'canceled', message: 'A Lixeira mudou no servidor desde a confirmação. Confira e tente de novo.', detail: { host: 'segredo.exemplo.test' } } };
+    return { ok: true, value: { kind: 'trash', deleted: 1000, remaining: 234, newer: 1, done: false } };
+  };
+  const realFork = electron.utilityProcess.fork;
+  electron.utilityProcess.fork = () => {
+    const proc = new EventEmitter();
+    proc.stdout = null;
+    proc.stderr = null;
+    proc.postMessage = (msg) => {
+      posted.push(JSON.parse(JSON.stringify(msg)));
+      if (!msg || msg.type !== 'call') return;
+      setImmediate(() => {
+        proc.emit('message', { type: 'result', id: msg.id, ...reply(msg.method, msg.params || {}) });
+        if (msg.method === 'shutdown') setImmediate(() => proc.emit('exit', 0));
+      });
+    };
+    proc.kill = () => setImmediate(() => proc.emit('exit', 0));
+    setImmediate(() => proc.emit('spawn'));
+    return proc;
+  };
+  const handlersBefore = new Map(handlers);
+  const eSvc = makeService(makeManager());
+  eSvc.registerIpc(() => {});
+  const calls = () => posted.filter((m) => m.type === 'call' && m.method === 'emptyFolder').map((m) => m.params);
+  try {
+    // O plano: só a pasta (o resto que a tela mandar fica de fora); a conta e o prazo são do main
+    const t0 = Date.now();
+    const plan = await callOf('emptyFolder', { folder: 'Trash', dryRun: true, expect: 5, maxUid: 5, uidValidity: '7', account: 'outra', deadline: 1 });
+    const pp = calls().pop() || {};
+    check('plano: vai ao motor só com a pasta e dryRun (conta do main, prazo de 60 s − 2 s; account/deadline da tela ignorados)', !!plan && plan.ok === true && plan.value.messages === 1234 && JSON.stringify(Object.keys(pp).sort()) === JSON.stringify(['account', 'deadline', 'dryRun', 'folder']) && pp.account === 'm1' && pp.folder === 'Trash' && pp.dryRun === true && Math.abs(pp.deadline - (t0 + 58000)) < 3000, { plan: code(plan), pp });
+    // A fatia: exige expect inteiro (0 a 10 milhões), maxUid UID e uidValidity só de dígitos; senão invalid sem RPC
+    const before = calls().length;
+    const bad = {
+      semPasta: await callOf('emptyFolder', { expect: 5, maxUid: 5, uidValidity: '7', box: BOX }),
+      pastaVazia: await callOf('emptyFolder', { folder: '', expect: 5, maxUid: 5, uidValidity: '7', box: BOX }),
+      pastaNumero: await callOf('emptyFolder', { folder: 7, dryRun: true }),
+      dryRunTexto: await callOf('emptyFolder', { folder: 'Trash', dryRun: 'sim' }),
+      semExpect: await callOf('emptyFolder', { folder: 'Trash', maxUid: 5, uidValidity: '7', box: BOX }),
+      expectFracao: await callOf('emptyFolder', { folder: 'Trash', expect: 1.5, maxUid: 5, uidValidity: '7', box: BOX }),
+      expectNegativo: await callOf('emptyFolder', { folder: 'Trash', expect: -1, maxUid: 5, uidValidity: '7', box: BOX }),
+      expectGrande: await callOf('emptyFolder', { folder: 'Trash', expect: 10000001, maxUid: 5, uidValidity: '7', box: BOX }),
+      expectTexto: await callOf('emptyFolder', { folder: 'Trash', expect: '5', maxUid: 5, uidValidity: '7', box: BOX }),
+      maxUidZero: await callOf('emptyFolder', { folder: 'Trash', expect: 5, maxUid: 0, uidValidity: '7', box: BOX }),
+      maxUidGrande: await callOf('emptyFolder', { folder: 'Trash', expect: 5, maxUid: 2 ** 32, uidValidity: '7', box: BOX }),
+      maxUidTexto: await callOf('emptyFolder', { folder: 'Trash', expect: 5, maxUid: '5', uidValidity: '7', box: BOX }),
+      semValidity: await callOf('emptyFolder', { folder: 'Trash', expect: 5, maxUid: 5, box: BOX }),
+      validityNumero: await callOf('emptyFolder', { folder: 'Trash', expect: 5, maxUid: 5, uidValidity: 7, box: BOX }),
+      validityLetra: await callOf('emptyFolder', { folder: 'Trash', expect: 5, maxUid: 5, uidValidity: '7a', box: BOX }),
+      validityLonga: await callOf('emptyFolder', { folder: 'Trash', expect: 5, maxUid: 5, uidValidity: '1'.repeat(21), box: BOX }),
+      semBox: await callOf('emptyFolder', { folder: 'Trash', expect: 5, maxUid: 5, uidValidity: '7' }),
+      boxMaiusculo: await callOf('emptyFolder', { folder: 'Trash', expect: 5, maxUid: 5, uidValidity: '7', box: BOX.toUpperCase() }),
+      boxCurto: await callOf('emptyFolder', { folder: 'Trash', expect: 5, maxUid: 5, uidValidity: '7', box: BOX.slice(1) }),
+      boxLongo: await callOf('emptyFolder', { folder: 'Trash', expect: 5, maxUid: 5, uidValidity: '7', box: `${BOX}0` }),
+      boxNumero: await callOf('emptyFolder', { folder: 'Trash', expect: 5, maxUid: 5, uidValidity: '7', box: 1234567890123456 }),
+      boxNulo: await callOf('emptyFolder', { folder: 'Trash', expect: 5, maxUid: 5, uidValidity: '7', box: null }),
+    };
+    check('fatia sem escopo válido (ou pasta ruim, ou sem a caixa de 16 hex): invalid ("Pedido inválido.") e nada vai ao motor', Object.values(bad).every((r) => r && r.ok === false && r.error.code === 'invalid' && r.error.message === 'Pedido inválido.') && calls().length === before, Object.fromEntries(Object.entries(bad).map(([k, v]) => [k, code(v)])));
+    const t1 = Date.now();
+    const run = await callOf('emptyFolder', { folder: 'Trash', expect: 1234, maxUid: 5000, uidValidity: '7', box: BOX, dryRun: false, account: 'outra', deadline: Date.now() + 999999, extra: 'x' });
+    const rp = calls().pop() || {};
+    check('fatia válida: vai com folder, expect, maxUid, uidValidity e box (conta do main, prazo de 60 s − 2 s, nada mais da tela)', JSON.stringify(Object.keys(rp).sort()) === JSON.stringify(['account', 'box', 'deadline', 'expect', 'folder', 'maxUid', 'uidValidity']) && rp.account === 'm1' && rp.expect === 1234 && rp.maxUid === 5000 && rp.uidValidity === '7' && rp.box === BOX && Math.abs(rp.deadline - (t1 + 58000)) < 3000, rp);
+    check('... e o resultado da fatia volta à tela como veio', !!run && run.ok === true && JSON.stringify(run.value) === JSON.stringify({ kind: 'trash', deleted: 1000, remaining: 234, newer: 1, done: false }), run);
+    const zero = await callOf('emptyFolder', { folder: 'Trash', expect: 0, maxUid: 1, uidValidity: '0', box: BOX });
+    check('expect 0 e UIDVALIDITY "0" são aceitos (o motor decide)', !!zero && zero.ok === true && calls().length === before + 2, code(zero));
+    const canceled = await callOf('emptyFolder', { folder: 'Trash', expect: 1234, maxUid: 5000, uidValidity: '8', box: BOX });
+    check("'canceled' do motor chega à tela com a frase e sem o detail", !!canceled && canceled.ok === false && canceled.error.code === 'canceled' && /^A Lixeira mudou/.test(canceled.error.message) && !('detail' in canceled.error) && !JSON.stringify(canceled).includes('segredo'), canceled);
+    // De uma view que não é a tela de e-mail: nada vai ao motor
+    const stranger = await invoke('mail:call', { sender: { isDestroyed: () => false, send: () => {} }, senderFrame: mainFrame }, 'emptyFolder', { folder: 'Trash', dryRun: true });
+    check('de fora da tela de e-mail: recusado sem RPC', (stranger === null || (stranger && stranger.ok === false)) && calls().length === before + 3, { stranger: code(stranger) });
+  } finally {
+    await Promise.race([eSvc.shutdown(), new Promise((r) => setTimeout(r, 4000))]);
+    electron.utilityProcess.fork = realFork;
+    handlers.clear();
+    for (const [k, v] of handlersBefore) handlers.set(k, v);
+  }
+}
+
+// ---------- 21. (1.7) mover com o mapa: o "Desfazer" ----------
+
+async function moveFixes() {
+  console.log('== 21. mover com o mapa (SCREEN.move com uidValidity)');
+  const code = (r) => (r && r.ok === false ? `${r.error.code}:${r.error.message}` : r && r.ok ? 'ok' : String(r));
+  const posted = [];
+  const MAP = [[1, 2], [3, 4], [5, 6]];
+  const BOX = '0123456789abcdef'; // a caixa (1.7, revisão W2): vai junto com a uidValidity
+  const reply = (method, params) => {
+    if (method !== 'move') return { ok: true, value: null };
+    if (params.uidValidity === '8') return { ok: false, error: { code: 'stale', message: 'Não dá mais para desfazer: a pasta mudou no servidor.', detail: { host: 'segredo.exemplo.test' } } };
+    return { ok: true, value: { to: 'Archive', uidValidity: '7', map: MAP, box: BOX } };
+  };
+  const realFork = electron.utilityProcess.fork;
+  electron.utilityProcess.fork = () => {
+    const proc = new EventEmitter();
+    proc.stdout = null;
+    proc.stderr = null;
+    proc.postMessage = (msg) => {
+      posted.push(JSON.parse(JSON.stringify(msg)));
+      if (!msg || msg.type !== 'call') return;
+      setImmediate(() => {
+        proc.emit('message', { type: 'result', id: msg.id, ...reply(msg.method, msg.params || {}) });
+        if (msg.method === 'shutdown') setImmediate(() => proc.emit('exit', 0));
+      });
+    };
+    proc.kill = () => setImmediate(() => proc.emit('exit', 0));
+    setImmediate(() => proc.emit('spawn'));
+    return proc;
+  };
+  const handlersBefore = new Map(handlers);
+  const mSvc = makeService(makeManager());
+  mSvc.registerIpc(() => {});
+  const calls = () => posted.filter((m) => m.type === 'call' && m.method === 'move').map((m) => m.params);
+  try {
+    const t0 = Date.now();
+    const ok = await callOf('move', { folder: 'Archive', uids: [2, 4, 6], to: { folder: 'INBOX' }, uidValidity: '7', box: BOX, account: 'outra', deadline: 1, extra: 'x' });
+    const mp = calls().pop() || {};
+    check('uidValidity de dígitos e a caixa: vão ao motor com folder, uids e to (conta do main, prazo de 30 s − 2 s, nada mais da tela)', JSON.stringify(Object.keys(mp).sort()) === JSON.stringify(['account', 'box', 'deadline', 'folder', 'to', 'uidValidity', 'uids']) && mp.box === BOX && mp.account === 'm1' && mp.folder === 'Archive' && JSON.stringify(mp.uids) === '[2,4,6]' && JSON.stringify(mp.to) === '{"folder":"INBOX"}' && mp.uidValidity === '7' && Math.abs(mp.deadline - (t0 + 28000)) < 3000, mp);
+    check('... e o resultado { to, uidValidity, map, box } volta inteiro à tela', !!ok && ok.ok === true && JSON.stringify(ok.value) === JSON.stringify({ to: 'Archive', uidValidity: '7', map: MAP, box: BOX }), ok);
+    const plain = await callOf('move', { folder: 'INBOX', uids: [1], to: 'archive' });
+    const pp = calls().pop() || {};
+    check('sem uidValidity: o pedido da 1.6.0 (sem a chave) e o mapa volta', !!plain && plain.ok === true && !('uidValidity' in pp) && JSON.stringify(Object.keys(pp).sort()) === JSON.stringify(['account', 'deadline', 'folder', 'to', 'uids']), { plain: code(plain), pp });
+    const before = calls().length;
+    const bad = {
+      numero: await callOf('move', { folder: 'Archive', uids: [2], to: { folder: 'INBOX' }, uidValidity: 7, box: BOX }),
+      nulo: await callOf('move', { folder: 'Archive', uids: [2], to: { folder: 'INBOX' }, uidValidity: null, box: BOX }),
+      letra: await callOf('move', { folder: 'Archive', uids: [2], to: { folder: 'INBOX' }, uidValidity: '7a', box: BOX }),
+      vazio: await callOf('move', { folder: 'Archive', uids: [2], to: { folder: 'INBOX' }, uidValidity: '', box: BOX }),
+      longa: await callOf('move', { folder: 'Archive', uids: [2], to: { folder: 'INBOX' }, uidValidity: '1'.repeat(21), box: BOX }),
+      negativo: await callOf('move', { folder: 'Archive', uids: [2], to: { folder: 'INBOX' }, uidValidity: '-7', box: BOX }),
+      lista: await callOf('move', { folder: 'Archive', uids: [2], to: { folder: 'INBOX' }, uidValidity: ['7'], box: BOX }),
+      uids501: await callOf('move', { folder: 'INBOX', uids: Array.from({ length: 501 }, (_, i) => i + 1), to: 'archive' }),
+    };
+    check('uidValidity número, null, com letra, vazia, com 21 dígitos, negativa ou lista (e 501 UIDs): invalid e nada vai ao motor', Object.values(bad).every((r) => r && r.ok === false && r.error.code === 'invalid') && calls().length === before, Object.fromEntries(Object.entries(bad).map(([k, v]) => [k, code(v)])));
+    const twenty = await callOf('move', { folder: 'Archive', uids: [2], to: { folder: 'INBOX' }, uidValidity: '1'.repeat(20), box: BOX });
+    check('20 dígitos passam (o motor confere com a pasta)', !!twenty && twenty.ok === true && calls().length === before + 1 && calls().pop().uidValidity === '1'.repeat(20), code(twenty));
+    const stale = await callOf('move', { folder: 'Archive', uids: [2], to: { folder: 'INBOX' }, uidValidity: '8', box: BOX });
+    check("'stale' do motor chega à tela com o código e a frase, sem o detail", !!stale && stale.ok === false && stale.error.code === 'stale' && stale.error.message === 'Não dá mais para desfazer: a pasta mudou no servidor.' && !('detail' in stale.error) && !JSON.stringify(stale).includes('segredo'), stale);
+  } finally {
+    await Promise.race([mSvc.shutdown(), new Promise((r) => setTimeout(r, 4000))]);
+    electron.utilityProcess.fork = realFork;
+    handlers.clear();
+    for (const [k, v] of handlersBefore) handlers.set(k, v);
+  }
+}
+
+// ---------- 22. (1.7) pedaço dos lotes da seleção ----------
+
+async function batchChunkFixes() {
+  console.log('== 22. pedaço dos lotes da seleção (batchChunk no mail:info, só no smoke)');
+  const realFork = electron.utilityProcess.fork;
+  electron.utilityProcess.fork = () => {
+    const proc = new EventEmitter();
+    proc.stdout = null;
+    proc.stderr = null;
+    proc.postMessage = (msg) => {
+      if (!msg || msg.type !== 'call') return;
+      setImmediate(() => {
+        proc.emit('message', { type: 'result', id: msg.id, ok: true, value: null });
+        if (msg.method === 'shutdown') setImmediate(() => proc.emit('exit', 0));
+      });
+    };
+    proc.kill = () => setImmediate(() => proc.emit('exit', 0));
+    setImmediate(() => proc.emit('spawn'));
+    return proc;
+  };
+  const had = Object.prototype.hasOwnProperty.call(process.env, 'PALETTE_MAIL_BATCH_CHUNK');
+  const saved = process.env.PALETTE_MAIL_BATCH_CHUNK;
+  const handlersBefore = new Map(handlers);
+  // Uma instância por valor: o pedaço é lido quando o serviço nasce
+  const infoWith = async (value, isSmoke) => {
+    if (value === undefined) delete process.env.PALETTE_MAIL_BATCH_CHUNK;
+    else process.env.PALETTE_MAIL_BATCH_CHUNK = value;
+    const s = createMailService({ app, store: { get: () => ({}) }, manager: makeManager(), notify: () => {}, showAccount: () => {}, logCall: (line) => logs.push(String(line)), getWin: () => null, isSmoke });
+    s.registerIpc(() => {});
+    try {
+      const info = await invoke('mail:info', good());
+      return info ? ('batchChunk' in info ? info.batchChunk : 'sem') : null;
+    } finally {
+      await Promise.race([s.shutdown(), new Promise((r) => setTimeout(r, 4000))]);
+      handlers.clear();
+      for (const [k, v] of handlersBefore) handlers.set(k, v);
+    }
+  };
+  try {
+    const okSmoke = { dois: await infoWith('2', true), quinhentos: await infoWith('500', true), um: await infoWith('1', true) };
+    check("no smoke, PALETTE_MAIL_BATCH_CHUNK '2', '500' e '1' viram batchChunk 2, 500 e 1 no mail:info", okSmoke.dois === 2 && okSmoke.quinhentos === 500 && okSmoke.um === 1, okSmoke);
+    const badSmoke = {};
+    for (const v of ['0', '501', '2.5', 'abc', '', ' 2', '0002', '-2', undefined]) badSmoke[v === undefined ? 'sem variável' : JSON.stringify(v)] = await infoWith(v, true);
+    check("no smoke, '0', '501', '2.5', 'abc', '', ' 2', '0002', '-2' e sem a variável: o mail:info não traz batchChunk", Object.values(badSmoke).every((x) => x === 'sem'), badSmoke);
+    const off = await infoWith('2', false);
+    check("fora do smoke, PALETTE_MAIL_BATCH_CHUNK='2' é ignorado (o mail:info não traz batchChunk)", off === 'sem', off);
+    // E8c: o smoke conta os pedidos da tela ao motor (screenTrace: só o método e quantas UIDs); fora do smoke, nada
+    const traceWith = async (isSmoke) => {
+      const s = createMailService({ app, store: { get: () => ({}) }, manager: makeManager(), notify: () => {}, showAccount: () => {}, logCall: (line) => logs.push(String(line)), getWin: () => null, isSmoke });
+      s.registerIpc(() => {});
+      try {
+        await invoke('mail:call', good(), 'move', { folder: 'INBOX', uids: [3, 2, 1], to: 'archive' });
+        await invoke('mail:call', good(), 'move', { folder: 'INBOX', uids: 'x', to: 'archive' }); // recusado: não conta
+        await invoke('mail:call', good(), 'setFoldersCollapsed', { on: true }); // local: não vai ao motor
+        return Array.isArray(s.screenTrace) ? s.screenTrace.map((t) => ({ ...t })) : null;
+      } finally {
+        await Promise.race([s.shutdown(), new Promise((r) => setTimeout(r, 4000))]);
+        handlers.clear();
+        for (const [k, v] of handlersBefore) handlers.set(k, v);
+      }
+    };
+    const inSmoke = await traceWith(true);
+    const outSmoke = await traceWith(false);
+    check('screenTrace (smoke): o move válido entra só com método e contagem ({ method: move, uids: 3, at }); recusado e local não entram; fora do smoke fica vazio', !!inSmoke && inSmoke.length === 1 && inSmoke[0].method === 'move' && inSmoke[0].uids === 3 && Object.keys(inSmoke[0]).sort().join() === 'at,method,uids' && Array.isArray(outSmoke) && outSmoke.length === 0, { inSmoke, outSmoke });
+  } finally {
+    if (had) process.env.PALETTE_MAIL_BATCH_CHUNK = saved;
+    else delete process.env.PALETTE_MAIL_BATCH_CHUNK;
+    electron.utilityProcess.fork = realFork;
+  }
+}
+
+// ---------- 23. (1.7, revisão W2) a caixa, o apagar de vez com UIDVALIDITY e a contagem da fatia ----------
+
+async function boxFixes() {
+  console.log('== 23. a caixa (box) no mover, no apagar de vez e no esvaziar; detail.deleted limpo; box no mail:info e no evento account');
+  const code = (r) => (r && r.ok === false ? `${r.error.code}:${r.error.message}` : r && r.ok ? 'ok' : String(r));
+  const BOX = '0123456789abcdef';
+  const posted = [];
+  const detailOf = { 3000: 3000, texto: '3000', fracao: 2.5, zero: 0, negativo: -3, grande: 10000001 };
+  const reply = (method, params) => {
+    if (method === 'deleteForever' && params.uidValidity === '8') return { ok: false, error: { code: 'stale', message: 'A pasta mudou no servidor desde que a lista foi carregada.', detail: { host: 'segredo.exemplo.test' } } };
+    if (method === 'emptyFolder' && !params.dryRun) {
+      const key = Object.keys(detailOf).find((k) => String(params.expect) === String(1000 + Object.keys(detailOf).indexOf(k)));
+      if (key) return { ok: false, error: { code: 'offline', message: 'A conexão com o servidor caiu. Tente de novo.', detail: { deleted: detailOf[key], host: 'segredo.exemplo.test', uids: [1, 2, 3] } } };
+    }
+    return { ok: true, value: method === 'move' ? { to: 'INBOX', uidValidity: '7', map: [[2, 9]], box: BOX } : true };
+  };
+  const realFork = electron.utilityProcess.fork;
+  electron.utilityProcess.fork = () => {
+    const proc = new EventEmitter();
+    proc.stdout = null;
+    proc.stderr = null;
+    proc.postMessage = (msg) => {
+      posted.push(JSON.parse(JSON.stringify(msg)));
+      if (!msg || msg.type !== 'call') return;
+      setImmediate(() => {
+        proc.emit('message', { type: 'result', id: msg.id, ...reply(msg.method, msg.params || {}) });
+        if (msg.method === 'shutdown') setImmediate(() => proc.emit('exit', 0));
+      });
+    };
+    proc.kill = () => setImmediate(() => proc.emit('exit', 0));
+    setImmediate(() => proc.emit('spawn'));
+    return proc;
+  };
+  const handlersBefore = new Map(handlers);
+  const bManager = makeManager();
+  const bSvc = makeService(bManager);
+  bSvc.registerIpc(() => {});
+  const calls = (method) => posted.filter((m) => m.type === 'call' && m.method === method).map((m) => m.params);
+  const keys = (o) => JSON.stringify(Object.keys(o || {}).sort());
+  try {
+    // Mover: a caixa vai junto da uidValidity; só a caixa também passa; uidValidity sem caixa não
+    const mv = await callOf('move', { folder: 'Archive', uids: [9], to: { folder: 'INBOX' }, uidValidity: '7', box: BOX });
+    const mp = calls('move').pop() || {};
+    check('mover com uidValidity e box: os dois vão ao motor e o box do resultado volta à tela', !!mv && mv.ok === true && mv.value.box === BOX && keys(mp) === keys({ account: 1, box: 1, deadline: 1, folder: 1, to: 1, uidValidity: 1, uids: 1 }) && mp.box === BOX && mp.uidValidity === '7', { mv: code(mv), mp });
+    const onlyBox = await callOf('move', { folder: 'Archive', uids: [9], to: { folder: 'INBOX' }, box: BOX });
+    const op = calls('move').pop() || {};
+    check('mover só com box: vai (o motor confere a caixa) sem uidValidity', !!onlyBox && onlyBox.ok === true && op.box === BOX && !('uidValidity' in op), { onlyBox: code(onlyBox), op });
+    let before = posted.length;
+    const badMove = {
+      semBox: await callOf('move', { folder: 'Archive', uids: [9], to: { folder: 'INBOX' }, uidValidity: '7' }),
+      boxMaiusculo: await callOf('move', { folder: 'Archive', uids: [9], to: { folder: 'INBOX' }, uidValidity: '7', box: BOX.toUpperCase() }),
+      box15: await callOf('move', { folder: 'Archive', uids: [9], to: { folder: 'INBOX' }, uidValidity: '7', box: BOX.slice(1) }),
+      box17: await callOf('move', { folder: 'Archive', uids: [9], to: { folder: 'INBOX' }, uidValidity: '7', box: `${BOX}a` }),
+      boxNumero: await callOf('move', { folder: 'Archive', uids: [9], to: { folder: 'INBOX' }, uidValidity: '7', box: 1234567890123456 }),
+      boxNulo: await callOf('move', { folder: 'Archive', uids: [9], to: { folder: 'INBOX' }, uidValidity: '7', box: null }),
+      boxLetraG: await callOf('move', { folder: 'Archive', uids: [9], to: { folder: 'INBOX' }, box: 'g'.repeat(16) }),
+    };
+    check('mover: uidValidity sem box e box malformado (maiúsculas, 15, 17, número, null, fora do hex) = invalid sem RPC', Object.values(badMove).every((r) => r && r.ok === false && r.error.code === 'invalid') && posted.length === before, Object.fromEntries(Object.entries(badMove).map(([k, v]) => [k, code(v)])));
+    // Apagar de vez (seg-2): o mesmo par; sem os dois, o pedido da 1.6.0
+    const del = await callOf('deleteForever', { folder: 'Trash', uids: [1, 2], uidValidity: '7', box: BOX, account: 'outra', extra: 'x' });
+    const dp = calls('deleteForever').pop() || {};
+    check('apagar de vez com uidValidity e box: vão ao motor com folder e uids (conta do main, nada mais da tela)', !!del && del.ok === true && keys(dp) === keys({ account: 1, box: 1, deadline: 1, folder: 1, uidValidity: 1, uids: 1 }) && dp.account === 'm1' && dp.uidValidity === '7' && dp.box === BOX && JSON.stringify(dp.uids) === '[1,2]', { del: code(del), dp });
+    const plainDel = await callOf('deleteForever', { folder: 'Trash', uids: [3] });
+    const pd = calls('deleteForever').pop() || {};
+    check('apagar de vez sem os dois: o pedido da 1.6.0 (sem as chaves)', !!plainDel && plainDel.ok === true && keys(pd) === keys({ account: 1, deadline: 1, folder: 1, uids: 1 }), { plainDel: code(plainDel), pd });
+    before = posted.length;
+    const badDel = {
+      semBox: await callOf('deleteForever', { folder: 'Trash', uids: [1], uidValidity: '7' }),
+      validityNumero: await callOf('deleteForever', { folder: 'Trash', uids: [1], uidValidity: 7, box: BOX }),
+      validityLetra: await callOf('deleteForever', { folder: 'Trash', uids: [1], uidValidity: '7a', box: BOX }),
+      validityNula: await callOf('deleteForever', { folder: 'Trash', uids: [1], uidValidity: null, box: BOX }),
+      validity21: await callOf('deleteForever', { folder: 'Trash', uids: [1], uidValidity: '1'.repeat(21), box: BOX }),
+      boxMaiusculo: await callOf('deleteForever', { folder: 'Trash', uids: [1], uidValidity: '7', box: BOX.toUpperCase() }),
+      boxCurto: await callOf('deleteForever', { folder: 'Trash', uids: [1], uidValidity: '7', box: BOX.slice(2) }),
+    };
+    check('apagar de vez: uidValidity sem box, uidValidity número/letra/null/21 dígitos e box malformado = invalid sem RPC', Object.values(badDel).every((r) => r && r.ok === false && r.error.code === 'invalid') && posted.length === before, Object.fromEntries(Object.entries(badDel).map(([k, v]) => [k, code(v)])));
+    const stale = await callOf('deleteForever', { folder: 'Trash', uids: [1], uidValidity: '8', box: BOX });
+    check("'stale' do apagar de vez chega à tela com o código e a frase, sem o detail", !!stale && stale.ok === false && stale.error.code === 'stale' && stale.error.message === 'A pasta mudou no servidor desde que a lista foi carregada.' && !('detail' in stale.error) && !JSON.stringify(stale).includes('segredo'), stale);
+    // tela-2: o erro da fatia leva só detail.deleted (inteiro de 1 a 10 milhões) como error.deleted
+    const got = {};
+    for (const [i, k] of Object.keys(detailOf).entries()) {
+      const r = await callOf('emptyFolder', { folder: 'Trash', expect: 1000 + i, maxUid: 5000, uidValidity: '7', box: BOX });
+      got[k] = r && r.ok === false ? { code: r.error.code, deleted: r.error.deleted, keys: Object.keys(r.error).sort().join() } : code(r);
+    }
+    check('erro da fatia com detail.deleted 3000: a tela recebe error.deleted 3000 e só code/message/deleted (nem host nem uids)', got[3000].code === 'offline' && got[3000].deleted === 3000 && got[3000].keys === 'code,deleted,message', got[3000]);
+    check("detail.deleted '3000', 2.5, 0, −3 e 10 000 001: a tela não recebe deleted", ['texto', 'fracao', 'zero', 'negativo', 'grande'].every((k) => got[k] && got[k].code === 'offline' && got[k].deleted === undefined && got[k].keys === 'code,message'), got);
+    check('... e nada do resto do detail chega', !JSON.stringify(got).includes('segredo'), got);
+    // A caixa no mail:info (a fórmula do motor) e no evento 'account' quando o servidor muda
+    const formula = (imap) => crypto.createHash('sha256').update(`${String(imap.host).trim().toLowerCase()}|${Number(imap.port)}|${String(imap.user).trim()}`).digest('hex').slice(0, 16);
+    const info = await invoke('mail:info', good());
+    const acc = bManager.find('m1');
+    check('mail:info traz box = sha256(host|porta|usuário) da conta (16 hex)', !!info && info.box === formula(acc.mail.imap) && /^[0-9a-f]{16}$/.test(info.box), { box: info && info.box, want: formula(acc.mail.imap) });
+    const sentMark = sent.length;
+    bManager.updateMail('m1', { displayName: 'Outro Nome' });
+    await bSvc.onAccountUpdated('m1', { identity: true });
+    const sameBox = sent.slice(sentMark).filter(([name]) => name === 'account').pop();
+    check("só o nome do remetente: o evento 'account' vem com a mesma caixa", !!sameBox && sameBox[1].box === info.box, sameBox && sameBox[1].box);
+    const mark2 = sent.length;
+    bManager.updateMail('m1', { imap: { ...acc.mail.imap, port: 10 } });
+    await bSvc.onAccountUpdated('m1', { mail: true });
+    const changed = sent.slice(mark2).filter(([name]) => name === 'account').pop();
+    check("servidor editado (porta): o evento 'account' vai à tela com a caixa nova (sem o estado da conexão)", !!changed && changed[1].box === formula({ ...acc.mail.imap, port: 10 }) && changed[1].box !== info.box && !('state' in changed[1]), changed && { box: changed[1].box, state: 'state' in changed[1] });
+    const mark3 = sent.length;
+    bManager.updateMail('m1', { imap: { ...acc.mail.imap, port: 10, host: 'IMAP.Exemplo.TEST', user: 'outra' } });
+    await bSvc.onAccountUpdated('m1', { mail: true });
+    const userChanged = sent.slice(mark3).filter(([name]) => name === 'account').pop();
+    // A fórmula é copiada entre os processos (main e motor): as duas têm de dar o mesmo para a mesma config
+    const { boxKey } = require(path.join(ROOT, 'src', 'mail', 'engine.js'));
+    const sameAsEngine = [];
+    for (const imap of [{ host: '127.0.0.1', port: 9, user: 'eu' }, { host: ' IMAP.Exemplo.TEST ', port: 993, user: ' Ana ' }, { host: 'imap.exemplo.test', port: 993, user: '' }, { host: 'imap.exemplo.test', port: 993, user: null }]) {
+      bManager.updateMail('m1', { imap: { ...acc.mail.imap, ...imap } });
+      const i2 = await invoke('mail:info', good());
+      sameAsEngine.push({ main: i2 && i2.box, engine: typeof boxKey === 'function' ? boxKey(JSON.parse(JSON.stringify(bManager.find('m1').mail))) : null });
+    }
+    check('a caixa do main é a do boxKey do motor (host com espaços e maiúsculas, usuário vazio ou null = o e-mail)', sameAsEngine.every((x) => typeof x.main === 'string' && x.main === x.engine) && new Set(sameAsEngine.map((x) => x.main)).size === 3, sameAsEngine);
+    check('host e usuário editados: outra caixa, com o host em minúsculas (a mesma conta do motor)', !!userChanged && userChanged[1].box === formula({ host: 'imap.exemplo.test', port: 10, user: 'outra' }) && !!changed && userChanged[1].box !== changed[1].box, userChanged && userChanged[1].box);
+  } finally {
+    await Promise.race([bSvc.shutdown(), new Promise((r) => setTimeout(r, 4000))]);
+    electron.utilityProcess.fork = realFork;
+    handlers.clear();
+    for (const [k, v] of handlersBefore) handlers.set(k, v);
+  }
+}
+
+// ---------- 24. (1.7, revisão W3) o apagar pasta preso à caixa ----------
+
+async function folderBoxFixes() {
+  console.log('== 24. apagar pasta: o plano só com a pasta; a execução exige subpastas e a caixa (formato) antes do motor');
+  const code = (r) => (r && r.ok === false ? `${r.error.code}:${r.error.message}` : r && r.ok ? 'ok' : String(r));
+  const BOX = '0123456789abcdef';
+  const posted = [];
+  const reply = (method, params) => {
+    if (method === 'deleteFolder' && params.dryRun) return { ok: true, value: { mode: 'trash', messages: 3, subfolders: 2, box: BOX } };
+    if (method === 'deleteFolder' && params.box !== BOX) return { ok: false, error: { code: 'canceled', message: 'A conta mudou desde a confirmação.', detail: { host: 'segredo.exemplo.test' } } };
+    if (method === 'deleteFolder') return { ok: true, value: { mode: 'trash', messages: 3, subfolders: 2, moved: [{ from: 'Clientes', to: null }] } };
+    return { ok: true, value: null };
+  };
+  const realFork = electron.utilityProcess.fork;
+  electron.utilityProcess.fork = () => {
+    const proc = new EventEmitter();
+    proc.stdout = null;
+    proc.stderr = null;
+    proc.postMessage = (msg) => {
+      posted.push(JSON.parse(JSON.stringify(msg)));
+      if (!msg || msg.type !== 'call') return;
+      setImmediate(() => {
+        proc.emit('message', { type: 'result', id: msg.id, ...reply(msg.method, msg.params || {}) });
+        if (msg.method === 'shutdown') setImmediate(() => proc.emit('exit', 0));
+      });
+    };
+    proc.kill = () => setImmediate(() => proc.emit('exit', 0));
+    setImmediate(() => proc.emit('spawn'));
+    return proc;
+  };
+  const handlersBefore = new Map(handlers);
+  const fManager = makeManager();
+  const fSvc = makeService(fManager);
+  fSvc.registerIpc(() => {});
+  const calls = () => posted.filter((m) => m.type === 'call' && m.method === 'deleteFolder').map((m) => m.params);
+  const keys = (o) => JSON.stringify(Object.keys(o || {}).sort());
+  try {
+    // O plano: só { folder, dryRun } vai ao motor, mesmo com o resto do pedido de execução junto
+    const plan = await callOf('deleteFolder', { folder: 'Clientes', dryRun: true, expect: 3, mode: 'trash', subfolders: 2, box: BOX, account: 'outra' });
+    const pp = calls().pop() || {};
+    check('o plano vai só com { folder, dryRun } (expect, modo, subpastas e caixa da tela ficam de fora) e volta com a caixa', !!plan && plan.ok === true && plan.value.box === BOX && plan.value.subfolders === 2 && keys(pp) === keys({ account: 1, deadline: 1, dryRun: 1, folder: 1 }) && pp.account === 'm1', { plan: code(plan), pp });
+    // A execução: expect, modo, subpastas e caixa, nada mais
+    const run = await callOf('deleteFolder', { folder: 'Clientes', expect: 3, mode: 'trash', subfolders: 2, box: BOX, account: 'outra', extra: 'x' });
+    const rp = calls().pop() || {};
+    check('a execução leva expect, modo, subpastas e a caixa (conta do main, nada mais da tela)', !!run && run.ok === true && keys(rp) === keys({ account: 1, box: 1, deadline: 1, expect: 1, folder: 1, mode: 1, subfolders: 1 }) && rp.account === 'm1' && rp.subfolders === 2 && rp.box === BOX && rp.expect === 3 && rp.mode === 'trash', { run: code(run), rp });
+    const zero = await callOf('deleteFolder', { folder: 'Vazia', expect: 0, mode: 'forever', subfolders: 0, box: BOX });
+    check('subpastas 0 e expect 0 passam', !!zero && zero.ok === true && (calls().pop() || {}).subfolders === 0, code(zero));
+    const before = posted.length;
+    const ex = (extra) => callOf('deleteFolder', { folder: 'Clientes', expect: 3, mode: 'trash', subfolders: 2, box: BOX, ...extra });
+    const bad = {
+      semBox: await callOf('deleteFolder', { folder: 'Clientes', expect: 3, mode: 'trash', subfolders: 2 }),
+      boxMaiusculo: await ex({ box: BOX.toUpperCase() }),
+      box15: await ex({ box: BOX.slice(1) }),
+      box17: await ex({ box: `${BOX}a` }),
+      boxNumero: await ex({ box: 1234567890123456 }),
+      boxNulo: await ex({ box: null }),
+      semSubpastas: await callOf('deleteFolder', { folder: 'Clientes', expect: 3, mode: 'trash', box: BOX }),
+      subpastasTexto: await ex({ subfolders: '2' }),
+      subpastasFracao: await ex({ subfolders: 1.5 }),
+      subpastasNegativa: await ex({ subfolders: -1 }),
+      subpastasGrande: await ex({ subfolders: 10000001 }),
+      subpastasNula: await ex({ subfolders: null }),
+    };
+    check('execução sem caixa, caixa malformada (maiúsculas, 15, 17, número, null), sem subpastas ou fora do formato (texto, fração, negativa, > 10 milhões, null) = invalid sem RPC', Object.values(bad).every((r) => r && r.ok === false && r.error.code === 'invalid') && posted.length === before, Object.fromEntries(Object.entries(bad).map(([k, v]) => [k, code(v)])));
+    const other = await ex({ box: 'f'.repeat(16) });
+    check("'canceled' do motor (outra caixa) chega à tela com a frase, sem o detail", !!other && other.ok === false && other.error.code === 'canceled' && other.error.message === 'A conta mudou desde a confirmação.' && !('detail' in other.error) && !JSON.stringify(other).includes('segredo'), other);
+  } finally {
+    await Promise.race([fSvc.shutdown(), new Promise((r) => setTimeout(r, 4000))]);
+    electron.utilityProcess.fork = realFork;
+    handlers.clear();
+    for (const [k, v] of handlersBefore) handlers.set(k, v);
+  }
 }
 
 // ---------- 16. achados da revisão (etapas 5–7) ----------

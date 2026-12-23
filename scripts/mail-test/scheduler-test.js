@@ -45,6 +45,9 @@
 //  15. Véspera da publicação: 'sending' no disco (a queda pegou o envio) com outra versão no meio = confere em Enviados
 //      (achou = pronto), mas não reenvia sozinho (a pessoa pode ter mandado à mão): "Envio não confirmado", e o
 //      reenvio gasto fica gravado (a partida seguinte, já sem a outra versão, também não reenvia); sem ela, reenvia.
+//  16. A resposta agendada × a conta que muda de servidor ou de usuário (1.7): o original (replyTo = pasta + UID da caixa
+//      de antes) não vai em nenhum caminho que passa a valer para o servidor novo — "Enviar agora" (também o que fica na
+//      fila sem conexão), Reagendar, Editar e o × do editor —, e o In-Reply-To fica; sem troca, vai como sempre.
 // Imprime PASS/FAIL por conferência; código de saída ≠ 0 se alguma falhar. Leva menos de 20 s.
 const fs = require('node:fs');
 const os = require('node:os');
@@ -1196,11 +1199,94 @@ async function otherVersionSending() {
   h.sch.stop();
 }
 
+// ---------- 16. a resposta agendada × a conta que muda de servidor ou de usuário (1.7) ----------
+async function staleReply() {
+  console.log('== 16. resposta agendada × conta trocada de servidor/usuário: o original da caixa de antes não vai');
+  const REF = { folder: 'INBOX', uid: 7 };
+  const NEW_KEY = 'k-novo';
+  /** Agenda uma resposta para daqui a `lead`; devolve o agendador e o id. */
+  const start = async (lead = 10 * MIN) => {
+    const h = harness();
+    h.sch.load();
+    const r = await h.sch.schedule('acc', { message: h.msg({ subject: 'Re: S', inReplyTo: '<m7@x>', references: ['<m7@x>'], replyTo: { ...REF } }), sendAt: T0 + lead });
+    return { h, id: r.value.id };
+  };
+  const held = (h, id) => (h.job(id) ? `${h.job(id).state}/${h.job(id).heldReason}` : 'fora');
+  const sent = (h) => h.sends().map((c) => c.params.message);
+  /** Saiu um envio só, sem o replyTo e com o In-Reply-To da resposta. */
+  const clean = (list) => list.length === 1 && list[0].replyTo === null && list[0].inReplyTo === '<m7@x>';
+  // (a) a hora passa com a conta trocada (espera a pessoa) e "Enviar agora"
+  let { h, id } = await start();
+  h.serverKeys.acc = NEW_KEY;
+  await h.advance(11 * MIN);
+  let was = held(h, id);
+  let r = await h.sch.action('acc', { id, action: 'sendNow' });
+  check('16a: "Enviar agora" do que esperava por servidor trocado: sai sem o replyTo da caixa de antes, com o In-Reply-To', was === 'held/server' && r.ok && clean(sent(h)), { was, r, sent: sent(h) });
+  h.sch.stop();
+  // (b) o mesmo com a conta sem conexão: entra na fila, é gravado sem o replyTo e sai quando a conta volta
+  ({ h, id } = await start());
+  h.serverKeys.acc = NEW_KEY;
+  await h.advance(11 * MIN);
+  h.state.acc = 'offline';
+  r = await h.sch.action('acc', { id, action: 'sendNow' });
+  let disk = h.disk(id);
+  h.state.acc = 'online';
+  h.sch.wake('acc', 'conta online');
+  await h.advance(MIN);
+  check('16b: "Enviar agora" sem conexão: gravado sem o replyTo, com o servidor novo, e sai assim quando a conta volta', r.ok && r.value.queued === true && disk.message.replyTo === null && disk.serverKey === NEW_KEY && clean(sent(h)), { r, disk: { replyTo: disk.message.replyTo, key: disk.serverKey }, sent: sent(h) });
+  h.sch.stop();
+  // (c) Reagendar no leitor: o envio automático de depois
+  ({ h, id } = await start());
+  h.serverKeys.acc = NEW_KEY;
+  await h.advance(11 * MIN);
+  r = await h.sch.action('acc', { id, action: 'reschedule', sendAt: h.wall + 30 * MIN });
+  disk = h.disk(id);
+  await h.advance(31 * MIN);
+  check('16c: Reagendar depois da troca: gravado sem o replyTo e o envio automático sai sem ele', r.ok && disk.message.replyTo === null && disk.serverKey === NEW_KEY && clean(sent(h)), { r: r.ok, disk: { replyTo: disk.message.replyTo, key: disk.serverKey }, sent: sent(h) });
+  h.sch.stop();
+  // (d) Editar depois da troca: o editor já recebe sem o replyTo; e o que a tela mandasse não seria gravado
+  ({ h, id } = await start(60 * MIN));
+  h.serverKeys.acc = NEW_KEY;
+  const e = await h.sch.action('acc', { id, action: 'edit' });
+  r = await h.sch.schedule('acc', { message: { ...e.value.message, replyTo: { ...REF }, attachments: [], forward: null }, sendAt: h.wall + 30 * MIN, jobId: id, sigRev: e.value.sigRev });
+  disk = h.disk(id);
+  await h.advance(31 * MIN);
+  check('16d: Editar depois da troca: o editor recebe sem o replyTo (e continua resposta), e o regravado e o envio também', e.ok && e.value.message.replyTo === null && e.value.kind === 'reply' && r.ok && disk.message.replyTo === null && clean(sent(h)), { pre: e.value && e.value.message.replyTo, kind: e.value && e.value.kind, r: r.ok, disk: disk.message.replyTo, sent: sent(h) });
+  h.sch.stop();
+  // (e) Editar, a conta troca com o editor aberto, fechar (×): espera a pessoa na hora; "Enviar agora"
+  ({ h, id } = await start());
+  await h.sch.action('acc', { id, action: 'edit' });
+  h.serverKeys.acc = NEW_KEY;
+  await h.sch.action('acc', { id, action: 'restore' });
+  await h.advance(11 * MIN);
+  was = held(h, id);
+  r = await h.sch.action('acc', { id, action: 'sendNow' });
+  check('16e: a troca com o editor aberto e o ×: "Enviar agora" depois sai sem o replyTo', was === 'held/server' && r.ok && clean(sent(h)), { was, r, sent: sent(h) });
+  h.sch.stop();
+  // Controles: sem troca, o replyTo vai (na hora e no Reagendar); com a troca e ninguém mexendo, nada sai
+  ({ h, id } = await start());
+  await h.advance(11 * MIN);
+  check('16f (controle): sem troca, sai na hora com o replyTo', sent(h).length === 1 && JSON.stringify(sent(h)[0].replyTo) === JSON.stringify(REF), { sent: sent(h) });
+  h.sch.stop();
+  ({ h, id } = await start());
+  const e2 = await h.sch.action('acc', { id, action: 'edit' });
+  await h.sch.action('acc', { id, action: 'restore' });
+  r = await h.sch.action('acc', { id, action: 'reschedule', sendAt: h.wall + 30 * MIN });
+  await h.advance(31 * MIN);
+  check('16g (controle): sem troca, Editar, × e Reagendar mantêm o replyTo', JSON.stringify(e2.value.message.replyTo) === JSON.stringify(REF) && r.ok && sent(h).length === 1 && JSON.stringify(sent(h)[0].replyTo) === JSON.stringify(REF), { pre: e2.value.message.replyTo, sent: sent(h) });
+  h.sch.stop();
+  ({ h, id } = await start());
+  h.serverKeys.acc = NEW_KEY;
+  await h.advance(60 * MIN);
+  check('16h (controle): a troca sem ninguém mexer: espera a pessoa e nada sai', held(h, id) === 'held/server' && sent(h).length === 0, { was: held(h, id), sent: sent(h).length });
+  h.sch.stop();
+}
+
 async function main() {
   const started = Date.now();
   let crashed = null;
   try {
-    for (const t of [scheduling, sending, clock, failuresCase, uncertain, lateAndServer, diskCases, locking, editor, misc, newerAndRescan, queueWait, reviewFixes, otherVersionCase, otherVersionSending]) {
+    for (const t of [scheduling, sending, clock, failuresCase, uncertain, lateAndServer, diskCases, locking, editor, misc, newerAndRescan, queueWait, reviewFixes, otherVersionCase, otherVersionSending, staleReply]) {
       try {
         await t();
       } catch (err) {

@@ -49,12 +49,28 @@ if (!mail || !mail.checks) {
 // (revisão final): uma 2ª conta com o SMTP num proxy local; a porta fechada dá "Sem conexão — tenta de novo às …" e o
 // recuo de 1 min, sem nada enviado; a porta de volta, sai uma vez só, com a mesma configuração da conta; o log só com
 // o código.
+// 1.7, etapa "painel": o ≡ ao lado recolhe (o leitor alarga; palette.json com mailFoldersCollapsed true), a conta
+// recarregada (⌘R) abre recolhida pelo mail:info, a gaveta abre por cima com o foco na pasta aberta, Esc devolve ao ≡,
+// escolher uma pasta fecha, "Fixar ao lado" volta e grava false, e ⌘B/Ctrl+B pelo sendInputEvent troca e grava.
+// 1.7, etapa "esvaziar": "Esvaziar" no cabeçalho da Lixeira, a confirmação com a contagem do plano começando no
+// Cancelar (Cancelar não apaga), o fim (o toast com a contagem, nada no servidor, o botão sai), o Spam pelo menu da
+// pasta e o vigia de pé.
+// 1.7, etapa "seleção" (com PALETTE_MAIL_BATCH_CHUNK=2): Shift-clique e ⌘/Ctrl-clique de verdade marcam sem abrir, E
+// nas 5 vai em 3 pedaços (o main conta os move) e o Desfazer as devolve marcadas, Delete leva à Lixeira, lá 2 marcadas
+// + Delete perguntam "2 mensagens" e somem do servidor, U e L valem para as 7 (no servidor), arrastar uma marcada leva
+// as duas, com "Agrupar" a conversa inteira vai junto, trocar de pasta limpa e o calls.log da etapa não tem assunto nem
+// endereço. selKeysReal (Ctrl+A e Ctrl+Z reais pelo xdotool) só existe no contêiner Linux: não é obrigatória aqui.
+// As listas abaixo são lidas também pelo resumo do e-mail do scripts/linux-test/run-smoke.sh (Python, sem Node no
+// contêiner): uma declaração `const NOME = [...];` por lista, só strings entre aspas e `...OUTRA` (smoke-tools-test, D).
 const SIG_CHECKS = ['sigFixtureHasGps', 'sigImagePicked', 'sigPreviewSandboxed', 'sigFooterNoExif', 'sigFilesPrivate', 'sigBandPlaced', 'sigBandEditReinsertRemove', 'sigSent', 'sigArrivesInline', 'sigReaderNoChip', 'sigImportCharset', 'sigImportNotes', 'sigFetchRefusesPrivate', 'sigHtmlFiles', 'sigStoredDomSafe', 'sigBandStaleAfterSave', 'sigTextOnlyDeletesFolder'];
 const FOLDER_CHECKS = ['folderNameRefusedLocally', 'folderCreated', 'folderMenu', 'folderSubCreated', 'folderMoveKey', 'folderDrop', 'folderMarkRead', 'folderRenameFollows', 'folderMoreNarrow', 'folderDeleted', 'folderSpecialMenu', 'folderWatcherOnline'];
 const TEMPLATE_CHECKS = ['tplPopoverWhenEmpty', 'tplSavedFromScreen', 'tplInserted', 'tplTabNextField', 'tplLeftoverConfirm', 'tplRenamed', 'tplDeleted', 'tplBodyTooLarge', 'tplIgnoresScreenAccount', 'tplLimit101', 'tplCleanup'];
 const SCHEDULE_CHECKS = ['schedImageSignature', 'schedModalOpens', 'schedModalEarlyAndArrow', 'schedScheduled', 'schedJobOnDisk', 'schedFolderShows', 'schedSentOnce', 'schedArrivesWithSnapshot', 'schedNotified', 'schedFolderHides', 'schedReplyScheduled', 'schedSnapshotSurvivesTextOnly', 'schedUndo', 'schedEditInEditor', 'schedEditCloseRestores', 'schedRescheduleAndSendNow', 'schedCancelSend', 'schedDelete', 'schedReplySnapshotSig', 'schedSendingAlreadySent', 'schedSendingUncertain', 'schedLate2hSent', 'schedLate30hHeld', 'schedFailureClickOpens', 'schedUncertainCheckAndSend', 'schedKeepLoaded', 'schedCallsLog', 'schedRemovedWithAccount', 'schedSmtpDownRetry', 'schedSmtpBackSentOnce', 'schedSmtpDownLog'];
-const REQUIRED = ['editFormSmtpVisible', 'smtpRowNoSecret', 'smtpOnlyPassword', 'smtpToastCleared', 'rescueSkipsUnopened', 'rescueSaveAs', 'quitTwiceSamePromise', 'customFolderRows', 'foldersImplicitParentHeading', ...FOLDER_CHECKS, ...SIG_CHECKS, ...TEMPLATE_CHECKS, ...SCHEDULE_CHECKS];
-const NEW_CHECKS = ['editFormSmtpVisible', 'smtpRowNoSecret', 'smtpOnlyPassword', 'smtpToastCleared', 'rescueSkipsUnopened', 'rescueKeepsEdited', 'rescueSaveAs', 'quitTwiceSamePromise', 'customFolderRows', 'foldersImplicitParentHeading', ...FOLDER_CHECKS, ...SIG_CHECKS, ...TEMPLATE_CHECKS, ...SCHEDULE_CHECKS];
+const PANE_CHECKS = ['paneCollapse', 'paneDrawer', 'panePin', 'panePref'];
+const EMPTY_CHECKS = ['emptyButton', 'emptyCancelKeeps', 'emptyDone', 'emptyToast', 'emptySpam', 'emptyWatcherOnline'];
+const SEL_CHECKS = ['selShiftRange', 'selToggleMod', 'selArchiveChunked', 'selUndoMove', 'selDeleteToTrash', 'selForeverConfirm', 'selMarkRead', 'selTagBatch', 'selDragBatch', 'selConvBatch', 'selClearedOnFolder', 'selLogClean'];
+const REQUIRED = ['editFormSmtpVisible', 'smtpRowNoSecret', 'smtpOnlyPassword', 'smtpToastCleared', 'rescueSkipsUnopened', 'rescueSaveAs', 'quitTwiceSamePromise', 'customFolderRows', 'foldersImplicitParentHeading', ...FOLDER_CHECKS, ...SIG_CHECKS, ...TEMPLATE_CHECKS, ...SCHEDULE_CHECKS, ...PANE_CHECKS, ...EMPTY_CHECKS, ...SEL_CHECKS];
+const NEW_CHECKS = ['editFormSmtpVisible', 'smtpRowNoSecret', 'smtpOnlyPassword', 'smtpToastCleared', 'rescueSkipsUnopened', 'rescueKeepsEdited', 'rescueSaveAs', 'quitTwiceSamePromise', 'customFolderRows', 'foldersImplicitParentHeading', ...FOLDER_CHECKS, ...SIG_CHECKS, ...TEMPLATE_CHECKS, ...SCHEDULE_CHECKS, ...PANE_CHECKS, 'paneShortcut', ...EMPTY_CHECKS, ...SEL_CHECKS, 'selKeysReal'];
 const entries = Object.entries(mail.checks);
 const failed = entries.filter(([, value]) => !value);
 const missing = REQUIRED.filter((key) => !(key in mail.checks));

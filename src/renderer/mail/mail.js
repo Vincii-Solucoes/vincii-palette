@@ -63,6 +63,8 @@ const ICONS = {
   image: svg('<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>'),
   shield: svg('<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 8v4M12 16h.01"/>'),
   more: svg('<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>'),
+  // "Fixar ao lado" (1.7): alfinete
+  pin: svg('<path d="M12 17v5"/><path d="M9 4h6l-1 6 3 3v4H7v-4l3-3z"/>'),
   plus: svg('<path d="M12 5v14M5 12h14"/>'),
   move: svg('<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><path d="m13 10 3 3-3 3"/><path d="M8 13h8"/>'),
   file: svg('<path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M13 2v7h7"/>'),
@@ -249,8 +251,21 @@ function parseAddresses(text) {
 // ({ from = UID do cursor que a pediu, skipped }), para a recarga somar só as que ficam inteiras abaixo da página nova;
 // emptyPages: páginas seguidas que não trouxeram nada (a rolagem automática para depois de AUTO_EMPTY_PAGES);
 // uidValidity: da pasta, quando o motor diz (cursor de outra validade não continua a lista); cursorLost: havia mais
-// antigas, mas o servidor não disse onde continuar
-const freshList = () => ({ messages: [], nextCursor: null, total: null, unseen: null, loading: false, loadingMore: false, error: null, moreError: null, search: null, stale: false, skippedHead: 0, pages: [], emptyPages: 0, uidValidity: null, cursorLost: false, canTag: null, tagKeywords: null });
+// antigas, mas o servidor não disse onde continuar; box (1.7): a caixa (servidor, porta e usuário) em que a lista foi
+// lida — vai com a uidValidity no apagar de vez (o motor recusa com 'stale' se a pasta ou a caixa mudou)
+// sel: a seleção múltipla (1.7) mora na lista — pasta, busca, filtro e Agendados trazem uma lista nova, e ela some junto
+const freshSel = () => ({ uids: new Set(), base: new Set(), anchor: null, reselect: null, reloadAfterBatch: false });
+const freshList = () => ({ messages: [], nextCursor: null, total: null, unseen: null, loading: false, loadingMore: false, refreshing: 0, moreWanted: false, error: null, moreError: null, search: null, stale: false, skippedHead: 0, pages: [], emptyPages: 0, uidValidity: null, box: null, cursorLost: false, canTag: null, tagKeywords: null, sel: freshSel() });
+// Chave da caixa que o motor devolve (16 hex) e a UIDVALIDITY em texto
+const BOX_RE = /^[0-9a-f]{16}$/;
+const boxText = (v) => (typeof v === 'string' && BOX_RE.test(v) ? v : null);
+/** { uidValidity, box } da lista à vista para o apagar de vez (os dois ou nenhum: o motor exige a caixa junto). */
+const listGuard = (list) => (list && typeof list.uidValidity === 'string' && /^\d{1,20}$/.test(list.uidValidity) && boxText(list.box) ? { uidValidity: list.uidValidity, box: list.box } : {});
+/** O par da mensagem aberta (o motor manda os dois com ela, 1.7); sem eles, o de quando ela foi aberta (fallback). */
+const openGuardOf = (message, fallback) => {
+  const own = listGuard(message);
+  return own.box ? own : fallback;
+};
 const AUTO_EMPTY_PAGES = 3;
 const skippedOf = (page) => (page && Number.isInteger(page.skipped) && page.skipped > 0 ? page.skipped : 0);
 /** Cursor "<uidValidity>.<uid>" do motor → { v, uid } (ou null). */
@@ -276,13 +291,20 @@ const state = {
   // terão outro kind; só o currentFolder() lê isto — fora de uma pasta ele devolve null.
   view: { kind: 'folder', path: 'INBOX' },
   list: freshList(),
+  // A linha escolhida; com a seleção múltipla ligada (1.7), só o cursor (onde o teclado está: nada abre)
   selectedUid: null,
+  // Sobe a cada gesto de seleção e a cada mensagem aberta (os lotes da 1.7 não remarcam sozinhos depois de outro gesto)
+  selEpoch: 0,
   openUid: null,
   // Pasta da mensagem aberta: a da lista, ou Enviados/Entrada num bloco da conversa que veio da pasta par (1.6.0)
   openFolder: null,
   // Conversa aberta no leitor (1.6.0; null com "Agrupar conversas" desligado ou fora de uma pasta que agrupa)
   conv: null,
   message: null,
+  // { uidValidity, box } da mensagem aberta da pasta da lista (1.7; a conversa aberta é dessa pasta): os do motor quando
+  // ela abriu (senão os da lista de quando foi aberta; {} sem os dois) — o apagar de vez pelo leitor leva estes, não os
+  // da lista de agora
+  openGuard: {},
   messageLoading: false,
   messageError: null,
   content: null, // corpo preparado (Safe.prepare) da mensagem aberta
@@ -293,7 +315,18 @@ const state = {
   started: false, // primeira carga (pastas e lista) terminou
   pendingOpen: null, // "abrir" de notificação chegado antes disso
   menu: null, // popMenu aberto: { node, anchor, label, close, items }
+  // Painel de pastas recolhido (1.7; settings.mailFoldersCollapsed do main): acima de 900 px vira a gaveta
+  foldersCollapsed: false,
   busyFolders: new Map(), // caminho → texto ("Apagando…") enquanto uma operação da pasta corre
+  // Esvaziar a Lixeira ou o Spam (1.7): { path, kind, expect, maxUid, uidValidity, box, epoch, done, away } enquanto
+  // corre (um por conta); away = as do escopo que esta tela tirou da pasta durante o esvaziamento (o "Desfazer")
+  emptying: null,
+  // Sobe quando a conta muda de caixa (servidor, porta ou usuário: o evento 'account' traz outra box) — o esvaziar
+  // pendente, o "Continuar" e os "Desfazer" de antes não valem mais
+  boxEpoch: 0,
+  // As caixas que a conta deixou nesta tela (onBoxChanged): página que chega de uma delas (o pedido saiu antes de o
+  // motor trocar de servidor) não entra na lista
+  retiredBoxes: new Set(),
   // Agendados (1.6.0): contagem (do main: evento 'scheduled' e mail:info), a lista da visão { kind: 'scheduled' }, o
   // agendado escolhido e o aberto no leitor (com o texto)
   sched: { count: 0, failed: 0, list: [], loaded: false, loading: false, error: null, selected: null, open: null, openLoading: false, openError: null, busy: false },
@@ -340,6 +373,8 @@ async function call(method, params = {}) {
   const err = new Error(typeof error.message === 'string' && error.message ? error.message : 'Algo deu errado. Tente de novo.');
   err.code = typeof error.code === 'string' ? error.code : 'unknown';
   err.detail = error.detail || null;
+  // Esvaziar (1.7): a fatia que parou no meio diz quantas já tinha tirado
+  if (Number.isInteger(error.deleted) && error.deleted > 0) err.deleted = error.deleted;
   throw err;
 }
 
@@ -351,8 +386,9 @@ async function call(method, params = {}) {
  * fixos: o mais antigo de cada tipo sai primeiro. → função que tira o aviso (o fixo que ficou velho sai sozinho).
  * text: texto, ou lista de textos e nós (nome de pasta ou de pessoa vai num <bdi>, isolado da frase).
  * action: { label, run } = botão no aviso ("Desfazer"); o aviso sai ao clicar e fica mais tempo na tela.
+ * undo (1.7): o botão é o "Desfazer" de um mover — o ⌘Z/Ctrl+Z (lastUndo) aciona o último ainda à vista.
  */
-function toast(text, { error = false, sticky = false, action = null } = {}) {
+function toast(text, { error = false, sticky = false, action = null, undo = false } = {}) {
   const box = $('#toasts');
   const parts = Array.isArray(text) ? text.filter((p) => p != null && p !== false) : [String(text == null ? '' : text)];
   const node = el('div', { class: `toast${error ? ' error' : ''}${sticky ? ' sticky' : ''}`, role: error ? 'alert' : 'status' }, [icon(error ? 'alert' : 'check'), el('span', { class: 'toast-text' }, parts)]);
@@ -363,7 +399,7 @@ function toast(text, { error = false, sticky = false, action = null } = {}) {
   };
   if (action && typeof action.run === 'function') {
     let done = false;
-    node.append(el('button', {
+    const button = el('button', {
       class: 'toast-action',
       type: 'button',
       text: String(action.label || 'Desfazer'),
@@ -373,17 +409,78 @@ function toast(text, { error = false, sticky = false, action = null } = {}) {
         dismiss();
         action.run();
       },
-    }));
+    });
+    node.append(button);
+    if (undo) undoToasts.push({ node, button });
   }
   if (sticky) node.append(el('button', { class: 'toast-x', type: 'button', title: 'Fechar', 'aria-label': 'Fechar aviso', onclick: dismiss }, [icon('close')]));
   box.append(node);
-  const alive = Array.from(box.children).filter((n) => !n.classList.contains('leaving'));
+  // O progresso de um lote (1.7) não conta: ele sai sozinho no fim do lote
+  const alive = Array.from(box.children).filter((n) => !n.classList.contains('leaving') && !n.classList.contains('progress'));
   const kind = alive.filter((n) => n.classList.contains('sticky') === sticky);
   while (kind.length > 3) kind.shift().remove();
   if (!sticky) setTimeout(dismiss, action ? 8000 : error ? 7000 : 3500);
+  dismiss.node = node; // o "Continuar" do esvaziar sai do aviso quando a conta muda de caixa (onBoxChanged)
   return dismiss;
 }
 const toastError = (prefix, err) => toast(`${prefix}: ${err && err.message ? err.message : 'erro desconhecido'}`, { error: true });
+
+/**
+ * Progresso de um lote da seleção (1.7): aparece só depois de `delay` ms e só se alguém pôs um texto (lote rápido, ou de
+ * um pedaço só, não pisca) e fica até o fim (sem tempo nem X). set(texto, feitas, total) atualiza no lugar: "Arquivando
+ * 640 mensagens… 200 de 640"; o número vai num span aria-hidden (o leitor de tela ouve o começo, e o fim pelo aviso
+ * final). close() tira. Não conta no limite de 3 avisos.
+ */
+function progressToast(delay = 600) {
+  let node = null;
+  let closed = false;
+  let due = false;
+  let last = null;
+  const paint = () => {
+    const [label, done, total] = last;
+    const text = $('.toast-text', node);
+    const count = total ? `${done.toLocaleString('pt-BR')} de ${total.toLocaleString('pt-BR')}` : '';
+    if (text.dataset.label !== label) {
+      text.dataset.label = label;
+      text.replaceChildren(document.createTextNode(`${label} `), el('span', { class: 'toast-count', 'aria-hidden': 'true', text: count }));
+    } else $('.toast-count', text).textContent = count;
+  };
+  const show = () => {
+    if (closed || !due || !last) return;
+    if (!node) {
+      node = el('div', { class: 'toast progress', role: 'status' }, [el('span', { class: 'spinner small', 'aria-hidden': 'true' }), el('span', { class: 'toast-text' })]);
+      $('#toasts').append(node);
+    }
+    paint();
+  };
+  const timer = setTimeout(() => {
+    due = true;
+    show();
+  }, delay);
+  return {
+    set(label, done = 0, total = 0) {
+      last = [String(label), done, total];
+      show();
+    },
+    close() {
+      closed = true;
+      clearTimeout(timer);
+      if (node) node.remove();
+      node = null;
+    },
+  };
+}
+
+// "Desfazer" de mover à vista (1.7), do mais antigo ao mais novo. O ⌘Z/Ctrl+Z segue o aviso: aciona o último que ainda
+// está na tela; quando ele sai (tempo, clique, empurrado pelo 4º aviso), vale o anterior, e sem nenhum, nada
+const undoToasts = [];
+function lastUndo() {
+  for (let i = undoToasts.length - 1; i >= 0; i--) {
+    const { node } = undoToasts[i];
+    if (!node.isConnected || node.classList.contains('leaving')) undoToasts.splice(i, 1);
+  }
+  return undoToasts.length ? undoToasts[undoToasts.length - 1] : null;
+}
 
 // ---------- menu flutuante (popMenu) ----------
 
@@ -396,7 +493,8 @@ let menuClosed = { anchor: null, at: 0 }; // o mousedown no próprio botão fech
  * foco fecham. items: [{ label, detail?, danger?, disabled?, run }] ou '-' (separador); detail (nome de pasta, de
  * pessoa…) vai num <bdi>. at: { x, y } para abrir no ponto do clique (botão direito); sem ele, embaixo do anchor.
  * Etiquetas (1.6.0): checked (true/false) = role=menuitemcheckbox com aria-checked (radio: menuitemradio, uma escolha
- * só); tone (1..8) = bolinha da cor;
+ * só); 'mixed' (1.7: só algumas das mensagens têm) = aria-checked="mixed" com um traço, e escolher marca (run(true));
+ * tone (1..8) = bolinha da cor;
  * keepOpen = escolher não fecha (marca/desmarca no lugar); title = dica do item. onClose roda ao fechar.
  * → função que fecha (ou null se não abriu).
  */
@@ -453,8 +551,8 @@ function popMenu(anchor, items, { label = 'Ações', at = null, onClose = null }
   };
   const choose = (item, button) => {
     if (!item || button.getAttribute('aria-disabled') === 'true') return;
-    if (item.keepOpen && typeof item.checked === 'boolean') {
-      item.checked = !item.checked;
+    if (item.keepOpen && (typeof item.checked === 'boolean' || item.checked === 'mixed')) {
+      item.checked = item.checked !== true; // a mista vira marcada (põe em todas)
       button.setAttribute('aria-checked', item.checked ? 'true' : 'false');
       item.run(item.checked);
       return;
@@ -467,7 +565,7 @@ function popMenu(anchor, items, { label = 'Ações', at = null, onClose = null }
       node.append(el('div', { class: 'popmenu-sep', role: 'separator' }));
       continue;
     }
-    const checkable = typeof item.checked === 'boolean';
+    const checkable = typeof item.checked === 'boolean' || item.checked === 'mixed';
     const dot = Number.isInteger(item.tone) ? el('span', { class: 'popmenu-dot', 'aria-hidden': 'true' }) : null;
     if (dot) dot.style.setProperty('--c', toneVar(item.tone));
     const button = el('button', {
@@ -476,7 +574,7 @@ function popMenu(anchor, items, { label = 'Ações', at = null, onClose = null }
       role: checkable ? (item.radio ? 'menuitemradio' : 'menuitemcheckbox') : 'menuitem',
       tabindex: '-1',
       title: item.title || null,
-      'aria-checked': checkable ? (item.checked ? 'true' : 'false') : null,
+      'aria-checked': checkable ? (item.checked === 'mixed' ? 'mixed' : item.checked ? 'true' : 'false') : null,
       'aria-disabled': item.disabled ? 'true' : null,
     }, [checkable ? icon('check', 'popmenu-check') : null, dot, el(item.bdi ? 'bdi' : 'span', { class: 'lbl', text: item.label }), item.detail ? el('bdi', { class: 'detail', text: String(item.detail) }) : null]);
     button.addEventListener('click', (event) => {
@@ -688,6 +786,8 @@ function pickFolder({ title = 'Mover para…', text = '', exclude = [openPath()]
       return resolve(null);
     };
     showModal('folder-picker', card, { resolve: done, initialFocus: '#folder-filter' });
+    // As pastas (e as mensagens que vão para elas) são da caixa de agora: a troca de caixa fecha o seletor (onBoxChanged)
+    folderModals.set(state.modal, null);
   });
 }
 
@@ -1693,6 +1793,7 @@ function renderFolders() {
       folderNodes.clear();
       box.replaceChildren(...Array.from({ length: 6 }, () => el('div', { class: 'folder skeleton' }, [el('span', { class: 'sk sk-ico' }), el('span', { class: 'sk sk-line' })])));
     }
+    renderMenuButton();
     return;
   }
   foldersErrorNode = null;
@@ -1730,6 +1831,7 @@ function renderFolders() {
   if (!state.folders.some((f) => !f.special && !isGroup(f))) nodes.push(ownEmpty());
   if (state.info) nodes.push(tagsSectionNode());
   reconcile(box, nodes);
+  renderMenuButton(); // o pontinho do ≡ (painel recolhido) segue a Entrada e os agendados
   renderFilterBar(); // a contagem do "Não lidas · 12" segue a da pasta
   // O menu de uma pasta que saiu do painel (apagada, renomeada) fecha: os itens dele são da pasta que não existe mais
   if (state.menu && state.menu.anchor && box.contains(state.menu.anchor) === false && state.menu.folderMenu) closeMenu({ restore: false });
@@ -1737,14 +1839,16 @@ function renderFolders() {
 
 function setFolder(path, { force = false } = {}) {
   if (!path) return;
-  closeDrawer();
+  // Escolhida na gaveta: a gaveta fecha e o teclado vai para a lista (o painel escondido perderia o foco)
+  const fromDrawer = closeDrawer({ focus: 'none' });
   if (path === openPath() && !state.list.search && !force) {
     loadList({ keep: true });
+    if (fromDrawer) focusList();
     return;
   }
   state.view = { kind: 'folder', path };
   $('#search').value = '';
-  state.list = freshList();
+  replaceList(freshList());
   rows.clear();
   syncSearchClear();
   closeReader();
@@ -1752,6 +1856,7 @@ function setFolder(path, { force = false } = {}) {
   renderFolders();
   renderFilterBar();
   loadList();
+  if (fromDrawer) focusList();
 }
 
 function updateSearchPlaceholder() {
@@ -1763,18 +1868,263 @@ function updateSearchPlaceholder() {
   $('#search').setAttribute('aria-label', text);
 }
 
-// ---------- gaveta de pastas (janela estreita) ----------
+// ---------- painel de pastas: ao lado, recolhido (gaveta) ou janela estreita (gaveta) — 1.7 ----------
 
-function openDrawer() {
+// Até 900 px as pastas são sempre gaveta (só CSS, como antes); acima, a preferência do app (settings.mailFoldersCollapsed,
+// gravada pelo main e avisada a todas as telas de e-mail) decide entre o painel ao lado e a mesma gaveta
+const narrowPane = matchMedia('(max-width: 900px)');
+const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+const drawerOpen = () => document.body.classList.contains('drawer-open');
+/** 'side' (painel ao lado), 'collapsed' (recolhido: gaveta por cima) ou 'narrow' (janela estreita: gaveta). */
+const paneMode = () => (narrowPane.matches ? 'narrow' : state.foldersCollapsed ? 'collapsed' : 'side');
+const PANE_SLIDE_MS = 140;
+let paneAnimTimer = null;
+let drawerByDrag = false; // a gaveta foi aberta segurando uma mensagem arrastada sobre o ≡ (o fim do arrasto a fecha)
+let drawerOpener = null; // quem tinha o foco ao abrir a gaveta (⌘B fecha e devolve o foco a ele)
+let paneSaves = 0; // gravações da preferência em curso (o 'prefs' que chega no meio é o eco delas)
+
+/** O teclado na lista (ou no ≡, se a lista não está à vista). */
+function focusList() {
+  const list = $('#list');
+  if (list && !list.hidden && list.getClientRects().length) list.focus({ preventScroll: true });
+  else $('#menu-btn').focus({ preventScroll: true });
+}
+
+/** A pasta aberta (ou Agendados) no painel: foco nela, rolando só o painel (nunca a página). */
+function focusOpenFolder() {
+  const pane = $('#folders-pane');
+  const button = (inScheduled() ? $('#folders .sched-folder') : folderButton(openPath())) || $('#folders button.folder:not(.skeleton)');
+  if (!button) return;
+  button.focus({ preventScroll: true });
+  const top = button.offsetTop - pane.offsetTop;
+  if (top < pane.scrollTop) pane.scrollTop = Math.max(0, top - 8);
+  else if (top + button.offsetHeight > pane.scrollTop + pane.clientHeight) pane.scrollTop = top + button.offsetHeight - pane.clientHeight + 8;
+}
+
+function openDrawer({ byDrag = false } = {}) {
+  if (paneMode() === 'side' || drawerOpen()) return;
+  const active = document.activeElement;
+  drawerOpener = active && active !== document.body && !$('#folders-pane').contains(active) ? active : null;
+  drawerByDrag = byDrag;
   document.body.classList.add('drawer-open');
   $('#drawer-backdrop').hidden = false;
-  $('#menu-btn').setAttribute('aria-expanded', 'true');
+  renderMenuButton();
+  // Pelo ≡ ou ⌘B o teclado entra na gaveta, na pasta aberta; segurando um arrasto, o foco fica onde estava
+  if (!byDrag) focusOpenFolder();
 }
-function closeDrawer() {
-  if (!document.body.classList.contains('drawer-open')) return;
+/**
+ * Fecha a gaveta. focus: 'auto' (o foco que estava nela vai para a lista), 'menu' (para o ≡), 'opener' (de volta a
+ * quem tinha o foco ao abrir) ou 'none' (quem chamou decide). → true se o foco estava dentro da gaveta.
+ */
+function closeDrawer({ focus = 'auto' } = {}) {
+  if (!drawerOpen()) return false;
+  const pane = $('#folders-pane');
+  const active = document.activeElement;
+  const inside = !!active && pane.contains(active);
+  const opener = drawerOpener;
+  drawerOpener = null;
+  drawerByDrag = false;
   document.body.classList.remove('drawer-open');
   $('#drawer-backdrop').hidden = true;
-  $('#menu-btn').setAttribute('aria-expanded', 'false');
+  renderMenuButton();
+  if (inside || !active || active === document.body) {
+    if (focus === 'menu') $('#menu-btn').focus({ preventScroll: true });
+    else if (focus === 'opener') (opener && opener.isConnected && opener.getClientRects().length ? opener : $('#menu-btn')).focus({ preventScroll: true });
+    else if (focus === 'auto' && inside) focusList();
+  }
+  return inside;
+}
+
+let paneAnimEnd = null; // transitionend da margem do painel (sai no fim de cada animação)
+function clearPaneAnim() {
+  clearTimeout(paneAnimTimer);
+  paneAnimTimer = null;
+  if (paneAnimEnd) $('#folders-pane').removeEventListener('transitionend', paneAnimEnd);
+  paneAnimEnd = null;
+  document.body.classList.remove('folders-anim', 'folders-collapsing');
+}
+/** Pula a animação do recolher em curso para o fim (a classe fica como a preferência diz). */
+function finishPaneAnim() {
+  const body = document.body;
+  const running = !!paneAnimTimer || body.classList.contains('folders-anim') || body.classList.contains('folders-collapsing');
+  clearPaneAnim();
+  if (running) body.classList.toggle('folders-collapsed', state.foldersCollapsed === true);
+}
+
+/**
+ * Classe do painel recolhido (o CSS só a usa acima de 900 px). animate: o painel sai (ou entra) pela esquerda em 140 ms
+ * — a margem empurra lista e leitor junto; sem animação com prefers-reduced-motion ou fora do modo largo.
+ */
+function setPaneClass(on, { animate = false } = {}) {
+  const body = document.body;
+  clearPaneAnim();
+  if (body.classList.contains('folders-collapsed') === on) return;
+  if (!animate || narrowPane.matches || reducedMotion()) {
+    body.classList.toggle('folders-collapsed', on);
+    return;
+  }
+  const pane = $('#folders-pane');
+  if (on) {
+    // ao lado → recolhido: a margem leva o painel para fora; no fim (ou em 200 ms, sem quadros) ele vira a gaveta
+    body.classList.add('folders-anim');
+    void pane.offsetWidth;
+    body.classList.add('folders-collapsing');
+    const done = () => {
+      clearPaneAnim();
+      body.classList.add('folders-collapsed');
+    };
+    paneAnimEnd = (event) => event.target === pane && event.propertyName === 'margin-left' && done();
+    pane.addEventListener('transitionend', paneAnimEnd);
+    paneAnimTimer = setTimeout(done, PANE_SLIDE_MS + 60);
+  } else {
+    // recolhido → ao lado: entra no fluxo já fora (margem negativa) e a margem volta a 0
+    body.classList.add('folders-collapsing');
+    body.classList.remove('folders-collapsed');
+    void pane.offsetWidth;
+    body.classList.add('folders-anim');
+    body.classList.remove('folders-collapsing');
+    paneAnimTimer = setTimeout(clearPaneAnim, PANE_SLIDE_MS + 60);
+  }
+}
+
+/**
+ * Aplica a preferência nesta tela (do mail:info, do 'prefs' de outra tela ou do clique daqui). Recolher com o foco no
+ * painel leva o teclado para a lista; voltar ao lado com a gaveta aberta é instantâneo (o painel já está à vista).
+ */
+function applyFoldersCollapsed(on, { animate = false } = {}) {
+  const body = document.body;
+  state.foldersCollapsed = on;
+  if (body.classList.contains('folders-collapsed') === on && !body.classList.contains('folders-collapsing')) {
+    renderMenuButton();
+    return;
+  }
+  const wide = !narrowPane.matches;
+  const pane = $('#folders-pane');
+  const active = document.activeElement;
+  const inPane = !!active && pane.contains(active);
+  if (!on && wide && drawerOpen()) {
+    // "Fixar ao lado" (ou ⌘B) com a gaveta aberta: a gaveta vira o painel no lugar
+    drawerOpener = null;
+    drawerByDrag = false;
+    body.classList.remove('drawer-open');
+    $('#drawer-backdrop').hidden = true;
+    setPaneClass(false);
+    if (inPane && (active.closest('.pane-head') || !active.getClientRects().length)) focusOpenFolder();
+  } else {
+    setPaneClass(on, { animate: animate && wide });
+    if (on && wide && inPane) focusList();
+  }
+  renderMenuButton();
+}
+
+/** Recolher ou fixar pelo ≡, ⌘B ou "Fixar ao lado": vale já nesta tela; o main grava e avisa as outras. */
+async function setFoldersCollapsed(on) {
+  applyFoldersCollapsed(on, { animate: true });
+  paneSaves++;
+  let saved = null;
+  try {
+    saved = await call('setFoldersCollapsed', { on });
+  } catch {
+    saved = null; // é só aparência: o que está nesta tela fica
+  } finally {
+    paneSaves--;
+  }
+  if (!paneSaves && typeof saved === 'boolean' && saved !== state.foldersCollapsed) applyFoldersCollapsed(saved);
+}
+
+/** ≡ do topo: ao lado recolhe; recolhido ou na janela estreita, abre/fecha a gaveta. */
+function onMenuButton() {
+  if (paneMode() === 'side') {
+    setFoldersCollapsed(true);
+    return;
+  }
+  if (drawerOpen()) closeDrawer({ focus: 'none' });
+  else openDrawer();
+}
+
+/** ⌘B (macOS) / Ctrl+B: acima de 900 px troca ao lado ↔ recolhido; até 900 px abre ou fecha a gaveta. */
+function togglePane() {
+  const mode = paneMode();
+  if (mode === 'narrow') {
+    if (drawerOpen()) closeDrawer({ focus: 'opener' });
+    else openDrawer();
+    return;
+  }
+  setFoldersCollapsed(mode === 'side');
+}
+
+/** Pontinho do ≡ (recolhido e janela estreita): âmbar = agendado precisando de você ou pastas que não vieram; teal =
+ * Entrada com não lidas e outra pasta aberta. → { tone, text } (o texto vai no rótulo acessível) ou null. */
+function menuDot() {
+  if (paneMode() === 'side') return null;
+  const failed = state.sched.failed;
+  if (failed > 0) return { tone: 'amber', text: `${plural(failed, 'agendado precisa', 'agendados precisam')} de você` };
+  if (!state.foldersLoaded && state.foldersError) return { tone: 'amber', text: 'as pastas não carregaram' };
+  const inbox = folderByPath(inboxPath());
+  const n = inbox && typeof inbox.unseen === 'number' ? inbox.unseen : state.inboxUnseen;
+  if (typeof n === 'number' && n > 0 && openPath() !== inboxPath()) return { tone: 'teal', text: `Entrada com ${plural(n, 'não lida', 'não lidas')}` };
+  return null;
+}
+
+/** Título, rótulo, aria-expanded e pontinho do ≡ (e o título do "Fixar ao lado") pelo modo atual. */
+function renderMenuButton() {
+  const button = $('#menu-btn');
+  if (!button) return;
+  const mode = paneMode();
+  const shortcut = isMac() ? '⌘B' : 'Ctrl+B';
+  const base = mode === 'side' ? 'Recolher pastas' : mode === 'collapsed' ? 'Mostrar pastas' : 'Pastas';
+  const dot = menuDot();
+  const attrs = {
+    title: `${base} (${shortcut})`,
+    'aria-label': dot ? `${base} · ${dot.text}` : base,
+    'aria-expanded': mode === 'side' || drawerOpen() ? 'true' : 'false',
+    'aria-keyshortcuts': isMac() ? 'Meta+B' : 'Control+B',
+  };
+  for (const [name, value] of Object.entries(attrs)) if (button.getAttribute(name) !== value) button.setAttribute(name, value);
+  let mark = $('.menu-dot', button);
+  if (!mark) {
+    mark = el('span', { class: 'menu-dot', 'aria-hidden': 'true' });
+    button.append(mark);
+  }
+  mark.hidden = !dot;
+  if (dot) mark.dataset.tone = dot.tone;
+  else delete mark.dataset.tone;
+  const pin = $('#pane-pin');
+  if (pin && pin.title !== `Fixar ao lado (${shortcut})`) pin.title = `Fixar ao lado (${shortcut})`;
+}
+
+/** A janela passou de 900 px (ou voltou): acima, sem estar recolhido, a gaveta não existe — ela e o fundo escuro saem. */
+function onPaneWidth() {
+  finishPaneAnim();
+  if (!narrowPane.matches && !state.foldersCollapsed) closeDrawer({ focus: 'none' });
+  // Ficou estreita com o foco no painel ao lado (agora gaveta fechada, escondida): o teclado vai para a lista
+  if (narrowPane.matches && !drawerOpen() && $('#folders-pane').contains(document.activeElement)) focusList();
+  renderMenuButton();
+}
+
+// Segurar uma mensagem arrastada sobre o ≡ por 600 ms abre a gaveta (só o arrasto desta tela, pelo tipo próprio):
+// conta pelo dragover (que o Chromium repete parado) e por um timer, o que vier primeiro
+const DRAWER_HOLD_MS = 600;
+let menuHold = null; // { at, timer }
+function cancelMenuHold() {
+  if (!menuHold) return;
+  clearTimeout(menuHold.timer);
+  menuHold = null;
+}
+function onMenuDragOver(event) {
+  if (!isMailDrag(event) || paneMode() === 'side' || drawerOpen() || !dragToken) {
+    cancelMenuHold();
+    return;
+  }
+  if (!menuHold) {
+    menuHold = { at: Date.now(), timer: setTimeout(() => {
+      if (menuHold && dragToken) openDrawer({ byDrag: true });
+      cancelMenuHold();
+    }, DRAWER_HOLD_MS) };
+  } else if (Date.now() - menuHold.at >= DRAWER_HOLD_MS) {
+    cancelMenuHold();
+    openDrawer({ byDrag: true });
+  }
 }
 
 // ---------- gerenciar pastas (criar, renomear/mover, apagar, marcar como lida) ----------
@@ -1828,6 +2178,8 @@ function folderActions(folder) {
   if (holdsChildren(folder)) items.push({ label: 'Nova subpasta…', run: () => folderModal({ mode: 'create', parent: path }) });
   if (ownFolder(folder)) items.push({ label: 'Renomear ou mover…', run: () => folderModal({ mode: 'rename', folder: current() }) });
   if (!folder.noselect) items.push({ label: 'Marcar todas como lidas', run: () => markAllRead(path) });
+  // Lixeira e Spam (1.7): só com mensagens (ou sem a contagem) e sem outro esvaziamento em curso
+  if (emptiable(folder) && folder.total !== 0 && !state.emptying) items.push('-', { label: emptyNames(folder.special).menu, danger: true, run: () => emptyFolderFlow(path) });
   if (ownFolder(folder)) items.push('-', { label: 'Apagar pasta…', danger: true, run: () => deleteFolderFlow(path) });
   return items;
 }
@@ -1950,6 +2302,10 @@ function checkFolderName(raw, { parent = null, self = null } = {}) {
  */
 function folderModal({ mode = 'create', parent = null, folder = null, name = '' } = {}) {
   return new Promise((resolve) => {
+    // A caixa em que o modal abriu (1.7): a troca de caixa fecha o modal (onBoxChanged); se ainda assim o pedido sair
+    // depois dela, nada vai ao motor. Com o pedido já no motor ("Salvando…"), a troca não fecha o modal: o resultado
+    // dele é que fala (W5: antes saíam "Nada foi feito na pasta." e, logo depois, "Pasta “X” renomeada")
+    const epoch = state.boxEpoch;
     const self = mode === 'rename' ? folder : null;
     if (mode === 'rename' && !ownFolder(self)) return resolve(null);
     const create = mode === 'create';
@@ -2006,6 +2362,13 @@ function folderModal({ mode = 'create', parent = null, folder = null, name = '' 
         resolve(null);
         return;
       }
+      if (state.boxEpoch !== epoch) {
+        finished = true;
+        if (card.isConnected) closeModal(null);
+        toast(EMPTY_BOX_GONE, { error: true });
+        resolve(null);
+        return;
+      }
       busy = true;
       ok.disabled = true;
       ok.textContent = create ? 'Criando…' : 'Salvando…';
@@ -2019,6 +2382,14 @@ function folderModal({ mode = 'create', parent = null, folder = null, name = '' 
         busy = false;
         ok.disabled = false;
         ok.textContent = okLabel;
+        // A conta mudou de caixa com o pedido no motor: o modal (da caixa de antes) fecha e o erro vai no aviso
+        if (state.boxEpoch !== epoch) {
+          finished = true;
+          if (card.isConnected) closeModal(null);
+          toastError(create ? 'Não foi possível criar a pasta' : 'Não foi possível renomear a pasta', err);
+          resolve(null);
+          return;
+        }
         if (card.isConnected) showError(err.message);
         else toastError(create ? 'Não foi possível criar a pasta' : 'Não foi possível renomear a pasta', err);
         if (err.code === 'not-found') reloadFoldersSoon();
@@ -2028,8 +2399,23 @@ function folderModal({ mode = 'create', parent = null, folder = null, name = '' 
       finished = true;
       if (card.isConnected) closeModal(null);
       const moved = !create && checked.name === self.name;
+      // O motor respondeu depois de a conta mudar de servidor ou de usuário: não dá para saber em qual caixa a pasta
+      // mudou — o aviso diz isso, e a pasta não pisca nem ganha o foco como se fosse da caixa nova (as pastas
+      // recarregam quando a conta volta a conectar)
+      if (state.boxEpoch !== epoch) {
+        toast(['O servidor ', create ? 'criou' : moved ? 'moveu' : 'renomeou', ' a pasta “', el('bdi', { text: checked.name }), '”, mas a conta mudou de servidor ou de usuário enquanto isso. Confira as pastas.'], { error: true });
+        resolve(null);
+        return;
+      }
       toast(['Pasta “', el('bdi', { text: checked.name }), create ? '” criada' : moved ? '” movida' : '” renomeada']);
       await loadFolders();
+      // A conta mudou de caixa enquanto as pastas recarregavam: o "Nova pasta…" do "Mover para…" não move as UIDs da
+      // caixa de antes na nova (null), e a pasta não pisca como se fosse dela
+      if (state.boxEpoch !== epoch) {
+        toast(BOX_CHANGED_MEANWHILE, { error: true });
+        resolve(null);
+        return;
+      }
       if (path) {
         flashFolder(path);
         focusFolder(path);
@@ -2052,6 +2438,8 @@ function folderModal({ mode = 'create', parent = null, folder = null, name = '' 
     ]);
     // Fechar (Esc, Cancelar, clique fora) antes de terminar = null; o pedido em voo ainda avisa no toast
     showModal(create ? 'folder-create' : 'folder-rename', card, { resolve: () => !finished && resolve(null), initialFocus: '#folder-name' });
+    // Ocupado (o pedido já saiu): a troca de caixa deixa o modal para o resultado (onBoxChanged)
+    folderModals.set(state.modal, () => busy);
     nameInput.select();
   });
 }
@@ -2076,6 +2464,9 @@ async function deleteFolderFlow(path) {
   const row = folderNodes.get(path);
   if (row && row.contains(document.activeElement)) folderButton(path)?.focus();
   setFolderBusy(path, 'Verificando…');
+  // A caixa do plano (1.7): a conta trocou de servidor, porta ou usuário até a confirmação = nada vai ao motor (e ele
+  // recusa a caixa de outro plano)
+  const epoch = state.boxEpoch;
   let plan;
   try {
     plan = await call('deleteFolder', { folder: path, dryRun: true });
@@ -2087,7 +2478,12 @@ async function deleteFolderFlow(path) {
     return;
   }
   setFolderBusy(path, null);
-  if (!plan || !['trash', 'forever', 'labels'].includes(plan.mode) || !Number.isInteger(plan.messages)) return;
+  if (!plan || !['trash', 'forever', 'labels'].includes(plan.mode) || !Number.isInteger(plan.messages) || !Number.isInteger(plan.subfolders) || plan.subfolders < 0 || !boxText(plan.box)) return;
+  if (state.boxEpoch !== epoch) {
+    toast(EMPTY_BOX_GONE, { error: true });
+    focusFolder(path);
+    return;
+  }
   // Outra janela foi aberta enquanto o plano vinha (assinatura, "Mover para…", outra confirmação): não fecha a dela
   if (state.modal) {
     toast(['Para apagar “', el('bdi', { text: folder.name || path }), '”, feche a janela aberta e tente de novo.'], { error: true });
@@ -2098,9 +2494,14 @@ async function deleteFolderFlow(path) {
     focusFolder(path);
     return;
   }
+  if (state.boxEpoch !== epoch) {
+    toast(EMPTY_BOX_GONE, { error: true });
+    focusFolder(path);
+    return;
+  }
   setFolderBusy(path, 'Apagando…');
   try {
-    const done = await call('deleteFolder', { folder: path, expect: plan.messages, mode: plan.mode });
+    const done = await call('deleteFolder', { folder: path, expect: plan.messages, mode: plan.mode, subfolders: plan.subfolders, box: plan.box });
     const n = done && Number.isInteger(done.messages) ? done.messages : 0;
     const mode = done && done.mode;
     if (mode === 'labels') toast('Marcador apagado');
@@ -2153,6 +2554,7 @@ function deleteFolderModal(folder, plan) {
       el('div', { class: 'modal-actions' }, [el('button', { id: 'confirm-cancel', class: 'btn ghost', type: 'button', text: 'Cancelar', onclick: () => closeModal(false) }), ok]),
     ]);
     showModal('folder-delete', card, { resolve: (value) => resolve(value === true), initialFocus: '#confirm-cancel', restoreFocus: () => folderButton(folder.path) });
+    folderModals.set(state.modal, null);
   });
 }
 
@@ -2169,8 +2571,16 @@ async function markAllRead(path) {
     const text = unseen === null
       ? ['Todas as mensagens não lidas de “', el('bdi', { text: name }), '” ficam como lidas.']
       : [`As ${unseen.toLocaleString('pt-BR')} mensagens não lidas de “`, el('bdi', { text: name }), '” ficam como lidas.'];
-    const ok = await confirmModal({ title: 'Marcar todas como lidas?', text, okLabel: 'Marcar como lidas' });
+    // A pergunta é da caixa de agora (1.7): a troca de caixa a fecha (onBoxChanged) e, confirmada depois dela, nada vai
+    const epoch = state.boxEpoch;
+    const asked = confirmModal({ title: 'Marcar todas como lidas?', text, okLabel: 'Marcar como lidas' });
+    folderModals.set(state.modal, null);
+    const ok = await asked;
     if (!ok) return;
+    if (state.boxEpoch !== epoch) {
+      toast(EMPTY_BOX_GONE, { error: true });
+      return;
+    }
   }
   const inbox = path === inboxPath();
   const listed = path === openPath() ? state.list.messages.filter((m) => !m.seen) : [];
@@ -2201,6 +2611,316 @@ async function markAllRead(path) {
   scheduleFolders();
 }
 
+// ---------- esvaziar a Lixeira e o Spam (1.7) ----------
+
+const EMPTY_KINDS = new Set(['trash', 'junk']);
+/** A Lixeira ou o Spam da conta, que abre (o motor confere de novo e recusa o resto). */
+const emptiable = (f) => !!f && EMPTY_KINDS.has(f.special) && !f.noselect && !f.unreachable;
+const EMPTY_TEXTS = {
+  trash: { the: 'a Lixeira', of: 'da Lixeira', it: 'esvaziá-la', title: 'Esvaziar a Lixeira?', ok: 'Esvaziar Lixeira', label: 'Esvaziar Lixeira — apaga tudo para sempre', menu: 'Esvaziar Lixeira…', done: 'Lixeira esvaziada', empty: 'A Lixeira já está vazia.' },
+  junk: { the: 'o Spam', of: 'do Spam', it: 'esvaziá-lo', title: 'Esvaziar o Spam?', ok: 'Esvaziar Spam', label: 'Esvaziar Spam — apaga tudo para sempre', menu: 'Esvaziar Spam…', done: 'Spam esvaziado', empty: 'O Spam já está vazio.' },
+};
+const emptyNames = (kind) => EMPTY_TEXTS[kind === 'junk' ? 'junk' : 'trash'];
+/** O esvaziamento em curso é o da pasta aberta: a lista mostra o progresso e não pede páginas. */
+const emptyingOpen = () => !!state.emptying && state.emptying.path === openPath();
+const emptyWait = () => `Espere terminar de esvaziar ${emptyNames(state.emptying && state.emptying.kind).the}.`;
+const emptyProgress = (job) => `${job.done.toLocaleString('pt-BR')} de ${job.expect.toLocaleString('pt-BR')}`;
+/**
+ * O editor encaminha uma mensagem desta pasta (os anexos do original são lidos no envio): o Esvaziar e o "Continuar"
+ * avisam e não apagam. → true se barrou.
+ */
+function forwardingFrom(path, kind) {
+  const c = state.compose;
+  if (!c || !c.forward || c.forward.folder !== path) return false;
+  const names = emptyNames(kind);
+  toast(`Envie ou descarte o e-mail que encaminha uma mensagem ${names.of} antes de ${names.it}.`, { error: true });
+  return true;
+}
+
+/**
+ * Esvaziar a Lixeira ou o Spam: o plano do motor (quantas há agora, a maior UID e a UIDVALIDITY), a confirmação com esse
+ * número (começa no Cancelar) e as fatias (runEmpty). O editor que encaminha uma mensagem desta pasta barra (os anexos
+ * do original são lidos no envio).
+ */
+async function emptyFolderFlow(path) {
+  const folder = folderByPath(path);
+  if (!emptiable(folder) || state.busyFolders.has(path)) return;
+  if (state.emptying) {
+    toast(emptyWait(), { error: true });
+    return;
+  }
+  // Um lote da seleção (1.7) mexendo nesta pasta: o plano contaria o que ainda está saindo
+  if (batchRunning(path)) {
+    toast(BATCH_WAIT, { error: true });
+    return;
+  }
+  const names = emptyNames(folder.special);
+  const forwarding = () => forwardingFrom(path, folder.special);
+  if (forwarding()) return;
+  // O "…" some enquanto a pasta está ocupada: o foco que estava nele passa para a pasta
+  const row = folderNodes.get(path);
+  if (row && row.contains(document.activeElement)) folderButton(path)?.focus();
+  setFolderBusy(path, 'Verificando…');
+  // A caixa do plano (1.7): a conta trocou de servidor, porta ou usuário até a confirmação = nada roda
+  const epoch = state.boxEpoch;
+  let plan;
+  try {
+    plan = await call('emptyFolder', { folder: path, dryRun: true });
+  } catch (err) {
+    setFolderBusy(path, null);
+    toastError(`Não foi possível esvaziar ${names.the}`, err);
+    if (err.code === 'not-found') reloadFoldersSoon();
+    return;
+  }
+  setFolderBusy(path, null);
+  if (!plan || !Number.isInteger(plan.messages) || plan.messages < 0) return;
+  if (plan.messages === 0) {
+    // Vazia agora: o escopo de um esvaziar que parou também (o "Continuar" dele só diria "N apagadas" sem apagar nada)
+    if (state.boxEpoch === epoch) retireEmptyRetries(path);
+    toast(names.empty);
+    const f = folderByPath(path);
+    if (f) {
+      f.total = 0;
+      f.unseen = 0;
+    }
+    renderFolders();
+    if (path === openPath()) loadList({ keep: true });
+    scheduleFolders();
+    return;
+  }
+  if (plan.canDelete === false) {
+    toast('Este servidor não deixa apagar mensagens nesta pasta.', { error: true });
+    return;
+  }
+  if (!Number.isInteger(plan.maxUid) || plan.maxUid < 1 || typeof plan.uidValidity !== 'string' || !boxText(plan.box)) return;
+  // Outra janela foi aberta enquanto o plano vinha: não fecha a dela
+  if (state.modal) {
+    toast(`Para esvaziar ${names.the}, feche a janela aberta e tente de novo.`, { error: true });
+    return;
+  }
+  const n = plan.messages;
+  const ok = await confirmModal({
+    title: names.title,
+    text: n === 1 ? `A mensagem ${names.of} será apagada do servidor para sempre. Não dá para desfazer.` : `As ${n.toLocaleString('pt-BR')} mensagens ${names.of} serão apagadas do servidor para sempre. Não dá para desfazer.`,
+    detail: Number.isInteger(plan.subfolders) && plan.subfolders > 0 ? `As subpastas ${names.of} ficam como estão.` : '',
+    okLabel: names.ok,
+    danger: true,
+  });
+  if (!ok || forwarding() || state.emptying || !emptiable(folderByPath(path))) return;
+  if (batchRunning(path)) {
+    toast(BATCH_WAIT, { error: true });
+    return;
+  }
+  if (state.boxEpoch !== epoch) {
+    toast(EMPTY_BOX_GONE, { error: true });
+    return;
+  }
+  // O escopo novo cobre o de um esvaziar desta pasta que parou: o "Continuar" dele sai (delta-tela-2, revisão W3). Aqui e
+  // não no runEmpty, que é também o caminho do próprio "Continuar"
+  retireEmptyRetries(path);
+  runEmpty({ path, kind: folder.special, expect: n, maxUid: plan.maxUid, uidValidity: plan.uidValidity, box: plan.box, epoch, done: 0, away: 0, left: n, awayAt: 0, unknown: false });
+}
+
+const EMPTY_BOX_GONE = 'A conta mudou desde a confirmação.';
+// Avisos de esvaziar com "Continuar" (1.7): a troca de caixa tira o botão deles (onBoxChanged); um Esvaziar novo da
+// mesma pasta, o dos avisos dela (retireEmptyRetries)
+const emptyRetries = [];
+
+/**
+ * Um Esvaziar novo desta pasta foi confirmado (ou o plano dele diz que ela já está vazia): o escopo dos avisos de
+ * esvaziar dela que pararam foi junto. O "Continuar" deles sai (o texto, com o que já tinha saído, fica), como na troca
+ * de caixa: clicado, ele diria "Lixeira esvaziada · N apagadas" de um escopo que outro esvaziamento já contou.
+ */
+function retireEmptyRetries(path) {
+  for (let i = emptyRetries.length - 1; i >= 0; i--) {
+    const entry = emptyRetries[i];
+    if (!entry.job || entry.job.path !== path) continue;
+    emptyRetries.splice(i, 1);
+    const button = entry.node.isConnected ? entry.node.querySelector('.toast-action') : null;
+    if (button) button.remove();
+  }
+}
+
+/**
+ * Esvaziando a pasta de onde estas UIDs acabaram de sair (o "Desfazer" de um mover para a Lixeira, um lote da seleção,
+ * entre duas fatias ou com o "Continuar" à vista): as do escopo não foram apagadas — não entram no "N apagadas para
+ * sempre" (job.away desconta do que sumiu do escopo depois de uma fatia que caiu sem dizer quantas tirou).
+ */
+function noteAway(folder, part, result) {
+  const jobs = new Set([state.emptying, ...emptyRetries.filter((e) => e.node.isConnected).map((e) => e.job)]);
+  const from = result && Array.isArray(result.map) ? result.map.map((pair) => (Array.isArray(pair) ? pair[0] : null)) : part;
+  for (const job of jobs) {
+    if (!job || job.path !== folder) continue;
+    job.away = (job.away || 0) + from.filter((u) => Number.isInteger(u) && u <= job.maxUid).length;
+  }
+}
+
+/**
+ * As fatias do esvaziamento (o motor trabalha ~8 s em cada uma e devolve o que sobrou), até não sobrar nada no escopo do
+ * plano. Trocar de pasta no meio não para: a linha do painel continua "Esvaziando…". O "Continuar" do erro chama de
+ * novo com o mesmo escopo, sem perguntar. O escopo é da caixa do plano (job.box, que o motor confere; job.epoch, que a
+ * tela confere): a conta que muda de servidor, porta ou usuário encerra o esvaziamento sem "Continuar". A contagem
+ * (job.done) soma o que cada fatia tirou — também a que parou no meio (err.deleted). A fatia que caiu sem dizer quantas
+ * tirou (job.unknown; a queda depois do EXPUNGE) é contada na fatia seguinte que responde: o que o escopo perdeu desde
+ * a última conta (job.left, menos as que esta tela tirou da pasta nesse meio: job.away − job.awayAt) e que ela não achou
+ * mais (deleted + remaining = o escopo no começo dela). Só então: o que outro aparelho tira da Lixeira entre duas fatias
+ * que responderam não é "apagado para sempre" (delta-tela-1, revisão W3). Limite: o que ele tira enquanto o aviso de uma
+ * fatia desconhecida espera o "Continuar" entra na conta dela (a tela não tem como separar).
+ */
+async function runEmpty(job) {
+  if (state.emptying) return;
+  const path = job.path;
+  const names = emptyNames(job.kind);
+  if (job.epoch !== state.boxEpoch) {
+    toast(EMPTY_BOX_GONE, { error: true });
+    return;
+  }
+  if (!Number.isInteger(job.left)) job.left = job.expect;
+  if (!Number.isInteger(job.awayAt)) job.awayAt = job.away || 0;
+  state.emptying = job;
+  // A mensagem aberta da pasta fecha (e a seleção da lista sai, a múltipla também); a lista some com tudo do escopo — as
+  // mais antigas também estão nele, então não há página seguinte para buscar
+  if (openPath() === path) clearSelection({ reader: false });
+  if (openPath() === path || state.openFolder === path || (state.conv && state.conv.folder === path)) closeReader();
+  if (openPath() === path) {
+    const list = state.list;
+    list.messages = list.messages.filter((m) => m.uid > job.maxUid);
+    list.nextCursor = null;
+    list.loadingMore = false;
+    if (!list.search) list.total = list.messages.length;
+  }
+  setFolderBusy(path, 'Esvaziando…');
+  renderList();
+  let failure = null;
+  let newer = 0;
+  try {
+    for (let round = 0; ; round++) {
+      const r = await call('emptyFolder', { folder: path, expect: job.expect, maxUid: job.maxUid, uidValidity: job.uidValidity, box: job.box });
+      const deleted = r && Number.isInteger(r.deleted) && r.deleted > 0 ? r.deleted : 0;
+      const remaining = r && Number.isInteger(r.remaining) && r.remaining > 0 ? r.remaining : 0;
+      newer = r && Number.isInteger(r.newer) && r.newer > 0 ? r.newer : 0;
+      // Uma fatia anterior caiu sem dizer quantas tirou: as que sumiram do escopo desde a última conta e que esta fatia
+      // não achou no começo dela foram aquela (menos as que esta tela tirou da pasta no meio)
+      if (job.unknown) job.done += Math.max(0, job.left - ((job.away || 0) - job.awayAt) - (deleted + remaining));
+      job.done = Math.min(job.expect, job.done + deleted);
+      job.left = remaining;
+      job.awayAt = job.away || 0;
+      job.unknown = false;
+      if (emptyingOpen()) renderList();
+      if (!remaining) break;
+      if (job.epoch !== state.boxEpoch) {
+        failure = { code: 'canceled', message: EMPTY_BOX_GONE };
+        break;
+      }
+      if (!deleted || round >= 399) {
+        failure = { code: 'protocol', message: `O servidor não apagou as mensagens ${names.of}. Tente de novo mais tarde.` };
+        break;
+      }
+    }
+  } catch (err) {
+    failure = err || { message: 'erro desconhecido' };
+    // A fatia que parou no meio já tinha tirado estas (o motor diz quantas); sem o número, a fatia seguinte que responder
+    // conta o que ela tirou
+    if (err && Number.isInteger(err.deleted) && err.deleted > 0) {
+      job.done = Math.min(job.expect, job.done + err.deleted);
+      job.left = Math.max(0, job.left - err.deleted);
+    } else job.unknown = true;
+  } finally {
+    state.emptying = null;
+    for (const key of bodyCache.keys()) if (key.startsWith(`${path}\n`)) bodyCache.delete(key);
+    const f = folderByPath(path);
+    if (f && !failure) {
+      f.total = newer;
+      f.unseen = 0;
+    }
+    setFolderBusy(path, null);
+    if (path === openPath()) loadList();
+    else renderListHead();
+    scheduleFolders();
+  }
+  if (!failure) {
+    const stayed = newer === 1 ? ' · 1 que chegou depois ficou' : newer > 1 ? ` · ${newer.toLocaleString('pt-BR')} que chegaram depois ficaram` : '';
+    toast(`${names.done} · ${plural(job.done, 'mensagem apagada', 'mensagens apagadas')} para sempre${stayed}`);
+    return;
+  }
+  // A conta mudou de caixa no meio (o evento 'account' com outra box): o escopo é de outra caixa — sem "Continuar"
+  const boxGone = job.epoch !== state.boxEpoch;
+  const message = boxGone ? EMPTY_BOX_GONE : failure.message || 'erro desconhecido';
+  if (boxGone && job.done > 0) {
+    toast(`Não foi possível terminar de esvaziar ${names.the}: ${message} · ${emptyProgress(job)} já saíram`, { error: true, sticky: true });
+    return;
+  }
+  // O escopo não vale mais (a pasta mudou, chegaram mais do que o plano mostrou, a pasta sumiu): só o aviso
+  if (boxGone || ['canceled', 'invalid', 'not-found', 'unsupported'].includes(failure.code)) {
+    toast(message, { error: true });
+    if (failure.code === 'not-found') reloadFoldersSoon();
+    return;
+  }
+  offerEmptyRetry(job, message);
+}
+
+/**
+ * O aviso do esvaziar que parou, com "Continuar" (o mesmo escopo, sem perguntar). O Continuar leva o job de agora (com o
+ * away de um "Desfazer" feito com o aviso à vista) e confere de novo o que o Esvaziar confere (tela-1, revisão W2): um
+ * lote da seleção mexendo na pasta (apagaria para sempre as que ele está tirando dela), o editor que encaminha uma
+ * mensagem dela, outro esvaziamento em curso e o plano desta pasta sendo pedido de novo. Barrado, avisa (o plano não:
+ * a pergunta dele vem logo) e o mesmo aviso volta com o mesmo "Continuar".
+ */
+function offerEmptyRetry(job, message) {
+  const names = emptyNames(job.kind);
+  const again = {
+    label: 'Continuar',
+    run: () => {
+      if (job.epoch !== state.boxEpoch) {
+        toast(EMPTY_BOX_GONE, { error: true });
+        return;
+      }
+      let blocked = true;
+      if (state.emptying) toast(emptyWait(), { error: true });
+      else if (batchRunning(job.path)) toast(BATCH_WAIT, { error: true });
+      // O Esvaziar desta pasta pedindo o plano de novo ("Verificando…"): ele decide (a pergunta vem com a contagem nova)
+      else if (state.busyFolders.has(job.path)) blocked = true;
+      else if (!forwardingFrom(job.path, job.kind)) blocked = false;
+      if (blocked) offerEmptyRetry(job, message);
+      else runEmpty({ ...job });
+    },
+  };
+  const shown = job.done > 0
+    ? toast(`Não foi possível terminar de esvaziar ${names.the}: ${message} · ${emptyProgress(job)} já saíram`, { error: true, sticky: true, action: again })
+    : toast(`Não foi possível esvaziar ${names.the}: ${message}`, { error: true, action: again });
+  for (let i = emptyRetries.length - 1; i >= 0; i--) if (!emptyRetries[i].node.isConnected || emptyRetries[i].node.classList.contains('leaving')) emptyRetries.splice(i, 1);
+  if (shown && shown.node) emptyRetries.push({ node: shown.node, epoch: job.epoch, job });
+}
+
+/** "Esvaziar" no cabeçalho da Lixeira e do Spam: '-' (não aparece), 'on' ou 'busy' (um esvaziamento em curso). */
+function emptyKey() {
+  const f = currentFolder();
+  const list = state.list;
+  if (!emptiable(f) || list.search) return '-';
+  if (state.emptying && state.emptying.path === f.path) return 'busy';
+  // Sem linhas: carregando vale a contagem do painel (o fim do esvaziamento a deixa certa; sem ela, só depois da página)
+  if (!list.messages.length && (list.loading ? f.total === 0 || (f.total == null && list.total == null) : list.total === 0)) return '-';
+  return state.emptying ? 'busy' : 'on';
+}
+function emptyTool() {
+  const key = emptyKey();
+  if (key === '-') return null;
+  const f = currentFolder();
+  const names = emptyNames(f.special);
+  const busy = key === 'busy';
+  return el('button', {
+    class: 'btn ghost small empty-folder',
+    type: 'button',
+    title: names.label,
+    'aria-label': names.label,
+    'aria-disabled': busy ? 'true' : null,
+    onclick: () => {
+      if (state.emptying) toast(emptyWait(), { error: true });
+      else emptyFolderFlow(f.path);
+    },
+  }, [icon('trash'), el('span', { text: 'Esvaziar' })]);
+}
+
 /** "Mover para…" (botão Mover e tecla V): seletor sem a pasta aberta; "Nova pasta…" cria e já move. */
 async function moveTo(uids, { from = openPath() } = {}) {
   const list = uidList(uids);
@@ -2219,6 +2939,21 @@ const isMailDrag = (event) => !!event.dataTransfer && Array.from(event.dataTrans
 // entre apps, e uma página no navegador poderia montar um arrasto com este tipo)
 let dragToken = null;
 const newDragToken = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+// Arrasto da seleção (1.7): o dataTransfer leva só { token, kind: 'selection' }; as linhas ficam aqui, no instantâneo
+// (selectionSnapshot) tirado no dragstart, e o drop só vale com a mesma marca
+let dragSnap = null;
+/** A pílula do arrasto ("3 conversas", "12 mensagens"): fora da tela, vira a imagem do arrasto e sai logo depois. */
+function dragPill(event, text) {
+  const pill = el('div', { class: 'drag-pill', 'aria-hidden': 'true', text });
+  document.body.append(pill);
+  try {
+    event.dataTransfer.setDragImage(pill, 14, 14);
+  } catch {
+    /* sem imagem própria: a do navegador */
+  }
+  // setTimeout, não requestAnimationFrame: a janela escondida (testes) não pinta quadros e a pílula ficaria
+  setTimeout(() => pill.remove(), 0);
+}
 let dropTarget = null;
 function setDropTarget(node) {
   if (dropTarget === node) return;
@@ -2270,14 +3005,37 @@ function pageRequest(folder, search, cursor, limit) {
   return call('search', params);
 }
 
-/** Carrega a 1ª página (ou a busca). keep = recarga em segundo plano: mantém o que já está na tela e a seleção. */
-async function loadList({ keep = false } = {}) {
+/**
+ * Carrega a 1ª página (ou a busca). keep = recarga em segundo plano: mantém o que já está na tela e a seleção. atLeast =
+ * quantas mensagens novas a recarga deve trazer além das que a lista tem (o Desfazer de um lote); a lista também guarda
+ * um pedido pendente (list.refreshAtLeast, wantRows) que vale até uma recarga com keep terminar.
+ */
+async function loadList({ keep = false, atLeast = 0 } = {}) {
   const folder = openPath();
   if (!folder) return;
+  // Esvaziando esta pasta (1.7): nada de página (traria de volta as que estão saindo); o fim do esvaziamento recarrega
+  if (emptyingOpen()) {
+    state.list.stale = true;
+    renderList();
+    return;
+  }
   const token = ++listToken;
   const list = state.list;
   const search = list.search;
-  const limit = keep ? Math.min(100, Math.max(50, list.messages.length)) : 50;
+  const need = keep ? Math.max(atLeast, list.refreshAtLeast || 0) : 0;
+  const limit = keep ? Math.min(100, Math.max(50, list.messages.length + need)) : 50;
+  // A recarga com keep e linhas na tela (delta-tela-6, revisão W3): o "carregar mais" espera ela terminar (list.refreshing)
+  // e então pede a página seguinte (list.moreWanted) — o resultado dele, que chegasse no meio ou depois, se misturaria
+  // com o dela (o cursor voltava para o de antes e a página vinha de novo; com a recarga que recomeça, as de baixo do
+  // cursor velho emendavam no novo e as do meio ficavam num buraco). O "carregar mais" em curso agora é descartado
+  // (listToken): continua depois dela
+  if (keep && list.messages.length) {
+    if (list.loadingMore && !list.moreWanted) list.moreWanted = true;
+    list.refreshing = token;
+  } else {
+    list.refreshing = 0;
+    list.moreWanted = false;
+  }
   list.loadingMore = false;
   if (!keep) list.moreError = null;
   if (!keep || !list.messages.length) {
@@ -2292,15 +3050,62 @@ async function loadList({ keep = false } = {}) {
   // Até onde a lista já tinha ido (páginas seguintes): a recarga refaz só a 1ª página
   const prevCursor = list.nextCursor;
   const prevEnded = !prevCursor && !list.cursorLost && list.messages.length > 0;
+  // Até onde a lista já cobria por cima: a maior UID que ela mostrava, o começo de cada página seguinte e o cursor (UIDs
+  // que existiam; com as do topo recusadas pelo servidor, a maior mostrada fica abaixo delas). A recarga com keep tem de
+  // encostar nisso
+  const oldTop = Math.max(
+    list.messages.reduce((top, m) => Math.max(top, m.uid), 0),
+    list.pages.reduce((top, p) => Math.max(top, p.from || 0), 0),
+    (parseCursor(prevCursor) || { uid: 0 }).uid,
+  );
+  let dropped = false;
   try {
     const page = await pageRequest(folder, search, null, limit);
     if (token !== listToken) return;
     const fresh = Array.isArray(page && page.messages) ? page.messages.filter((m) => m && Number.isInteger(m.uid)) : [];
-    const next = parseCursor(page.nextCursor);
+    let next = parseCursor(page.nextCursor);
     const prev = parseCursor(prevCursor);
     const validity = typeof page.uidValidity === 'string' ? page.uidValidity : next ? next.v : null;
-    const sameFolder = !validity || ((!list.uidValidity || list.uidValidity === validity) && (!prev || prev.v === validity));
-    if (keep && next && sameFolder && (list.messages.length || prev)) {
+    // Outra caixa (1.7: a conta trocou de servidor, porta ou usuário) é outra pasta, mesmo com a mesma UIDVALIDITY
+    const box = boxText(page.box);
+    // Página de uma caixa que a conta deixou (o pedido saiu antes de o motor trocar de servidor): não entra. A lista fica
+    // em esqueleto; a volta ao 'online' da caixa nova (setConn) pede de novo
+    if (box && state.retiredBoxes.has(box) && box !== boxText(state.info && state.info.box)) {
+      dropped = true;
+      return;
+    }
+    const sameBox = !box || !list.box || list.box === box;
+    const sameFolder = sameBox && (!validity || ((!list.uidValidity || list.uidValidity === validity) && (!prev || prev.v === validity)));
+    // sel-1 (revisão W2): mais mensagens novas do que cabem numa página acima da maior UID de antes (o Desfazer de um
+    // lote de 150, muitas chegando de uma vez): a 1ª página não encosta no que a lista tinha, e as do meio ficariam fora
+    // dela para sempre (o cursor continua o antigo). Pede as seguintes, 100 por vez e no máximo ceil(need/100)+1, até
+    // encostar; não encostou (limite, erro, a pasta mudou no meio) = como a recarga sem keep, que continua do que veio.
+    let last = page;
+    let extraSkipped = 0;
+    let gap = false;
+    if (keep && next && sameFolder && (list.messages.length || prev) && oldTop > 0 && next.uid > oldTop) {
+      const have = new Set(fresh.map((m) => m.uid));
+      for (let left = Math.ceil(need / 100) + 1; next && next.uid > oldTop && left > 0; left--) {
+        let more;
+        try {
+          more = await pageRequest(folder, search, last.nextCursor, 100);
+        } catch {
+          break;
+        }
+        if (token !== listToken) return;
+        if (!more || (validity && typeof more.uidValidity === 'string' && more.uidValidity !== validity) || (box && boxText(more.box) && boxText(more.box) !== box)) break;
+        for (const m of Array.isArray(more.messages) ? more.messages : []) {
+          if (!m || !Number.isInteger(m.uid) || have.has(m.uid)) continue;
+          have.add(m.uid);
+          fresh.push(m);
+        }
+        extraSkipped += skippedOf(more);
+        last = more;
+        next = parseCursor(more.nextCursor);
+      }
+      gap = !!next && next.uid > oldTop;
+    }
+    if (keep && next && sameFolder && !gap && (list.messages.length || prev)) {
       // A página nova cobre as UIDs a partir de next.uid; as já carregadas abaixo disso (páginas seguintes) continuam
       // valendo embaixo dela, e a lista continua de onde já tinha chegado (sem refazer páginas, nem as vazias)
       const have = new Set(fresh.map((m) => m.uid));
@@ -2313,27 +3118,41 @@ async function loadList({ keep = false } = {}) {
         // Só as páginas inteiras abaixo da nova: as recusadas das outras já entram no skipped da página nova
         list.pages = list.pages.filter((p) => p.from <= next.uid);
       } else {
-        list.nextCursor = page.nextCursor;
+        list.nextCursor = last.nextCursor;
         list.pages = [];
         list.moreError = null;
         list.cursorLost = false;
         list.emptyPages = !list.messages.length ? 1 : 0;
       }
     } else {
+      // UIDVALIDITY nova ou outra caixa (1.7): a mesma UID pode ser outra mensagem — a seleção não vale mais, e a
+      // mensagem aberta desta pasta (ou a conversa dela; de outra caixa, qualquer uma) fecha: o leitor agiria nela
+      if (!sameFolder && list === state.list) {
+        clearSelection();
+        if (!sameBox || state.openFolder === folder || (state.conv && state.conv.folder === folder)) closeReader();
+        for (const key of [...bodyCache.keys()]) if (!sameBox || key.startsWith(`${folder}\n`)) bodyCache.delete(key);
+      }
       list.messages = fresh;
-      list.nextCursor = page.nextCursor || null;
+      list.nextCursor = last.nextCursor || null;
       list.pages = [];
       list.moreError = null;
-      list.cursorLost = !!page.cursorLost;
+      list.cursorLost = !!last.cursorLost;
       list.emptyPages = !list.messages.length && list.nextCursor ? 1 : 0;
     }
-    if (validity) list.uidValidity = validity;
-    list.skippedHead = skippedOf(page);
+    if (keep) list.refreshAtLeast = 0;
+    if (validity || !sameBox) list.uidValidity = validity;
+    if (box) list.box = box;
+    list.skippedHead = skippedOf(page) + extraSkipped;
     list.total = typeof page.total === 'number' ? page.total : null;
     list.unseen = typeof page.unseen === 'number' ? page.unseen : null;
     list.canTag = typeof page.canTag === 'boolean' ? page.canTag : null;
     list.tagKeywords = Array.isArray(page.tagKeywords) ? page.tagKeywords.filter((k) => typeof k === 'string').slice(0, 50) : null;
     list.error = null;
+    // A contagem do painel acompanha a página (1.7: o "Esvaziar…" do menu da pasta decide por ela)
+    if (!search && typeof page.total === 'number') {
+      const f = folderByPath(folder);
+      if (f) f.total = page.total;
+    }
     if (!search && typeof page.unseen === 'number') {
       const f = folderByPath(folder);
       if (f) f.unseen = page.unseen;
@@ -2345,9 +3164,14 @@ async function loadList({ keep = false } = {}) {
     if (err.code === 'not-found' && folderGone(folder)) return;
     if (!keep || !list.messages.length) list.error = err;
   } finally {
-    if (token === listToken) {
+    if (token === listToken && list.refreshing === token) list.refreshing = 0;
+    if (token === listToken && !dropped) {
       list.loading = false;
+      // O "carregar mais" pedido durante a recarga (rolar até o fim, o botão): agora, do cursor que ela deixou
+      const wanted = list.moreWanted;
+      list.moreWanted = false;
       renderList();
+      if (wanted) loadMore({ force: wanted === 'force' });
       fillViewport();
       if (list.stale) {
         list.stale = false;
@@ -2356,7 +3180,20 @@ async function loadList({ keep = false } = {}) {
     }
   }
 }
-const scheduleListRefresh = debounce(() => loadList({ keep: true }), 400);
+/** A próxima recarga com keep desta lista tem de trazer pelo menos n mensagens novas (as que o Desfazer devolveu). */
+function wantRows(n) {
+  const list = state.list;
+  if (Number.isInteger(n) && n > 0) list.refreshAtLeast = Math.max(list.refreshAtLeast || 0, n);
+}
+// Com um lote da seleção (1.7) em curso nesta pasta, a recarga espera o fim dele (o motor avisa a cada pedaço e a lista
+// piscaria as que ainda não saíram): o lote recarrega uma vez no fim
+const scheduleListRefresh = debounce(() => {
+  if (batchRunning(openPath())) {
+    state.list.sel.reloadAfterBatch = true;
+    return;
+  }
+  loadList({ keep: true });
+}, 400);
 
 /**
  * Próxima página (rolagem infinita). Página que não trouxe nada (o servidor recusou entregar todas) conta em
@@ -2367,8 +3204,15 @@ const scheduleListRefresh = debounce(() => loadList({ keep: true }), 400);
 async function loadMore({ force = false } = {}) {
   const list = state.list;
   const folder = openPath();
-  if (!folder || !list.nextCursor || list.loadingMore || list.loading) return;
+  if (!folder || !list.nextCursor || list.loadingMore || list.loading || emptyingOpen()) return;
   if (!force && (list.moreError || list.emptyPages >= AUTO_EMPTY_PAGES)) return;
+  // A recarga com keep em curso (delta-tela-6): fica pedido para o fim dela (o rodapé já diz "Carregando mais…")
+  if (list.refreshing) {
+    const was = list.moreWanted;
+    list.moreWanted = force ? 'force' : was || true;
+    if (!was) renderListFoot();
+    return;
+  }
   if (force) list.emptyPages = 0;
   const token = listToken;
   const cursor = list.nextCursor;
@@ -2405,7 +3249,7 @@ async function loadMore({ force = false } = {}) {
 function fillViewport() {
   const box = $('#list');
   const list = state.list;
-  if (!list.nextCursor || list.loadingMore || list.loading || list.moreError || list.emptyPages >= AUTO_EMPTY_PAGES) return;
+  if (!list.nextCursor || list.loadingMore || list.loading || list.refreshing || list.moreError || list.emptyPages >= AUTO_EMPTY_PAGES || emptyingOpen()) return;
   if (box.scrollHeight <= box.clientHeight + 120) loadMore();
 }
 
@@ -2416,6 +3260,7 @@ function fillViewport() {
  */
 function listHeadParts() {
   if (inScheduled()) return scheduledHeadParts();
+  if (selecting()) return selectionHeadParts();
   const list = state.list;
   const name = openName();
   if (list.search) {
@@ -2461,13 +3306,17 @@ function listHeadParts() {
     };
   }
   const sub = [];
-  if (typeof list.total === 'number') sub.push(plural(list.total, 'mensagem', 'mensagens'));
-  if (typeof list.unseen === 'number' && list.unseen > 0) sub.push(plural(list.unseen, 'não lida', 'não lidas'));
+  if (emptyingOpen()) sub.push(`Esvaziando… ${emptyProgress(state.emptying)}`);
+  else {
+    if (typeof list.total === 'number') sub.push(plural(list.total, 'mensagem', 'mensagens'));
+    if (typeof list.unseen === 'number' && list.unseen > 0) sub.push(plural(list.unseen, 'não lida', 'não lidas'));
+  }
   return {
     title: name,
     sub: sub.join(' · '),
-    toolsKey: `folder|${groupKey()}`,
+    toolsKey: `folder|${groupKey()}|${emptyKey()}`,
     tools: () => [
+      emptyTool(),
       groupTool(),
       el('button', {
         class: 'icon-btn small refresh',
@@ -2479,7 +3328,7 @@ function listHeadParts() {
           scheduleFolders();
         },
       }, [icon('refresh')]),
-    ],
+    ].filter(Boolean),
     update: (tools) => {
       const button = $('.refresh', tools);
       if (button) button.classList.toggle('spinning', !!list.loading);
@@ -2519,7 +3368,14 @@ function renderListHead() {
   }
   if (parts.toolsKey !== listHead.toolsKey) {
     listHead.toolsKey = parts.toolsKey;
+    // O botão com o foco (o Esvaziar que passa a ocupado, o agrupar…) volta a ter o foco no novo com o mesmo rótulo
+    const active = document.activeElement;
+    const label = active && listHead.tools.contains(active) ? active.getAttribute('aria-label') : null;
+    const wasEmpty = !!(label && (active.classList.contains('empty-folder') || active.classList.contains('sel-all') || active.classList.contains('sel-clear') || active.classList.contains('sel-tool')));
     listHead.tools.replaceChildren(...(parts.tools ? parts.tools() : []));
+    const same = label ? Array.from(listHead.tools.querySelectorAll('button')).find((b) => b.getAttribute('aria-label') === label) : null;
+    if (same) same.focus();
+    else if (wasEmpty) $('#list').focus(); // a pasta ficou vazia e o Esvaziar saiu: o foco vai para a lista
   }
   if (parts.update) parts.update(listHead.tools);
 }
@@ -2659,9 +3515,14 @@ function initialUid(uids) {
 }
 const rowUids = new WeakMap(); // linha → uids do RowModel dela (seleção e "mostrar a linha")
 
+/** Id da linha para o aria-activedescendant (a chave não muda numa linha: a conversa que ganha resposta é outra linha). */
+const rowDomId = (key) => (/^u:\d+$/.test(key) ? `msg-u-${key.slice(2)}` : null);
+
 function createRow(model) {
-  return el('div', { class: 'msg', role: 'option', 'data-key': model.key, 'aria-selected': 'false', draggable: 'true' }, [
+  // A caixa da seleção (1.7) fica por cima do avatar, fora dele (o avatar troca de texto), e só aparece no modo
+  return el('div', { class: 'msg', role: 'option', id: rowDomId(model.key), 'data-key': model.key, 'aria-selected': 'false', draggable: 'true' }, [
     el('span', { class: 'msg-av', 'aria-hidden': 'true' }),
+    el('span', { class: 'msg-check', 'aria-hidden': 'true' }, [icon('check')]),
     el('div', { class: 'msg-main' }, [
       el('div', { class: 'msg-top' }, [el('span', { class: 'msg-from' }), el('span', { class: 'msg-count', hidden: true }), el('span', { class: 'msg-date' })]),
       el('div', { class: 'msg-bottom' }, [el('span', { class: 'msg-subject' }), el('span', { class: 'msg-tags', hidden: true }), el('span', { class: 'msg-status', hidden: true }), el('span', { class: 'msg-flags' })]),
@@ -2709,8 +3570,11 @@ function updateRow(row, model) {
     if (model.flagged) flags.append(icon('starFill', 'star'));
     row.setAttribute('aria-label', model.label);
   }
-  const selected = model.uids.includes(state.selectedUid);
+  // Escolhida (fora do modo) ou marcada (no modo de seleção, onde a escolhida é só o cursor)
+  const on = selecting();
+  const selected = on ? isPicked(model.uids) : model.uids.includes(state.selectedUid);
   row.classList.toggle('selected', selected);
+  row.classList.toggle('cursor', on && model.uids.includes(state.selectedUid));
   row.setAttribute('aria-selected', selected ? 'true' : 'false');
 }
 
@@ -2737,16 +3601,42 @@ function listErrorTitle(err, search) {
 const searchWhat = (search) => (search.query ? ['com “', el('bdi', { text: search.query }), '”'] : ['com esses filtros']);
 
 function renderList() {
+  // Seleção múltipla (1.7) só nas pastas: Agendados é uma lista de escolha única
+  $('#list').setAttribute('aria-multiselectable', inScheduled() ? 'false' : 'true');
   renderListHead();
   if (inScheduled()) {
+    $('#list').classList.remove('selecting');
     renderScheduledList();
+    syncActiveDescendant();
     return;
   }
   const box = $('#list');
   const list = state.list;
   const scroll = box.scrollTop;
+  // Esvaziando esta pasta (1.7): só o progresso (as linhas que sobram no escopo estão saindo do servidor)
+  if (emptyingOpen()) {
+    const job = state.emptying;
+    rows.clear();
+    box.scrollTop = 0;
+    box.setAttribute('aria-busy', 'true');
+    const card = listState('busy', `Esvaziando ${emptyNames(job.kind).the}…`, `${emptyProgress(job)} apagadas`, el('span', { class: 'spinner small', 'aria-hidden': 'true' }));
+    card.setAttribute('role', 'status');
+    card.setAttribute('aria-live', 'polite');
+    const old = box.firstElementChild;
+    if (old && old.classList.contains('list-state') && old.classList.contains('busy') && box.childElementCount === 1) {
+      // o mesmo nó: o leitor de tela anuncia só o número que mudou
+      old.replaceChildren(...card.childNodes);
+    } else box.replaceChildren(card);
+    syncActiveDescendant();
+    return;
+  }
   box.setAttribute('aria-busy', list.loading ? 'true' : 'false');
+  // As que voltaram de um lote (falha no meio, Desfazer) voltam marcadas (1.7); o que saiu da lista sai da seleção (antes
+  // das linhas: elas mostram a seleção já acertada)
+  if (list.sel.reselect) applyReselect();
+  if (list.sel.uids.size) normalizeSelection();
   if (!list.messages.length) {
+    box.removeAttribute('aria-activedescendant');
     rows.clear();
     box.scrollTop = 0;
     if (list.loading) box.replaceChildren(...Array.from({ length: 9 }, () => el('div', { class: 'msg skeleton' }, [el('span', { class: 'sk sk-av' }), el('div', { class: 'msg-main' }, [el('span', { class: 'sk sk-line w60' }), el('span', { class: 'sk sk-line w90' })])])));
@@ -2814,6 +3704,8 @@ function renderList() {
   nodes.push(listFoot());
   reconcile(box, nodes);
   box.scrollTop = scroll;
+  syncActiveDescendant();
+  if (selecting()) refreshSelectionPanel(); // lida, estrela, mais uma página: o resumo acompanha
   if (state.conv) syncConvWithList();
 }
 
@@ -2822,7 +3714,7 @@ const skippedText = (n) => `${plural(n, 'mensagem', 'mensagens')} que o servidor
 
 function listFoot() {
   const list = state.list;
-  if (list.loadingMore) return el('div', { class: 'list-foot' }, [el('span', { class: 'spinner small' }), el('span', { text: 'Carregando mais…' })]);
+  if (list.loadingMore || list.moreWanted) return el('div', { class: 'list-foot' }, [el('span', { class: 'spinner small' }), el('span', { text: 'Carregando mais…' })]);
   if (list.moreError) return el('div', { class: 'list-foot' }, [el('span', { text: list.moreError.message }), el('button', { class: 'link-btn', type: 'button', text: 'Tentar de novo', onclick: () => loadMore({ force: true }) })]);
   const skipped = skippedTotal();
   // Mensagens que o servidor se recusou a entregar (danificadas lá): não aparecem, mas a lista diz quantas
@@ -2842,11 +3734,17 @@ function renderListFoot() {
 }
 
 function markSelection() {
+  const sched = inScheduled();
+  const on = selecting();
   for (const row of rows.values()) {
-    const selected = inScheduled() ? !!row.dataset.job && row.dataset.job === state.sched.selected : (rowUids.get(row) || []).includes(state.selectedUid);
+    const uids = rowUids.get(row) || [];
+    // Fora do modo, a escolhida; no modo de seleção (1.7), as marcadas (e o cursor à parte)
+    const selected = sched ? !!row.dataset.job && row.dataset.job === state.sched.selected : on ? isPicked(uids) : uids.includes(state.selectedUid);
     row.classList.toggle('selected', selected);
+    row.classList.toggle('cursor', on && uids.includes(state.selectedUid));
     row.setAttribute('aria-selected', selected ? 'true' : 'false');
   }
+  syncActiveDescendant();
 }
 
 const rowOf = (uid) => {
@@ -2859,12 +3757,17 @@ function revealRow(uid) {
 }
 
 const scheduleOpen = debounce((uid) => {
-  if (uid === state.selectedUid && uid !== state.openUid) openMessage(uid);
+  if (uid === state.selectedUid && uid !== state.openUid && !selecting()) openMessage(uid);
 }, 160);
 
 function moveSelection(delta) {
   if (inScheduled()) {
     schedMove(delta);
+    return;
+  }
+  // Com a seleção múltipla (1.7), só o cursor anda: nada abre
+  if (selecting()) {
+    moveCursor(delta);
     return;
   }
   const models = listRowModels().filter((r) => r.uids.length);
@@ -2878,6 +3781,1060 @@ function moveSelection(delta) {
   revealRow(uid);
   scheduleOpen(uid);
   if (next >= models.length - 5) loadMore();
+}
+
+// ---------- seleção múltipla (1.7) ----------
+// state.list.sel = { uids (as UIDs das linhas marcadas), base (o que estava marcado antes da faixa do Shift atual),
+// anchor (a UID onde a faixa começa), reselect e reloadAfterBatch (dos lotes) }. O modo existe com ≥ 1 linha marcada;
+// fora dele, tudo é a 1.6.0. No modo, state.selectedUid é só o cursor (onde o teclado está) e os gestos nunca abrem
+// nada (nem marcam como lida). Uma linha está marcada se tem qualquer UID marcada: a chave da conversa muda quando chega
+// uma resposta, as UIDs dela não. O leitor mostra o painel "N selecionadas"; ações em lote ainda não (etapa seguinte).
+
+const selecting = () => state.list.sel.uids.size > 0 && !inScheduled() && !!currentFolder();
+const isPicked = (uids) => {
+  const set = state.list.sel.uids;
+  return set.size > 0 && uids.some((u) => set.has(u));
+};
+/** O modificador que marca: ⌘ no Mac, Ctrl no Windows/Linux (no Mac o Ctrl-clique é o botão direito). */
+const toggleMod = (event) => (isMac() ? event.metaKey : event.ctrlKey);
+
+/** As UIDs de cada linha, na ordem da tela (a mais nova primeiro, como no RowModel); refeitas só com as conversas. */
+function rowLists() {
+  const list = state.list;
+  const convs = listConversations();
+  if (list.rowLists && list.rowListsOf === convs) return list.rowLists;
+  list.rowLists = convs.map((c) => (c.members.length > 1 ? c.members.map((m) => m.uid).sort((a, b) => b - a) : [c.members[0].uid]));
+  list.rowListsOf = convs;
+  return list.rowLists;
+}
+const rowListOf = (uid) => (uid ? rowLists().find((l) => l.includes(uid)) || null : null);
+/**
+ * UID → resumo da lista (refeito quando a lista troca de mensagens). O "carregar mais" acrescenta no mesmo array
+ * (push): o comprimento entra na chave, como no listConversations (sem isso as das páginas seguintes ficavam fora do
+ * mapa e o painel, U, S e o menu da seleção decidiam errado — sel-2, revisão W2).
+ */
+function messageMap() {
+  const list = state.list;
+  if (list.byUidOf !== list.messages || list.byUidLen !== list.messages.length) {
+    list.byUid = new Map(list.messages.map((m) => [m.uid, m]));
+    list.byUidOf = list.messages;
+    list.byUidLen = list.messages.length;
+  }
+  return list.byUid;
+}
+
+/** Linhas e mensagens marcadas (das carregadas), não lidas, com estrela e se são todas as linhas carregadas. */
+function selStats() {
+  const set = state.list.sel.uids;
+  const byUid = messageMap();
+  const st = { rows: 0, multi: 0, messages: 0, unseen: 0, flagged: 0, total: 0, all: false };
+  for (const uids of rowLists()) {
+    st.total++;
+    if (!uids.some((u) => set.has(u))) continue;
+    st.rows++;
+    if (uids.length > 1) st.multi++;
+    for (const u of uids) {
+      const m = byUid.get(u);
+      st.messages++;
+      if (m && !m.seen) st.unseen++;
+      if (m && m.flagged) st.flagged++;
+    }
+  }
+  st.all = st.rows > 0 && st.rows === st.total;
+  return st;
+}
+/** "3 conversas selecionadas" (agrupando) ou "12 mensagens selecionadas". */
+const selTitle = (st) => `${groupingHere() ? plural(st.rows, 'conversa', 'conversas') : plural(st.rows, 'mensagem', 'mensagens')} ${st.rows === 1 ? 'selecionada' : 'selecionadas'}`;
+const selCount = (n) => `${n.toLocaleString('pt-BR')} ${n === 1 ? 'selecionada' : 'selecionadas'}`;
+
+// O leitor de tela ouve a seleção (#sel-status, role=status) 300 ms depois do último gesto; nada vai para os avisos
+const announceSel = debounce((text) => {
+  const box = $('#sel-status');
+  if (!box) return;
+  box.textContent = '';
+  box.textContent = text;
+}, 300);
+
+/**
+ * Mostra a seleção: linhas, cabeçalho e leitor. Entrar no modo fecha a mensagem aberta (o leitor vira o painel e o que
+ * estava para abrir não abre); sair deixa o leitor em "Nenhuma mensagem aberta" (reader: false = quem chama refaz).
+ */
+function showSelection(prevOn, { announce = null, reader = true } = {}) {
+  const on = selecting();
+  $('#list').classList.toggle('selecting', on);
+  if (on && !prevOn) closeReader({ keepSelection: true });
+  else {
+    markSelection();
+    if (on) refreshSelectionPanel();
+    else if (prevOn && reader) renderReader();
+  }
+  renderListHead();
+  if (announce) announceSel(announce);
+}
+
+/** Os gestos valem aqui? Numa pasta, fora de Agendados; com esta pasta esvaziando, não (e avisa). */
+function canSelect() {
+  if (inScheduled() || !currentFolder()) return false;
+  if (emptyingOpen()) {
+    toast(emptyWait(), { error: true });
+    return false;
+  }
+  return true;
+}
+
+/** As UIDs das linhas da de `from` até a de `to`, inclusive, na ordem da tela (sem a de `from`, só a de `to`). */
+function rangeUids(lists, from, to) {
+  const b = lists.findIndex((l) => l.includes(to));
+  if (b < 0) return [];
+  let a = lists.findIndex((l) => l.includes(from));
+  if (a < 0) a = b;
+  const out = [];
+  for (let i = Math.min(a, b); i <= Math.max(a, b); i++) out.push(...lists[i]);
+  return out;
+}
+
+/**
+ * ⌘/Ctrl-clique, a caixa da linha no modo, x e Espaço: marca ou desmarca a linha (uids = as dela). Fora do modo,
+ * withChosen entra com a linha escolhida junto (⌘-clique). A âncora e o cursor vão para ela; a base é o que ficou.
+ */
+function toggleRow(uids, { withChosen = false, checked = false } = {}) {
+  if (!uids || !uids.length || (!checked && !canSelect())) return;
+  const s = state.list.sel;
+  const prevOn = selecting();
+  const next = new Set(s.uids);
+  if (prevOn && isPicked(uids)) for (const u of uids) next.delete(u);
+  else {
+    const chosen = !prevOn && withChosen ? rowListOf(state.selectedUid) : null;
+    if (chosen) for (const u of chosen) next.add(u);
+    for (const u of uids) next.add(u);
+  }
+  s.uids = next;
+  s.base = new Set(next);
+  s.anchor = next.size ? uids[0] : null;
+  state.selectedUid = initialUid(uids);
+  state.selEpoch++;
+  showSelection(prevOn, { announce: next.size ? selCount(selStats().rows) : 'Seleção limpa' });
+}
+
+/**
+ * Shift-clique (e Shift+↑/↓): estende até a linha de `target` sem desfazer o que já estava marcado (base ∪ faixa a partir
+ * da âncora). Fora do modo, a faixa começa na linha escolhida (sem ela, só a de `target`). O cursor vai para lá.
+ */
+function extendTo(target, { checked = false } = {}) {
+  const lists = rowLists();
+  const to = lists.find((l) => l.includes(target));
+  if (!to || (!checked && !canSelect())) return;
+  const s = state.list.sel;
+  const prevOn = selecting();
+  let next;
+  if (prevOn) {
+    if (s.anchor == null || !lists.some((l) => l.includes(s.anchor))) s.anchor = rowListOf(state.selectedUid) ? state.selectedUid : target;
+    next = new Set([...s.base, ...rangeUids(lists, s.anchor, target)]);
+  } else {
+    s.anchor = rowListOf(state.selectedUid) ? state.selectedUid : target;
+    s.base = new Set();
+    next = new Set(rangeUids(lists, s.anchor, target));
+  }
+  s.uids = next;
+  state.selectedUid = initialUid(to);
+  state.selEpoch++;
+  showSelection(prevOn, { announce: selCount(selStats().rows) });
+}
+
+/** Shift+↑/↓, Shift+J/K: estende para a linha vizinha do cursor (sem linha escolhida, a 1ª). */
+function extendBy(delta) {
+  if (!canSelect()) return;
+  const lists = rowLists();
+  if (!lists.length) return;
+  const at = lists.findIndex((l) => l.includes(state.selectedUid));
+  const next = at < 0 ? 0 : Math.max(0, Math.min(lists.length - 1, at + delta));
+  extendTo(lists[next][0], { checked: true });
+  revealRow(state.selectedUid);
+  if (next >= lists.length - 5) loadMore();
+}
+
+/** ↑/↓/j/k no modo: só o cursor anda (sem abrir); perto do fim, a próxima página, como na lista. */
+function moveCursor(delta) {
+  const lists = rowLists();
+  if (!lists.length) return;
+  const at = lists.findIndex((l) => l.includes(state.selectedUid));
+  const next = at < 0 ? 0 : Math.max(0, Math.min(lists.length - 1, at + delta));
+  if (next === at) return;
+  state.selectedUid = initialUid(lists[next]);
+  markSelection();
+  revealRow(state.selectedUid);
+  if (next >= lists.length - 5) loadMore();
+}
+
+/** x e Espaço: a linha do cursor (fora do modo, x entra com ela; sem linha escolhida, nada). */
+function toggleCursor() {
+  if (!canSelect()) return;
+  const uids = rowListOf(state.selectedUid);
+  if (uids) toggleRow(uids, { checked: true });
+}
+
+/** ⌘A / Ctrl+A e a caixa do cabeçalho: todas as linhas carregadas (as de mais páginas, só depois de carregadas). */
+function selectAllLoaded() {
+  if (!canSelect()) return;
+  const lists = rowLists();
+  if (!lists.length) return;
+  const s = state.list.sel;
+  const prevOn = selecting();
+  const all = lists.flat();
+  if (prevOn && all.every((u) => s.uids.has(u))) return; // já estavam todas: nada muda
+  s.uids = new Set(all);
+  s.base = new Set(all);
+  if (!rowListOf(state.selectedUid)) state.selectedUid = initialUid(lists[0]);
+  if (s.anchor == null || !s.uids.has(s.anchor)) s.anchor = state.selectedUid;
+  state.selEpoch++;
+  showSelection(prevOn, { announce: lists.length === 1 ? selCount(1) : `Todas as ${lists.length.toLocaleString('pt-BR')} carregadas selecionadas` });
+}
+
+/** Esc, "Limpar seleção", abrir uma mensagem, agrupar, UIDVALIDITY nova, esvaziar: sai do modo (o cursor fica). */
+function clearSelection({ announce = true, reader = true } = {}) {
+  const s = state.list.sel;
+  if (!s.uids.size) return false;
+  const prevOn = selecting();
+  s.uids = new Set();
+  s.base = new Set();
+  s.anchor = null;
+  s.reselect = null;
+  state.selEpoch++;
+  showSelection(prevOn, { announce: announce ? 'Seleção limpa' : null, reader });
+  return true;
+}
+
+/** A lista nova (pasta, busca, filtro, Agendados) leva a seleção da antiga: o leitor e o leitor de tela sabem. */
+function replaceList(next) {
+  const had = state.list.sel.uids.size > 0;
+  state.list = next;
+  if (!had) return;
+  $('#list').classList.remove('selecting');
+  renderReader();
+  announceSel('Seleção limpa');
+}
+
+/**
+ * Depois de a lista mudar (recarga, carregar mais, mover): sai da seleção o que não está mais carregado (movida em outro
+ * aparelho, apagada), a linha marcada fica com todas as UIDs dela (a resposta que entrou na conversa marcada vai junto,
+ * como na 1.6.0) e a âncora que sumiu vira o cursor. Vazia, sai do modo sem abrir nada.
+ */
+function normalizeSelection() {
+  const s = state.list.sel;
+  if (!s.uids.size || inScheduled()) return;
+  const lists = rowLists();
+  const loaded = new Set();
+  const next = new Set();
+  const base = new Set();
+  for (const l of lists) {
+    for (const u of l) loaded.add(u);
+    if (l.some((u) => s.uids.has(u))) for (const u of l) next.add(u);
+    if (l.some((u) => s.base.has(u))) for (const u of l) base.add(u);
+  }
+  let lost = 0;
+  for (const u of s.uids) if (!loaded.has(u)) lost++;
+  if (!lost && next.size === s.uids.size) return;
+  const prevOn = selecting();
+  s.uids = next;
+  s.base = base;
+  if (s.anchor != null && !loaded.has(s.anchor)) s.anchor = loaded.has(state.selectedUid) ? state.selectedUid : null;
+  if (!next.size) s.anchor = null;
+  const text = !next.size ? 'Seleção limpa' : lost ? `${lost.toLocaleString('pt-BR')} ${lost === 1 ? 'saiu' : 'saíram'} da seleção` : null;
+  showSelection(prevOn, { announce: text });
+}
+
+/** O cursor para o leitor de tela (aria-activedescendant da lista): a linha dele, nos dois modos; some com ela. */
+function syncActiveDescendant() {
+  const list = $('#list');
+  const row = inScheduled() ? null : rowOf(state.selectedUid);
+  if (row && row.id && list.contains(row)) list.setAttribute('aria-activedescendant', row.id);
+  else list.removeAttribute('aria-activedescendant');
+}
+
+/** Clique com Shift, ⌘/Ctrl ou na caixa (no modo) numa linha: o gesto da seleção. → true se era um gesto (nada abre). */
+function selectionClick(row, event) {
+  const box = selecting() && !!(event.target.closest && event.target.closest('.msg-check, .msg-av'));
+  if (!event.shiftKey && !toggleMod(event) && !box) return false;
+  const uids = rowUids.get(row) || [];
+  if (!uids.length) return true;
+  if (event.shiftKey) extendTo(uids[0]);
+  else toggleRow(uids, { withChosen: true });
+  return true;
+}
+
+// ---------- painel da seleção (leitor) ----------
+
+let selPanel = null; // { node, key, title, summary, notes, keys, tools }: montado uma vez por pasta/agrupar e atualizado no lugar
+
+/**
+ * A barra do painel (1.7): Limpar seleção · Arquivar, Mover, Spam/Não é spam, Apagar/Apagar de vez · Lidas, Não lidas,
+ * Estrela, Etiquetas. As variantes da pasta (Spam, Lixeira, Arquivo) entram na montagem (a chave do painel tem a pasta);
+ * o que muda com a seleção (desligado, estrela) fica no refreshSelectionPanel.
+ */
+function selToolbar() {
+  const sp = special();
+  const inJunk = sp === 'junk';
+  const inTrash = sp === 'trash';
+  const archived = sp === 'archive' || sp === 'all';
+  const archive = toolButton('sel-archive', 'archive', 'Arquivar', { key: 'E' });
+  archive.disabled = archived;
+  if (archived) archive.title = 'Já está no arquivo';
+  const flag = toolButton('sel-flag', 'star', 'Estrela', { title: 'Marcar com estrela' });
+  flag.setAttribute('aria-pressed', 'false');
+  const tags = toolButton('sel-tags', 'tag', 'Etiquetas', { key: 'L' });
+  tags.setAttribute('aria-haspopup', 'menu');
+  return el('div', { id: 'reader-actions', class: 'toolbar', role: 'toolbar', 'aria-label': 'Ações das selecionadas' }, [
+    el('button', { class: 'tool', type: 'button', 'data-action': 'sel-clear', title: 'Limpar seleção (Esc)', 'aria-label': 'Limpar seleção' }, [icon('close'), el('span', { class: 'lbl', text: 'Limpar seleção' })]),
+    el('div', { class: 'tool-group' }, [
+      archive,
+      toolButton('sel-move', 'move', 'Mover', { key: 'V' }),
+      toolButton('sel-junk', inJunk ? 'inbox' : 'junk', inJunk ? 'Não é spam' : 'Spam'),
+      inTrash ? toolButton('sel-delete', 'trash', 'Apagar de vez', { danger: true }) : toolButton('sel-delete', 'trash', 'Apagar'),
+    ]),
+    el('div', { class: 'tool-group' }, [
+      toolButton('sel-read', 'mailOpen', 'Lidas', { title: 'Marcar como lidas' }),
+      toolButton('sel-unread', 'mail', 'Não lidas', { title: 'Marcar como não lidas' }),
+      flag,
+      tags,
+    ]),
+  ]);
+}
+
+function renderSelectionReader(box) {
+  const key = `${openPath()}|${groupKey()}|${state.list.canTag}`;
+  if (!selPanel || selPanel.key !== key || !box.contains(selPanel.node)) {
+    const title = el('h2', { id: 'sel-title' });
+    const summary = el('p', { class: 'sel-line' });
+    const notes = el('div', { class: 'sel-notes' });
+    const keys = el('p', { class: 'keys' });
+    const tools = selToolbar();
+    const node = el('div', { class: 'sel-panel' }, [
+      tools,
+      el('div', { class: 'sel-summary', role: 'group', 'aria-labelledby': 'sel-title' }, [icon('all', 'state-ico'), title, summary, notes, keys]),
+    ]);
+    selPanel = { key, node, title, summary, notes, keys, tools, notesSig: null };
+    box.replaceChildren(node);
+  }
+  refreshSelectionPanel();
+}
+
+/** As linhas marcadas: todas com estrela (alguma mensagem da linha tem)? E as palavras-chave das marcadas carregadas. */
+function selRowState() {
+  const set = state.list.sel.uids;
+  const byUid = messageMap();
+  let rowsAll = 0;
+  let starred = 0;
+  const keywords = new Set();
+  for (const uids of rowLists()) {
+    if (!uids.some((u) => set.has(u))) continue;
+    rowsAll++;
+    let star = false;
+    for (const u of uids) {
+      const m = byUid.get(u);
+      if (!m) continue;
+      if (m.flagged) star = true;
+      if (Array.isArray(m.keywords)) for (const k of m.keywords) keywords.add(k);
+    }
+    if (star) starred++;
+  }
+  return { allStarred: rowsAll > 0 && starred === rowsAll, keywords: [...keywords] };
+}
+
+/** Liga ou desliga um botão do painel e troca o título só quando muda (no lugar: o foco e o clique em curso ficam). */
+function setTool(button, { disabled, title, pressed, iconName, label } = {}) {
+  if (!button) return;
+  if (disabled !== undefined && button.disabled !== disabled) button.disabled = disabled;
+  if (title !== undefined && button.title !== title) button.title = title;
+  if (pressed !== undefined && button.getAttribute('aria-pressed') !== String(pressed)) {
+    button.setAttribute('aria-pressed', String(pressed));
+    button.classList.toggle('on', pressed);
+  }
+  if (iconName && button.dataset.icon !== iconName) {
+    button.dataset.icon = iconName;
+    const old = $('.ico', button);
+    if (old) old.replaceWith(icon(iconName));
+  }
+  if (label !== undefined) {
+    const lbl = $('.lbl', button);
+    if (lbl && lbl.textContent !== label) lbl.textContent = label;
+  }
+}
+
+/** Título, resumo, notas e botões do painel, no lugar (refazer a barra entre o mousedown e o mouseup perderia o clique). */
+function refreshSelectionPanel() {
+  if (!selecting()) return;
+  if (!selPanel || !$('#reader').contains(selPanel.node)) {
+    renderReader();
+    return;
+  }
+  const st = selStats();
+  const title = selTitle(st);
+  if (selPanel.title.textContent !== title) selPanel.title.textContent = title;
+  const line = [plural(st.messages, 'mensagem', 'mensagens'), st.unseen ? plural(st.unseen, 'não lida', 'não lidas') : null, st.flagged ? `${st.flagged.toLocaleString('pt-BR')} com estrela` : null].filter(Boolean).join(' · ');
+  if (selPanel.summary.textContent !== line) selPanel.summary.textContent = line;
+  const notes = [];
+  if (st.multi && groupingHere()) notes.push('As ações valem para as conversas inteiras nesta pasta.');
+  if (st.all && state.list.nextCursor) notes.push('Só as carregadas. Role a lista para carregar mais.');
+  const sig = notes.join('\n');
+  if (selPanel.notesSig !== sig) {
+    selPanel.notesSig = sig;
+    selPanel.notes.replaceChildren(...notes.map((text) => el('p', { class: 'sel-note', text })));
+  }
+  const keys = `Shift+clique estende · ${isMac() ? '⌘' : 'Ctrl'}+clique marca · Esc limpa`;
+  if (selPanel.keys.textContent !== keys) selPanel.keys.textContent = keys;
+  // Os botões: lidas/não lidas só desligam quando não há o que mudar entre as conhecidas (a conversa de 2+ pode ter
+  // membros que a lista não tem); a estrela mostra se todas as linhas têm; etiquetas como na 1.6.0
+  const tools = selPanel.tools;
+  const rs = selRowState();
+  setTool($('[data-action="sel-read"]', tools), { disabled: st.unseen === 0 && st.multi === 0 });
+  setTool($('[data-action="sel-unread"]', tools), { disabled: st.unseen === st.messages && st.multi === 0 });
+  setTool($('[data-action="sel-flag"]', tools), { pressed: rs.allStarred, title: rs.allStarred ? 'Tirar a estrela' : 'Marcar com estrela', iconName: rs.allStarred ? 'starFill' : 'star', label: rs.allStarred ? 'Com estrela' : 'Estrela' });
+  const blocked = tagsBlocked(null, rs.keywords);
+  setTool($('[data-action="sel-tags"]', tools), { disabled: blocked, title: blocked ? NO_TAGS_TITLE : 'Etiquetas (L)' });
+}
+
+const REPLY_IN_SELECTION = 'Para responder, abra uma mensagem (Esc limpa a seleção).';
+/** Aviso curto sem repetir: segurar a tecla (ou apertar de novo) com o mesmo aviso à vista não empilha outro. */
+function toastOnce(text, opts = {}) {
+  const alive = Array.from(document.querySelectorAll('#toasts .toast:not(.leaving) .toast-text'), (t) => t.textContent);
+  if (alive.includes(text)) return;
+  toast(text, opts);
+}
+
+/**
+ * As ações do painel (data-action "sel-…") e as teclas do modo. O foco: no botão do painel que continua, fica; quando o
+ * painel some (o lote tirou as linhas e a seleção acabou), vai para a lista.
+ */
+function runSelAction(action) {
+  if (action === 'sel-clear') {
+    clearSelection();
+    focusList();
+    return undefined;
+  }
+  if (!selecting()) return undefined;
+  const inPanel = !!(selPanel && selPanel.node.contains(document.activeElement));
+  const button = selPanel ? $(`[data-action="${action}"]`, selPanel.tools) : null;
+  if (button && button.disabled && action !== 'sel-tags') return undefined;
+  const sp = special();
+  let job = null;
+  switch (action) {
+    case 'sel-archive':
+      if (sp === 'archive' || sp === 'all') return undefined;
+      job = batch('move', { to: 'archive' });
+      break;
+    case 'sel-junk':
+      job = batch('move', { to: sp === 'junk' ? 'inbox' : 'junk' });
+      break;
+    case 'sel-delete':
+      job = batch('delete');
+      break;
+    case 'sel-move':
+      return selMoveTo();
+    case 'sel-read':
+      return batch('seen', { on: true });
+    case 'sel-unread':
+      return batch('seen', { on: false });
+    case 'sel-flag':
+      return batch('flag');
+    case 'sel-tags':
+      return selTags(button);
+    default:
+      return undefined;
+  }
+  // O lote que tira as linhas acaba com a seleção já no começo: o botão sai da página
+  if (inPanel && !selecting()) focusList();
+  return job;
+}
+
+/** U no modo: alguma conhecida não lida → todas como lidas; senão, todas como não lidas. */
+const selSeenKey = () => batch('seen', { on: selStats().unseen > 0 });
+
+/** V no modo: o seletor de pasta e o lote de mover (a pasta aberta fica de fora; "Nova pasta…" cria e move). */
+async function selMoveTo() {
+  const from = openPath();
+  const list = state.list;
+  const st = selStats();
+  if (!from || !st.rows) return;
+  const what = st.rows === 1 ? (st.multi ? 'conversa ' : '') : `${groupingHere() ? plural(st.rows, 'conversa', 'conversas') : plural(st.rows, 'mensagem', 'mensagens')} `;
+  let dest = await pickFolder({ title: `Mover ${what}para…`, exclude: [from], create: true });
+  if (dest && typeof dest === 'object') dest = await folderModal({ mode: 'create', name: dest.name });
+  // Trocou de pasta, a lista é outra ou a seleção sumiu enquanto escolhia: nada
+  if (typeof dest !== 'string' || !dest || dest === from || openPath() !== from || state.list !== list || !selecting()) return;
+  const inPanel = !!(selPanel && selPanel.node.contains(document.activeElement));
+  const job = batch('move', { to: { folder: dest } });
+  if (inPanel || document.activeElement === document.body) focusList();
+  await job;
+}
+
+/** L no modo: o menu de etiquetas das marcadas, preso ao botão do painel (sem ele, à linha do cursor). */
+function selTags(anchor = null) {
+  if (!selecting()) return;
+  const box = anchor || (selPanel && $('[data-action="sel-tags"]', selPanel.tools));
+  if (box && box.disabled) {
+    toast(NO_TAGS_TITLE, { error: true });
+    return;
+  }
+  const snap = selectionSnapshot();
+  const at = box && box.isConnected && box.getClientRects().length ? box : rowOf(state.selectedUid);
+  openTagMenu(at, snap.uids, { folder: snap.folder, apply: (add, remove) => batch('tags', { add, remove }, snap) });
+}
+
+// ---------- lotes da seleção (1.7) ----------
+// batch(tipo, opções, instantâneo): o começo é já (as linhas que saem saem, as marcas mudam na tela) e o resto entra na
+// fila da tela (batchChain, um lote de cada vez). O instantâneo guarda a lista, a pasta e as linhas marcadas: o lote
+// continua na pasta dele mesmo que a pessoa abra outra. Enquanto há lote numa pasta, a recarga dela espera (o motor avisa
+// a cada pedaço) e o Esvaziar dela recusa; no fim, uma recarga. Conversas de 2+ (com Agrupar) são resolvidas pelo
+// thread, uma de cada vez; os pedidos vão em pedaços de 200 (batchChunk), um depois do outro.
+
+const BATCH_CHUNK = 200;
+const BATCH_WAIT = 'Espere a ação nas selecionadas terminar.';
+const BATCH_NOTHING_MOVED = 'Nada foi movido: as mensagens já não estavam na pasta.';
+const BATCH_THREAD_FAIL = 'Não foi possível carregar algumas conversas inteiras: a ação vale para as mensagens que aparecem.';
+/** O tamanho do pedaço: 200, ou o do smoke (PALETTE_MAIL_BATCH_CHUNK, só com PALETTE_SMOKE: o main só manda aí). */
+function batchChunk() {
+  const n = state.info && state.info.batchChunk;
+  return Number.isInteger(n) && n >= 1 && n <= 500 ? n : BATCH_CHUNK;
+}
+function chunksOf(uids, size = batchChunk()) {
+  const out = [];
+  for (let i = 0; i < uids.length; i += size) out.push(uids.slice(i, i + size));
+  return out;
+}
+
+let batchChain = Promise.resolve();
+const batchFolders = new Map(); // pasta → lotes na fila ou em curso nela
+const batchRunning = (folder) => !!folder && batchFolders.has(folder);
+const foreverAsking = new Map(); // pasta → instantâneo do apagar de vez em lote na fila, resolvendo ou perguntando
+
+/**
+ * O que o lote leva: a lista e a pasta de agora, as linhas marcadas (UIDs de cada uma, a mais nova primeiro). guard =
+ * a UIDVALIDITY e a caixa da lista de agora (1.7): o apagar de vez as leva, e o motor recusa se mudaram. epoch = o
+ * state.selEpoch de agora (o apagar de vez não pergunta se houve Esc ou gesto novo enquanto resolvia).
+ */
+function selectionSnapshot() {
+  const set = state.list.sel.uids;
+  const rows = rowLists().filter((l) => l.some((u) => set.has(u)));
+  const uids = rows.flat();
+  return { list: state.list, folder: openPath(), rows, uids, uidSet: new Set(uids), grouping: groupingHere(), special: special(), resolved: null, resolving: null, reload: false, counts: true, taken: null, epoch: state.selEpoch, endEpoch: null, guard: listGuard(state.list), boxEpoch: state.boxEpoch };
+}
+
+/** "3 conversas" (agrupando) ou "12 mensagens": as linhas do lote. */
+const batchUnit = (snap) => (snap.grouping ? plural(snap.rows.length, 'conversa', 'conversas') : plural(snap.rows.length, 'mensagem', 'mensagens'));
+/** "marcada"/"marcadas" e afins: o particípio concorda com a linha (conversa e mensagem são femininas). */
+const agree = (snap, one, many) => (snap.rows.length === 1 ? one : many);
+
+/**
+ * Resolve as conversas de 2+ linhas (com Agrupar), uma de cada vez, nunca em paralelo: o prazo de cada pedido conta da
+ * entrada na fila do motor. → { uids (as das linhas + as que o motor achou nesta pasta), known (uid → resumo do motor:
+ * o estado de antes, para o Desfazer) }. Falhou uma: aquela vale com as carregadas, e um aviso no fim.
+ */
+function resolveRows(snap, progress = null) {
+  if (snap.resolved) return Promise.resolve(snap.resolved);
+  if (snap.resolving) return snap.resolving;
+  snap.resolving = (async () => {
+    const multi = snap.grouping ? snap.rows.filter((r) => r.length > 1) : [];
+    const out = new Set(snap.uids);
+    const known = new Map();
+    let failed = false;
+    const label = `Preparando ${plural(multi.length, 'conversa', 'conversas')}…`;
+    for (let i = 0; i < multi.length; i++) {
+      if (progress) progress.set(label, i, multi.length);
+      try {
+        const r = await call('thread', { folder: snap.folder, uids: multi[i].slice(0, 100), scope: 'folder' });
+        for (const m of Array.isArray(r && r.messages) ? r.messages : []) {
+          if (!m || m.folder !== snap.folder || !Number.isInteger(m.uid) || m.uid < 1) continue;
+          out.add(m.uid);
+          known.set(m.uid, m);
+        }
+      } catch {
+        failed = true;
+      }
+    }
+    if (multi.length && progress) progress.set(label, multi.length, multi.length);
+    if (failed) toast(BATCH_THREAD_FAIL, { error: true });
+    snap.resolved = { uids: Array.from(out), known, multi: multi.length };
+    return snap.resolved;
+  })();
+  return snap.resolving;
+}
+
+/**
+ * Depois de um lote que tira as linhas (D12): a seleção acaba e a linha seguinte fica escolhida sem abrir (abrir marcaria
+ * como lida uma que ninguém escolheu). index = a posição da primeira que saiu (takeFromList).
+ */
+function cursorAfterRemoval(index) {
+  const messages = state.list.messages;
+  const next = index >= 0 ? messages[index] || messages[index - 1] || null : null;
+  state.selectedUid = next ? initialUid(rowListOf(next.uid) || [next.uid]) : null;
+  markSelection();
+  if (next) revealRow(state.selectedUid);
+}
+
+/** Tira da tela as linhas do lote (mover, apagar): a seleção acaba, a lista desconta e o cursor vai para a seguinte. */
+function takeBatchRows(snap, { counts = true } = {}) {
+  snap.reload = true;
+  snap.counts = counts;
+  if (state.list !== snap.list) return;
+  clearSelection({ announce: false });
+  snap.taken = state.list.messages.filter((m) => snap.uidSet.has(m.uid));
+  const index = takeFromList(snap.uids, { counts });
+  cursorAfterRemoval(index);
+  snap.endEpoch = state.selEpoch;
+}
+/** As que o motor achou e a lista tinha noutra linha também saem (e voltam com as outras se o lote parar). */
+function takeExtraRows(snap, uids) {
+  if (state.list !== snap.list) return;
+  const extra = new Set(uids.filter((u) => !snap.uidSet.has(u) && findMessage(u)));
+  if (!extra.size) return;
+  snap.taken = (snap.taken || []).concat(state.list.messages.filter((m) => extra.has(m.uid)));
+  takeFromList(Array.from(extra), { counts: snap.counts });
+}
+
+/**
+ * O lote parou no meio (ou nem começou): as que não saíram voltam à lista já (a recarga do fim só refaz a 1ª página) e,
+ * sem gesto novo desde o começo do lote (selEpoch), voltam marcadas — o painel fica pronto para tentar de novo.
+ */
+function putBackRows(snap, uids) {
+  if (state.list !== snap.list || !snap.taken) return;
+  const want = new Set(uids);
+  const back = snap.taken.filter((m) => want.has(m.uid) && !findMessage(m.uid));
+  if (!back.length) return;
+  const list = state.list;
+  list.messages = list.messages.concat(back).sort((a, b) => b.uid - a.uid);
+  if (snap.counts) {
+    const unseen = back.filter((m) => !m.seen).length;
+    if (unseen) adjustUnseen(openPath(), unseen);
+    if (typeof list.total === 'number') list.total += back.length;
+  }
+  const s = list.sel;
+  if (state.selEpoch === snap.endEpoch && !s.uids.size) {
+    const uidsBack = back.map((m) => m.uid);
+    s.uids = new Set(uidsBack);
+    s.base = new Set(uidsBack);
+    s.anchor = uidsBack[0];
+    state.selectedUid = initialUid(rowListOf(uidsBack[0]) || [uidsBack[0]]);
+  }
+  renderList();
+  if (s.uids.size) showSelection(false, { announce: selCount(selStats().rows) });
+}
+
+/**
+ * As UIDs que voltaram (recarga depois da falha, Desfazer) voltam marcadas — só na mesma lista e sem gesto novo desde o
+ * lote (selEpoch). Roda no renderList, antes da normalização: as linhas já saem marcadas.
+ */
+function applyReselect() {
+  const s = state.list.sel;
+  const r = s.reselect;
+  if (!r || inScheduled() || !currentFolder()) return;
+  if (r.epoch !== state.selEpoch) {
+    s.reselect = null;
+    return;
+  }
+  const byUid = messageMap();
+  const hit = Array.from(r.uids).filter((u) => byUid.has(u));
+  if (!hit.length) return;
+  const prevOn = selecting();
+  const next = new Set(s.uids);
+  const base = new Set(s.base);
+  for (const u of hit) {
+    next.add(u);
+    base.add(u);
+    r.uids.delete(u);
+  }
+  if (!r.uids.size) s.reselect = null;
+  s.uids = next;
+  s.base = base;
+  if (s.anchor == null || !next.has(s.anchor)) s.anchor = hit[0];
+  if (!prevOn) state.selectedUid = initialUid(rowListOf(hit[0]) || [hit[0]]);
+  showSelection(prevOn, { announce: selCount(selStats().rows) });
+}
+
+/** A recarga do fim do lote (uma só): a da pasta do lote, se ainda está à vista; com outro lote nela na fila, fica para ele. */
+async function batchReload(snap) {
+  const list = state.list;
+  if (openPath() !== snap.folder) return;
+  const want = (list === snap.list && snap.reload) || list.sel.reloadAfterBatch;
+  if (!want) return;
+  if (batchRunning(snap.folder)) {
+    list.sel.reloadAfterBatch = true;
+    return;
+  }
+  list.sel.reloadAfterBatch = false;
+  scheduleListRefresh.cancel();
+  await loadList({ keep: true });
+}
+
+/**
+ * Um lote da seleção. kind: 'move' ({ to: especial | { folder } }), 'delete' (Lixeira; na Lixeira, apagar de vez com
+ * confirmação), 'seen' ({ on }), 'flag' (a regra do S) e 'tags' ({ add, remove }). → promessa do fim do lote.
+ */
+function batch(kind, opts = {}, snap = null) {
+  const s = snap || selectionSnapshot();
+  if (!s.folder || !s.uids.length) return Promise.resolve();
+  if (state.emptying && state.emptying.path === s.folder) {
+    toast(emptyWait(), { error: true });
+    return Promise.resolve();
+  }
+  let run;
+  if (kind === 'delete' && s.special === 'trash') {
+    // Um apagar de vez desta pasta ainda resolvendo as conversas ou perguntando: o 2º Delete não faz outra pergunta
+    // (sobre as mesmas linhas, que só saem depois do OK)
+    if (foreverAsking.has(s.folder)) {
+      toastOnce(BATCH_WAIT, { error: true });
+      return Promise.resolve();
+    }
+    foreverAsking.set(s.folder, s);
+    run = batchForever;
+  } else if (kind === 'move' || kind === 'delete') {
+    const to = kind === 'delete' ? 'trash' : opts.to;
+    if (!(typeof to === 'string' || (to && typeof to.folder === 'string' && to.folder))) return Promise.resolve();
+    takeBatchRows(s);
+    run = (x) => batchMove(x, typeof to === 'string' ? to : { folder: to.folder });
+  } else if (kind === 'seen') {
+    const on = !!opts.on;
+    const edit = state.list === s.list ? editFlags(s.uids, '\\Seen', on, s.folder) : null;
+    run = (x) => batchFlags(x, { flag: '\\Seen', on, edit, uids: null });
+  } else if (kind === 'flag') {
+    // S: alguma linha sem estrela → estrela na mais nova de cada linha sem estrela; senão, tira de todas (resolvidas)
+    const byUid = messageMap();
+    const bare = s.rows.filter((r) => !r.some((u) => byUid.get(u) && byUid.get(u).flagged));
+    const on = bare.length > 0;
+    const targets = on ? bare.map((r) => r[0]) : null;
+    const edit = state.list === s.list ? editFlags(on ? targets : s.uids, '\\Flagged', on, s.folder) : null;
+    run = (x) => batchFlags(x, { flag: '\\Flagged', on, edit, uids: targets });
+  } else if (kind === 'tags') {
+    const add = Array.isArray(opts.add) ? opts.add : [];
+    const remove = Array.isArray(opts.remove) ? opts.remove : [];
+    if (!add.length && !remove.length) return Promise.resolve();
+    const edit = state.list === s.list ? editTags(s.uids, add, remove, s.folder) : null;
+    run = (x) => batchTags(x, { add, remove, edit });
+  } else return Promise.resolve();
+  batchFolders.set(s.folder, (batchFolders.get(s.folder) || 0) + 1);
+  const job = batchChain.then(async () => {
+    try {
+      await run(s);
+    } catch (err) {
+      toastError('Não foi possível concluir a ação', err);
+    } finally {
+      if (foreverAsking.get(s.folder) === s) foreverAsking.delete(s.folder);
+      const n = (batchFolders.get(s.folder) || 1) - 1;
+      if (n > 0) batchFolders.set(s.folder, n);
+      else batchFolders.delete(s.folder);
+      scheduleFolders();
+      await batchReload(s);
+    }
+  });
+  batchChain = job.catch(() => {});
+  return job;
+}
+
+const BATCH_VERB = { archive: 'Arquivando', trash: 'Movendo para a Lixeira', junk: 'Movendo para o Spam', inbox: 'Movendo para a Entrada' };
+const BATCH_PAST = { archive: 'Arquivadas', trash: 'Movidas para a Lixeira', junk: 'Movidas para o Spam', inbox: 'Movidas para a Entrada' };
+
+/** O aviso do fim de um mover: uma mensagem ou uma conversa = os textos da 1.6.0; mais linhas = "3 conversas arquivadas". */
+function batchMoveText(to, snap, count) {
+  const rows = snap.rows.length;
+  const conv = snap.grouping && rows === 1 && (snap.rows[0].length > 1 || count > 1);
+  if (rows === 1) return moveDoneText(to, conv ? count : 1, conv);
+  if (!snap.grouping) return moveDoneText(to, rows);
+  const n = rows.toLocaleString('pt-BR');
+  if (typeof to === 'string') return MOVE_DONE_MANY[to] ? `${n} conversas ${MOVE_DONE_MANY[to]}` : `${n} conversas movidas`;
+  const f = folderByPath(to.folder);
+  return [`${n} conversas movidas para “`, el('bdi', { text: (f && f.name) || to.folder }), '”'];
+}
+
+/** "Arquivadas 200 de 640 mensagens. As outras ficaram na pasta: ‹erro›" (o nome da pasta comum num <bdi>). */
+function batchMoveFailText(to, done, total, err) {
+  const tail = ` ${done.toLocaleString('pt-BR')} de ${total.toLocaleString('pt-BR')} mensagens. As outras ficaram na pasta: ${err && err.message ? err.message : 'erro desconhecido'}`;
+  if (typeof to === 'string') return `${BATCH_PAST[to] || 'Movidas'}${tail}`;
+  const f = folderByPath(to.folder);
+  return ['Movidas para “', el('bdi', { text: (f && f.name) || to.folder }), `”${tail}`];
+}
+
+/** Mover em lote (arquivar, Lixeira, Spam, pasta): as linhas já saíram; resolve as conversas e manda os pedaços. */
+async function batchMove(snap, to) {
+  const progress = progressToast();
+  try {
+    const r = await resolveRows(snap, progress);
+    const uids = r.uids;
+    takeExtraRows(snap, uids);
+    const label = `${BATCH_VERB[typeof to === 'string' ? to : ''] || 'Movendo'} ${plural(uids.length, 'mensagem', 'mensagens')}…`;
+    const steps = r.multi > 0 || uids.length > batchChunk();
+    if (steps) progress.set(label, 0, uids.length);
+    const conversation = snap.grouping && snap.rows.length === 1 && uids.length > 1;
+    const undoFor = (result) => {
+      // A conta mudou de caixa no meio do lote (1.7): o Desfazer agiria na caixa nova — sem botão
+      if (state.boxEpoch !== snap.boxEpoch) return null;
+      const undo = undoOf(result, snap.folder, conversation);
+      if (!undo) return null;
+      undo.convs = snap.grouping ? snap.rows.length : 0;
+      undo.restore = { list: snap.list, epoch: snap.endEpoch };
+      return undo;
+    };
+    try {
+      const result = await runMove(uids, to, { folder: snap.folder, onChunk: steps ? (n) => progress.set(label, n, uids.length) : null, epoch: snap.boxEpoch });
+      progress.close();
+      // Com o mapa do motor (UIDPLUS), o aviso conta o que saiu de verdade: as que já não estavam na pasta (outro
+      // aparelho, o esvaziar) não "foram arquivadas". Sem o mapa (map null), conta as pedidas, como antes.
+      const moved = result && Array.isArray(result.map) ? result.map.length : null;
+      if (moved === 0) {
+        toast(BATCH_NOTHING_MOVED, { error: true });
+        return;
+      }
+      const undo = undoFor(result);
+      const text = moved != null && moved < uids.length ? moveDoneText(to, moved) : batchMoveText(to, snap, uids.length);
+      toast(text, undo ? { action: { label: 'Desfazer', run: () => undoMove(undo) }, undo: true } : {});
+    } catch (err) {
+      progress.close();
+      const done = Array.isArray(err.done) ? err.done : [];
+      const doneSet = new Set(done);
+      putBackRows(snap, uids.filter((u) => !doneSet.has(u)));
+      const undo = done.length ? undoFor(err.result) : null;
+      if (undo) undo.convs = 0;
+      if (done.length) toast(batchMoveFailText(to, done.length, uids.length, err), undo ? { error: true, action: { label: 'Desfazer', run: () => undoMove(undo) }, undo: true } : { error: true });
+      else toastError('Não foi possível mover', err);
+    }
+  } finally {
+    progress.close();
+  }
+}
+
+/**
+ * Apagar de vez em lote (Lixeira): resolve antes, pergunta com a contagem real (começa no Cancelar) e só então apaga.
+ * Enquanto resolve e pergunta, a pasta fica em foreverAsking (o 2º Delete não pergunta de novo); a pergunta não vem se a
+ * pessoa desistiu enquanto resolvia (Esc, gesto novo: o selEpoch mudou) ou se nenhuma delas continua marcada.
+ */
+async function batchForever(snap) {
+  const asked = await askForever(snap);
+  if (foreverAsking.get(snap.folder) === snap) foreverAsking.delete(snap.folder);
+  if (!asked) return;
+  const { uids, n, rows } = asked;
+  takeBatchRows(snap, { counts: false });
+  takeExtraRows(snap, uids);
+  const chunks = progressToast();
+  const label = `Apagando ${plural(n, 'mensagem', 'mensagens')}…`;
+  const steps = n > batchChunk();
+  if (steps) chunks.set(label, 0, n);
+  // A UIDVALIDITY e a caixa da lista em que a seleção foi feita vão em todo pedaço: mudou = 'stale', nada apagado
+  const guard = snap.guard || {};
+  try {
+    await sendChunks('deleteForever', uids, (part) => ({ folder: snap.folder, uids: part, ...guard }), steps ? (k) => chunks.set(label, k, n) : null, snap.boxEpoch);
+    chunks.close();
+    const conv = rows === 1 && snap.grouping && n > 1;
+    toast(conv ? 'Conversa apagada de vez' : n === 1 ? 'Apagada de vez' : `${plural(n, 'mensagem apagada', 'mensagens apagadas')} de vez`);
+  } catch (err) {
+    chunks.close();
+    const done = Array.isArray(err.done) ? err.done : [];
+    const doneSet = new Set(done);
+    putBackRows(snap, uids.filter((u) => !doneSet.has(u)));
+    // stale: a pasta (ou a caixa) mudou desde a lista — a recarga do fim do lote traz a lista de agora
+    if (done.length) toast(`Apagadas de vez ${done.length.toLocaleString('pt-BR')} de ${n.toLocaleString('pt-BR')} mensagens. As outras ficaram na pasta: ${err.message}`, { error: true });
+    else if (err && err.code === 'stale') toast(`Nada foi apagado. ${err.message}`, { error: true });
+    else toastError('Não foi possível apagar', err);
+  } finally {
+    chunks.close();
+  }
+}
+
+/** A parte do apagar de vez em lote que resolve e pergunta. → { uids, n, rows } (OK) ou null (nada a apagar). */
+async function askForever(snap) {
+  const progress = progressToast();
+  let r;
+  try {
+    r = await resolveRows(snap, progress);
+  } finally {
+    progress.close();
+  }
+  // A conta mudou de caixa enquanto resolvia (W5): a seleção já saiu; diz por que nada foi perguntado
+  if (state.boxEpoch !== snap.boxEpoch) {
+    toast(BOX_CLOSED_MODAL, { error: true });
+    return null;
+  }
+  if (state.list !== snap.list || openPath() !== snap.folder) return null;
+  // Esc ou um gesto novo enquanto resolvia, ou as linhas que já não estão marcadas: a pessoa desistiu (sem pergunta)
+  const sel = state.list.sel.uids;
+  if (state.selEpoch !== snap.epoch || !snap.uids.some((u) => sel.has(u))) return null;
+  const uids = r.uids;
+  const n = uids.length;
+  const rows = snap.rows.length;
+  let text;
+  if (rows === 1 && n === 1) {
+    const m = findMessage(uids[0]);
+    text = `${m && m.subject ? `“${m.subject}”` : 'Esta mensagem'} será apagada do servidor para sempre. Não dá para desfazer.`;
+  } else if (rows === 1 && snap.grouping) text = `As ${n.toLocaleString('pt-BR')} mensagens desta conversa nesta pasta serão apagadas do servidor para sempre. Não dá para desfazer.`;
+  else if (snap.grouping) text = `Das ${rows.toLocaleString('pt-BR')} conversas selecionadas, as ${n.toLocaleString('pt-BR')} mensagens nesta pasta serão apagadas do servidor para sempre. Não dá para desfazer.`;
+  else text = `As ${n.toLocaleString('pt-BR')} mensagens serão apagadas do servidor para sempre. Não dá para desfazer.`;
+  // Outra janela aberta enquanto resolvia: não fecha a dela
+  if (state.modal) {
+    toast('Para apagar as selecionadas de vez, feche a janela aberta e tente de novo.', { error: true });
+    return null;
+  }
+  // A pergunta é da caixa da seleção (W5): a troca de caixa a fecha com o aviso (folderModals) e, confirmada depois
+  // dela (corrida), nada vai — com aviso, como no apagar de vez de uma mensagem (antes fechava calada)
+  const asked = confirmModal({ title: 'Apagar de vez?', text, okLabel: 'Apagar de vez', danger: true });
+  folderModals.set(state.modal, null);
+  const ok = await asked;
+  if (!ok) return null;
+  if (state.boxEpoch !== snap.boxEpoch) {
+    toast(EMPTY_BOX_GONE, { error: true });
+    return null;
+  }
+  if (state.list !== snap.list || openPath() !== snap.folder) return null;
+  return { uids, n, rows };
+}
+
+/**
+ * Lidas/não lidas e estrela em lote (a seleção fica: D12). A tela já mudou no começo (edit); aqui resolve as conversas
+ * (a estrela posta vai só na mais nova de cada linha: sem resolver) e manda os pedaços. O Desfazer volta só as que
+ * mudaram (o estado de antes vem da lista e dos resumos do thread). Falha no meio: só os pedaços que não foram voltam.
+ */
+async function batchFlags(snap, { flag, on, edit, uids: given }) {
+  const seen = flag === '\\Seen';
+  const progress = progressToast();
+  try {
+    const r = given ? { uids: given, known: new Map(), multi: 0 } : await resolveRows(snap, progress);
+    const uids = r.uids;
+    const key = seen ? 'seen' : 'flagged';
+    const prior = (u) => {
+      if (edit && edit.before.has(u)) return !!edit.before.get(u);
+      const m = r.known.get(u);
+      return m ? !!m[key] : null;
+    };
+    const changed = uids.filter((u) => {
+      const was = prior(u);
+      return was !== null && was !== on;
+    });
+    const label = seen ? `Marcando ${plural(uids.length, 'mensagem', 'mensagens')} como ${on ? 'lidas' : 'não lidas'}…` : `${on ? 'Pondo a estrela em' : 'Tirando a estrela de'} ${plural(uids.length, 'mensagem', 'mensagens')}…`;
+    const steps = r.multi > 0 || uids.length > batchChunk();
+    if (steps) progress.set(label, 0, uids.length);
+    // O Desfazer é da caixa do gesto (W5, como o undoFor do batchMove): a conta que mudou de servidor, porta ou usuário
+    // no meio do lote = aviso sem "Desfazer" (nem ⌘Z); e o que já está na tela confere de novo ao rodar
+    const undoRun = (list) => () => {
+      if (state.boxEpoch !== snap.boxEpoch) {
+        toast(UNDO_BOX_GONE, { error: true });
+        return;
+      }
+      setFlags(list, flag, !on, { folder: snap.folder, epoch: snap.boxEpoch });
+    };
+    const undoable = (list) => list.length > 0 && state.boxEpoch === snap.boxEpoch;
+    try {
+      await sendChunks('setFlags', uids, (part) => ({ folder: snap.folder, uids: part, add: on ? [flag] : [], remove: on ? [] : [flag] }), steps ? (n) => progress.set(label, n, uids.length) : null, snap.boxEpoch);
+      progress.close();
+      const text = seen ? `${batchUnit(snap)} ${agree(snap, 'marcada', 'marcadas')} como ${on ? agree(snap, 'lida', 'lidas') : agree(snap, 'não lida', 'não lidas')}` : `${on ? 'Estrela em' : 'Estrela tirada de'} ${batchUnit(snap)}`;
+      toast(text, undoable(changed) ? { action: { label: 'Desfazer', run: undoRun(changed) }, undo: true } : {});
+    } catch (err) {
+      progress.close();
+      const done = Array.isArray(err.done) ? err.done : [];
+      if (edit) edit.revert(done);
+      if (!done.length) {
+        toastError('Não foi possível marcar', err);
+        return;
+      }
+      const doneSet = new Set(done);
+      const back = changed.filter((u) => doneSet.has(u));
+      const what = seen ? `Marcadas como ${on ? 'lidas' : 'não lidas'}` : on ? 'Estrela em' : 'Estrela tirada de';
+      toast(`${what} ${done.length.toLocaleString('pt-BR')} de ${uids.length.toLocaleString('pt-BR')} mensagens. As outras ficaram como estavam: ${err.message}`, undoable(back) ? { error: true, action: { label: 'Desfazer', run: undoRun(back) }, undo: true } : { error: true });
+    }
+  } finally {
+    progress.close();
+  }
+}
+
+/** Etiquetas em lote (menu da seleção): sem aviso no fim (a pílula muda na linha) nem Desfazer, como na 1.6.0. */
+async function batchTags(snap, { add, remove, edit }) {
+  const progress = progressToast();
+  try {
+    const r = await resolveRows(snap, progress);
+    const uids = r.uids;
+    const label = `Mudando a etiqueta de ${plural(uids.length, 'mensagem', 'mensagens')}…`;
+    const steps = r.multi > 0 || uids.length > batchChunk();
+    if (steps) progress.set(label, 0, uids.length);
+    try {
+      await sendChunks('setTags', uids, (part) => ({ folder: snap.folder, uids: part, add, remove }), steps ? (n) => progress.set(label, n, uids.length) : null, snap.boxEpoch);
+    } catch (err) {
+      progress.close();
+      const done = Array.isArray(err.done) ? err.done : [];
+      if (edit) edit.revert(done);
+      tagsRefused(err, snap.folder, add, edit && edit.open);
+      if (done.length) toast(`Etiqueta mudada em ${done.length.toLocaleString('pt-BR')} de ${uids.length.toLocaleString('pt-BR')} mensagens. As outras ficaram como estavam: ${err.message}`, { error: true });
+      else toastError('Não foi possível mudar a etiqueta', err);
+    }
+  } finally {
+    progress.close();
+  }
+}
+
+/**
+ * O cabeçalho da lista no modo: "3 conversas selecionadas", "em ‹pasta› · 7 mensagens", a caixa e o ×. Na coluna única
+ * (≤ 720 px; o painel da seleção não aparece lá), também as ações: Arquivar, Apagar, Mover e "Mais ações" (lidas, não
+ * lidas, estrela, etiquetas, Spam).
+ */
+function selectionHeadParts() {
+  const st = selStats();
+  const single = document.body.classList.contains('single');
+  const sp = special();
+  const archived = sp === 'archive' || sp === 'all';
+  const action = (name, iconName, label, key, extra = {}) => el('button', {
+    class: `icon-btn small sel-tool${extra.danger ? ' danger' : ''}`,
+    type: 'button',
+    'data-action': name,
+    title: key ? `${label} (${key})` : label,
+    'aria-label': label,
+    'aria-haspopup': extra.menu ? 'menu' : null,
+    onclick: (event) => (name === 'sel-more' ? selMoreMenu(event.currentTarget) : runSelAction(name)),
+  }, [icon(iconName)]);
+  return {
+    title: selTitle(st),
+    sub: ['em ', el('bdi', { text: openName() }), groupingHere() ? ` · ${plural(st.messages, 'mensagem', 'mensagens')}` : ''],
+    toolsKey: `sel|${single ? 'single' : 'side'}|${sp || '-'}|${groupKey()}`,
+    tools: () => [
+      el('button', {
+        class: 'icon-btn small sel-all',
+        type: 'button',
+        role: 'checkbox',
+        title: 'Selecionar todas as carregadas',
+        'aria-label': 'Selecionar todas as carregadas',
+        'aria-checked': 'false',
+        onclick: () => (selStats().all ? clearSelection() : selectAllLoaded()),
+      }, [el('span', { class: 'sel-box', 'aria-hidden': 'true' }, [icon('check')])]),
+      ...(single
+        ? [
+            action('sel-archive', 'archive', 'Arquivar', 'E'),
+            action('sel-delete', 'trash', sp === 'trash' ? 'Apagar de vez' : 'Apagar', 'Delete', { danger: sp === 'trash' }),
+            action('sel-move', 'move', 'Mover para…', 'V'),
+            action('sel-more', 'more', 'Mais ações', '', { menu: true }),
+          ]
+        : []),
+      el('button', { class: 'icon-btn small sel-clear', type: 'button', title: 'Limpar seleção (Esc)', 'aria-label': 'Limpar seleção', onclick: () => clearSelection() }, [icon('close')]),
+    ],
+    update: (tools) => {
+      const box = $('.sel-all', tools);
+      if (box) box.setAttribute('aria-checked', st.all ? 'true' : st.rows ? 'mixed' : 'false');
+      const arch = $('[data-action="sel-archive"]', tools);
+      if (arch) setTool(arch, { disabled: archived, title: archived ? 'Já está no arquivo' : 'Arquivar (E)' });
+    },
+  };
+}
+
+/** "Mais ações" do cabeçalho da seleção (coluna única): lidas, não lidas, estrela, etiquetas e Spam/Não é spam. */
+function selMoreMenu(anchor) {
+  if (!selecting()) return null;
+  const st = selStats();
+  const rs = selRowState();
+  const blocked = tagsBlocked(null, rs.keywords);
+  const act = (name) => () => {
+    const job = runSelAction(name);
+    if (!selecting() || document.activeElement === document.body) focusList();
+    return job;
+  };
+  return popMenu(anchor, [
+    { label: 'Marcar como lidas', disabled: st.unseen === 0 && st.multi === 0, run: act('sel-read') },
+    { label: 'Marcar como não lidas', disabled: st.unseen === st.messages && st.multi === 0, run: act('sel-unread') },
+    { label: rs.allStarred ? 'Tirar a estrela' : 'Marcar com estrela', run: act('sel-flag') },
+    { label: 'Etiquetas…', disabled: blocked, title: blocked ? NO_TAGS_TITLE : null, run: () => selTags(anchor) },
+    '-',
+    { label: special() === 'junk' ? 'Não é spam' : 'Spam', run: act('sel-junk') },
+  ], { label: 'Mais ações' });
 }
 
 // ---------- busca e filtros (1.6.0) ----------
@@ -3007,7 +4964,7 @@ function applySearch({ query = currentQuery(), body = state.list.search ? !!stat
     renderFilterBar();
     return;
   }
-  state.list = { ...freshList(), search };
+  replaceList({ ...freshList(), search });
   rows.clear();
   syncSearchClear();
   renderFilterBar();
@@ -3614,10 +5571,10 @@ function tagsBlocked(message, keywords) {
 
 /**
  * Menu de etiquetas de uma ou várias mensagens (botão Etiquetas do leitor, tecla L, menu da linha): uma caixa de
- * marcar por etiqueta (marcada = todas as mensagens têm), que aplica na hora e deixa o menu aberto; no fim,
- * "Gerenciar etiquetas…".
+ * marcar por etiqueta (marcada = todas as mensagens têm; mista = só algumas, e escolher põe em todas), que aplica na
+ * hora e deixa o menu aberto; no fim, "Gerenciar etiquetas…".
  */
-function openTagMenu(anchor, uids, { at = null, folder = openPath(), resolve = null } = {}) {
+function openTagMenu(anchor, uids, { at = null, folder = openPath(), resolve = null, apply = null } = {}) {
   const list = uidList(uids);
   if (!list.length) return;
   // A aberta só conta se for da pasta destas UIDs (um bloco de Enviados na conversa tem outra numeração)
@@ -3634,9 +5591,10 @@ function openTagMenu(anchor, uids, { at = null, folder = openPath(), resolve = n
   let target = null;
   const all = () => (target ||= resolve ? resolve() : Promise.resolve(list));
   const items = tagsList().map((t) => {
-    const checked = has(t.keyword);
-    // Pasta que não guarda palavras novas: tirar sempre; pôr só as que ela já guarda
-    const off = !checked && !allowed.add(t.keyword);
+    // Só algumas das mensagens têm (1.7): mista; escolher põe em todas
+    const checked = has(t.keyword) ? true : any(t.keyword) ? 'mixed' : false;
+    // Pasta que não guarda palavras novas: tirar sempre; pôr só as que ela já guarda (a mista também é pôr)
+    const off = checked !== true && !allowed.add(t.keyword);
     return {
       label: t.name,
       bdi: true,
@@ -3645,7 +5603,8 @@ function openTagMenu(anchor, uids, { at = null, folder = openPath(), resolve = n
       keepOpen: true,
       disabled: off,
       title: off ? NO_TAGS_TITLE : null,
-      run: async (on) => setTags(await all(), on ? [t.keyword] : [], on ? [] : [t.keyword], { folder }),
+      // A seleção (1.7) manda pelo lote dela (conversas resolvidas uma vez, pedaços, progresso)
+      run: async (on) => (apply ? apply(on ? [t.keyword] : [], on ? [] : [t.keyword]) : setTags(await all(), on ? [t.keyword] : [], on ? [] : [t.keyword], { folder })),
     };
   });
   if (items.length) items.push('-');
@@ -3653,10 +5612,11 @@ function openTagMenu(anchor, uids, { at = null, folder = openPath(), resolve = n
   popMenu(anchor, items, { label: 'Etiquetas', at });
 }
 
-/** Põe (add) e tira (remove) etiquetas, otimista: volta atrás se o servidor recusar ('unsupported' = a pasta não guarda). */
-async function setTags(uids, add, remove, { folder = openPath() } = {}) {
-  const list = uidList(uids);
-  if (!list.length || !folder || (!add.length && !remove.length)) return;
+/**
+ * A parte da tela de pôr (add) e tirar (remove) etiquetas: as da lista aberta (se é a pasta delas), a aberta e os blocos
+ * da conversa nesta pasta mudam já. → { open, revert(feitas) } (revert volta atrás tudo, menos as UIDs em `feitas`).
+ */
+function editTags(list, add, remove, folder) {
   const set = new Set(list);
   const hit = folder === openPath() ? state.list.messages.filter((m) => set.has(m.uid)) : [];
   const open = state.message && state.openFolder === folder && set.has(state.message.uid) ? state.message : null;
@@ -3671,32 +5631,57 @@ async function setTags(uids, add, remove, { folder = openPath() } = {}) {
     for (const k of remove) s.delete(k);
     return Array.from(s).slice(0, 12);
   };
-  const apply = (restore) => {
-    for (const m of hit) m.keywords = restore ? before.get(m.uid) : next(m.keywords);
-    blocks.forEach((m, i) => {
-      m.keywords = restore ? blocksBefore[i] : next(m.keywords);
-    });
-    if (open) open.keywords = restore ? openBefore : next(open.keywords);
+  const paint = () => {
     renderList();
     refreshReaderTags();
   };
-  apply(false);
+  for (const m of hit) m.keywords = next(m.keywords);
+  for (const m of blocks) m.keywords = next(m.keywords);
+  if (open) open.keywords = next(open.keywords);
+  paint();
+  return {
+    open,
+    revert(done = []) {
+      const keep = new Set(done);
+      for (const m of hit) if (!keep.has(m.uid)) m.keywords = before.get(m.uid);
+      blocks.forEach((m, i) => {
+        if (!keep.has(m.uid)) m.keywords = blocksBefore[i];
+      });
+      if (open && !keep.has(open.uid)) open.keywords = openBefore;
+      paint();
+    },
+  };
+}
+
+/** 'unsupported' do setTags: a pasta não guarda estas palavras — o botão desliga e o menu fecha (como na 1.6.0). */
+function tagsRefused(err, folder, add, open) {
+  if (!err || err.code !== 'unsupported') return;
+  if (folder === openPath()) {
+    state.list.canTag = false;
+    state.list.tagKeywords = (state.list.tagKeywords || []).filter((k) => !add.includes(k));
+  }
+  if (open) {
+    open.canTag = false;
+    open.tagKeywords = (open.tagKeywords || []).filter((k) => !add.includes(k));
+  }
+  refreshReaderActions();
+  if (selecting()) refreshSelectionPanel();
+  closeMenu({ restore: false });
+}
+
+/**
+ * Põe (add) e tira (remove) etiquetas, otimista: volta atrás se o servidor recusar ('unsupported' = a pasta não guarda),
+ * em pedaços de 200 (só os que não foram).
+ */
+async function setTags(uids, add, remove, { folder = openPath() } = {}) {
+  const list = uidList(uids);
+  if (!list.length || !folder || (!add.length && !remove.length)) return;
+  const edit = editTags(list, add, remove, folder);
   try {
-    await call('setTags', { folder, uids: list, add, remove });
+    await sendChunks('setTags', list, (part) => ({ folder, uids: part, add, remove }));
   } catch (err) {
-    apply(true);
-    if (err.code === 'unsupported') {
-      if (folder === openPath()) {
-        state.list.canTag = false;
-        state.list.tagKeywords = (state.list.tagKeywords || []).filter((k) => !add.includes(k));
-      }
-      if (open) {
-        open.canTag = false;
-        open.tagKeywords = (open.tagKeywords || []).filter((k) => !add.includes(k));
-      }
-      refreshReaderActions();
-      closeMenu({ restore: false });
-    }
+    edit.revert(err.done);
+    tagsRefused(err, folder, add, edit.open);
     toastError('Não foi possível mudar a etiqueta', err);
   }
 }
@@ -3731,14 +5716,24 @@ function tagShown() {
   openTagMenu(anchor, [uid], { folder: uid === state.openUid && state.openFolder ? state.openFolder : openPath() });
 }
 
-/** Menu da linha (botão direito ou Shift+F10 na lista): lida, estrela, etiquetas, mover e apagar. */
+/**
+ * Menu da linha (botão direito ou Shift+F10 na lista): lida, estrela, etiquetas, mover e apagar; por último (1.7),
+ * "Selecionar". Com a seleção ligada, a linha marcada abre o menu das selecionadas; a de fora age só nela, sem levar o
+ * cursor para lá (o contorno .menu-target mostra em qual linha o menu age, até ele fechar).
+ */
 function openRowMenu(row, at = null) {
   const uids = uidList(rowUids.get(row) || [Number(row.dataset.uid)]).filter((u) => findMessage(u));
   if (!uids.length) return;
+  const inMode = selecting();
+  if (inMode && isPicked(uids)) {
+    openSelectionMenu(row, { at, row: uids });
+    return;
+  }
   const messages = uids.map(findMessage);
   const seen = messages.every((m) => m.seen);
   const flagged = messages.every((m) => m.flagged);
   const has = (k) => messages.every((m) => Array.isArray(m.keywords) && m.keywords.includes(k));
+  const any = (k) => messages.some((m) => Array.isArray(m.keywords) && m.keywords.includes(k));
   const ability = tagAbility(null);
   // Linha de conversa: tudo pega a conversa inteira desta pasta (as que a lista não tem vêm do motor, uma vez por menu)
   const conv = uids.length > 1 && groupingHere();
@@ -3755,15 +5750,88 @@ function openRowMenu(row, at = null) {
   if (tags.length) {
     items.push('-');
     for (const t of tags) {
-      const checked = has(t.keyword);
-      const off = !checked && !ability.add(t.keyword);
+      // Conversa com a etiqueta só em algumas (1.7): mista; escolher põe em todas
+      const checked = has(t.keyword) ? true : any(t.keyword) ? 'mixed' : false;
+      const off = checked !== true && !ability.add(t.keyword);
       items.push({ label: t.name, bdi: true, tone: t.tone, checked, keepOpen: true, disabled: off, title: off ? NO_TAGS_TITLE : null, run: async (on) => setTags(await all(), on ? [t.keyword] : [], on ? [] : [t.keyword], { folder }) });
     }
   }
   items.push('-', { label: tags.length ? 'Gerenciar etiquetas…' : 'Criar etiqueta…', run: () => tagsModal() }, '-', { label: 'Mover para…', run: () => (conv ? convMoveTo(convTarget(uids)) : moveTo(uids)) }, { label: special() === 'trash' ? 'Apagar de vez' : 'Apagar', danger: true, run: () => (conv ? convDelete(convTarget(uids)) : deleteMessages(uids)) });
+  // Seleção (1.7): a entrada pelo menu (toque, Ctrl-clique do Mac); fora do modo entra com a escolhida antes do menu,
+  // como o ⌘/Ctrl-clique; no modo, soma esta linha às marcadas
+  const chosen = state.selectedUid;
+  if (!inScheduled() && currentFolder()) items.push('-', { label: 'Selecionar', title: `${isMac() ? '⌘' : 'Ctrl'}+clique`, run: () => selectFromMenu(uids, inMode ? null : chosen) });
+  const label = uids.length > 1 ? 'Ações da conversa' : 'Ações da mensagem';
+  if (inMode) {
+    // O contorno só com o menu aberto (popMenu pode recusar: o mesmo botão logo depois de fechar)
+    if (popMenu(row, items, { label, at, onClose: () => row.classList.remove('menu-target') })) row.classList.add('menu-target');
+    return;
+  }
   state.selectedUid = uids[0];
   markSelection();
-  popMenu(row, items, { label: uids.length > 1 ? 'Ações da conversa' : 'Ações da mensagem', at });
+  popMenu(row, items, { label, at });
+}
+
+/** "Selecionar" do menu da linha: marca a linha (fora do modo, com a escolhida antes do menu, como o ⌘/Ctrl-clique). */
+function selectFromMenu(uids, chosen = null) {
+  const list = uidList(uids).filter((u) => findMessage(u));
+  if (!list.length || !canSelect()) return;
+  if (!selecting() && chosen != null && rowListOf(chosen)) state.selectedUid = chosen;
+  toggleRow(list, { withChosen: true });
+  focusList();
+}
+
+/**
+ * Menu das selecionadas (1.7; botão direito ou Shift+F10 numa linha marcada): o mesmo que o painel — lidas, não lidas,
+ * estrela, as etiquetas (marcada = todas as carregadas têm, mista = algumas; escolher a mista põe em todas, o menu
+ * fica aberto e as conversas são resolvidas uma vez por menu), mover, Spam, apagar e Limpar seleção (aberto numa
+ * linha, também "Tirar da seleção"). Lidas/não lidas e Arquivar desligam pelas regras do painel.
+ */
+function openSelectionMenu(anchor, { at = null, row = null, label = 'Ações das selecionadas' } = {}) {
+  if (!selecting()) return null;
+  const snap = selectionSnapshot();
+  const st = selStats();
+  const rs = selRowState();
+  const sp = special();
+  const archived = sp === 'archive' || sp === 'all';
+  const byUid = messageMap();
+  const loaded = snap.uids.map((u) => byUid.get(u)).filter(Boolean);
+  const has = (k) => loaded.length > 0 && loaded.every((m) => Array.isArray(m.keywords) && m.keywords.includes(k));
+  const any = (k) => loaded.some((m) => Array.isArray(m.keywords) && m.keywords.includes(k));
+  const ability = tagAbility(null);
+  // A ação da lista: o foco volta à lista (a linha onde o menu abriu pode ter saído)
+  const act = (action) => () => {
+    const job = runSelAction(action);
+    if (document.activeElement === document.body || !anchor.isConnected) focusList();
+    return job;
+  };
+  const items = [
+    { label: 'Marcar como lidas', disabled: st.unseen === 0 && st.multi === 0, run: act('sel-read') },
+    { label: 'Marcar como não lidas', disabled: st.unseen === st.messages && st.multi === 0, run: act('sel-unread') },
+    { label: rs.allStarred ? 'Tirar a estrela' : 'Marcar com estrela', run: act('sel-flag') },
+  ];
+  const tags = tagsList();
+  if (tags.length) {
+    items.push('-');
+    for (const t of tags) {
+      const checked = has(t.keyword) ? true : any(t.keyword) ? 'mixed' : false;
+      const off = checked !== true && !ability.add(t.keyword);
+      items.push({ label: t.name, bdi: true, tone: t.tone, checked, keepOpen: true, disabled: off, title: off ? NO_TAGS_TITLE : null, run: (on) => batch('tags', on ? { add: [t.keyword] } : { remove: [t.keyword] }, snap) });
+    }
+  }
+  items.push(
+    '-',
+    { label: tags.length ? 'Gerenciar etiquetas…' : 'Criar etiqueta…', run: () => tagsModal() },
+    '-',
+    { label: 'Arquivar', disabled: archived, title: archived ? 'Já está no arquivo' : null, run: act('sel-archive') },
+    { label: 'Mover para…', run: act('sel-move') },
+    { label: sp === 'junk' ? 'Não é spam' : 'Spam', run: act('sel-junk') },
+    { label: sp === 'trash' ? 'Apagar de vez' : 'Apagar', danger: true, run: act('sel-delete') },
+    '-',
+  );
+  if (row && st.rows > 1) items.push({ label: 'Tirar da seleção', run: () => (isPicked(row) ? toggleRow(row, { checked: true }) : undefined) });
+  items.push({ label: 'Limpar seleção', run: act('sel-clear') });
+  return popMenu(anchor, items, { label, at });
 }
 
 /** Salva a lista de etiquetas no main → as etiquetas novas (com a palavra-chave que o main deu) ou lança o erro. */
@@ -4009,8 +6077,9 @@ function tagsSectionNode() {
       b = el('button', { class: 'tag-link', type: 'button', 'aria-pressed': 'false' }, [el('span', { class: 'chip-dot', 'aria-hidden': 'true' }), el('span', { class: 'name' })]);
       b.addEventListener('click', () => {
         const keyword = b.dataset.keyword;
-        closeDrawer();
+        const fromDrawer = closeDrawer({ focus: 'none' });
         setFilters({ tag: currentFilters().tag === keyword ? null : keyword });
+        if (fromDrawer) focusList();
       });
       tagsSection.links.set(t.id, b);
     }
@@ -4044,12 +6113,14 @@ function closeReader({ keepSelection = false } = {}) {
   state.conv = null;
   if (!keepSelection) state.selectedUid = null;
   state.message = null;
+  state.openGuard = {};
   state.content = null;
   state.messageError = null;
   state.messageLoading = false;
   document.body.classList.remove('reading');
   markSelection();
   renderReader();
+  dropBodyKeeper(); // sem mensagem aberta, o processo do corpo pode morrer
 }
 
 function revokeImages() {
@@ -4130,6 +6201,9 @@ const convMember = (folder, uid) => {
 async function openMessage(uid, { markSeen = true } = {}) {
   const folder = openPath();
   if (!Number.isInteger(uid) || uid <= 0 || !folder) return;
+  // Abrir (clique simples, Enter, notificação) sai da seleção (1.7); o leitor é refeito pela abertura
+  state.selEpoch++;
+  if (state.list.sel.uids.size) clearSelection({ reader: false });
   const c = state.conv;
   if (groupingHere() && c && c.folder === folder && convHas(c, folder, uid) && !state.messageError) {
     expandBlock(folder, uid, { markSeen });
@@ -4190,6 +6264,11 @@ async function loadBody(folder, uid, { markSeen = true, fresh = false } = {}) {
   state.openFolder = folder;
   if (folder === openPath() && (findMessage(uid) || !state.conv)) state.selectedUid = uid;
   state.message = null;
+  // A caixa e a UIDVALIDITY de quando foi aberta (1.7), só das mensagens da pasta da lista (a conversa dela; um bloco da
+  // pasta par não mexe): as que o motor mandou com ela; até chegarem (e sem elas), as da lista de agora
+  const own = folder === openPath();
+  const listed = own ? listGuard(state.list) : null;
+  if (own) state.openGuard = listed;
   state.content = null;
   state.messageError = null;
   state.messageLoading = true;
@@ -4198,6 +6277,7 @@ async function loadBody(folder, uid, { markSeen = true, fresh = false } = {}) {
   const cached = !fresh && state.conv ? bodyCache.get(blockKey(folder, uid)) : null;
   if (cached && (cached.message.seen || !markSeen)) {
     state.message = cached.message;
+    if (own) state.openGuard = openGuardOf(cached.message, listed);
     state.content = cached.content;
     state.messageLoading = false;
     renderReader();
@@ -4208,6 +6288,7 @@ async function loadBody(folder, uid, { markSeen = true, fresh = false } = {}) {
     const message = await call('open', { folder, uid, markSeen });
     if (token !== openToken) return;
     state.message = message;
+    if (own) state.openGuard = openGuardOf(message, listed);
     try {
       state.content = Safe.prepare(message);
     } catch {
@@ -4532,6 +6613,8 @@ async function setConversations(on, { announce = false } = {}) {
 function applyConversations(on) {
   if (!state.info) return;
   if (conversationsOn() !== on) {
+    // As linhas mudam de forma (conversa ↔ mensagens): a seleção sai (1.7)
+    clearSelection();
     state.info.conversations = on;
     renderList();
     const folder = state.openFolder;
@@ -4831,12 +6914,18 @@ function renderReader() {
     renderScheduledReader(box);
     return;
   }
+  // Seleção múltipla (1.7): o painel "N selecionadas" no lugar da mensagem
+  if (selecting()) {
+    renderSelectionReader(box);
+    return;
+  }
   if (!state.openUid) {
     box.replaceChildren(el('div', { class: 'reader-empty' }, [
       icon('mailOpen', 'state-ico'),
       el('b', { text: 'Nenhuma mensagem aberta' }),
       el('p', { text: 'Escolha uma mensagem na lista.' }),
       el('p', { class: 'keys', text: `↑ ↓ navegam · Enter abre · ${isMac() ? '⌫' : 'Del'} apaga · R responde · C escreve` }),
+      el('p', { class: 'keys', text: `Shift ou ${isMac() ? '⌘' : 'Ctrl'}+clique selecionam várias` }),
     ]));
     return;
   }
@@ -4998,9 +7087,34 @@ function frameTheme() {
   };
 }
 
+// Guardião do corpo (1.7): o iframe do corpo (sandbox) roda num processo à parte, e o leitor tira o iframe antigo
+// (esqueleto de carregando) ~300 ms antes de o corpo novo chegar. Sem nenhum frame do grupo nesse meio-tempo, o Chromium
+// criava um processo novo por mensagem (~20 MB cada) e o antigo levava ~10 s para morrer: até 19 processos lendo em
+// sequência. Um iframe vazio e escondido, com o mesmo sandbox e fora do #reader, segura o processo enquanto há
+// mensagem aberta; sai no closeReader. Nunca tem conteúdo e o sandbox continua sem allow-scripts.
+function ensureBodyKeeper() {
+  if (document.querySelector('iframe.body-keeper')) return;
+  const keeper = document.createElement('iframe');
+  keeper.className = 'body-keeper';
+  // os atributos antes da inserção, como no #body-frame: a primeira navegação já nasce presa
+  keeper.hidden = true;
+  keeper.setAttribute('aria-hidden', 'true');
+  keeper.setAttribute('tabindex', '-1');
+  keeper.setAttribute('sandbox', Safe.SANDBOX);
+  keeper.setAttribute('csp', "default-src 'none'");
+  keeper.setAttribute('referrerpolicy', 'no-referrer');
+  keeper.srcdoc = '';
+  document.body.appendChild(keeper);
+}
+
+function dropBodyKeeper() {
+  for (const keeper of document.querySelectorAll('iframe.body-keeper')) keeper.remove();
+}
+
 function mountBody() {
   const wrap = $('#body-wrap');
   if (!wrap || !state.content) return;
+  ensureBodyKeeper();
   const { html, csp } = Safe.srcdoc(state.content, state.remoteImages, frameTheme());
   const frame = document.createElement('iframe');
   frame.id = 'body-frame';
@@ -5041,6 +7155,12 @@ const uidList = (uids) => Array.from(new Set([].concat(uids == null ? [] : uids)
 function selectAfterRemoval(index) {
   const messages = state.list.messages;
   const next = messages[index] || messages[index - 1] || null;
+  // Na seleção múltipla (1.7): o cursor vai para a seguinte sem abrir (abrir marcaria como lida uma que ninguém escolheu)
+  if (selecting()) {
+    state.selectedUid = next ? initialUid(rowListOf(next.uid) || [next.uid]) : null;
+    markSelection();
+    return;
+  }
   if (!next) {
     closeReader();
     return;
@@ -5094,9 +7214,65 @@ function moveDoneText(to, count, conversation = false) {
 }
 
 /**
+ * O "Desfazer" de um mover (1.7): o motor devolveu o mapa (UIDPLUS), a UIDVALIDITY da pasta de destino e a caixa em
+ * que moveu (box). → { from, dest, uidValidity, box, epoch, uids (as de lá), conversation } ou null (sem mapa ou sem
+ * caixa, sem botão). epoch = state.boxEpoch de agora: a conta que muda de caixa depois tira o "Desfazer".
+ */
+function undoOf(result, from, conversation) {
+  if (!result || typeof result.to !== 'string' || !result.to || typeof result.uidValidity !== 'string' || !/^\d{1,20}$/.test(result.uidValidity) || !Array.isArray(result.map) || !boxText(result.box)) return null;
+  const uids = uidList(result.map.map((pair) => (Array.isArray(pair) ? pair[1] : null)));
+  return uids.length ? { from, dest: result.to, uidValidity: result.uidValidity, box: result.box, epoch: state.boxEpoch, uids, conversation } : null;
+}
+
+/**
+ * O 'move' ao motor em pedaços de até 200 (batchChunk; até 200, um pedido só, como na 1.6.0), um depois do outro.
+ * → { to, uidValidity, map, box } com os mapas dos pedaços somados (map null: sem UIDPLUS, ou a pasta de destino mudou
+ * de UIDVALIDITY ou a conta de caixa entre dois pedaços — sem "Desfazer"). uidValidity + box (o "Desfazer") vão em todo
+ * pedaço: o motor recusa ('stale') se a pasta ou a caixa mudou. Falha num pedaço: os seguintes não vão e o erro leva
+ * done (as UIDs que já foram) e result (o que já voltou), para o aviso dizer quanto saiu e o "Desfazer" levar essas.
+ */
+async function runMove(uids, to, { folder, uidValidity = null, box = null, onChunk = null, epoch = state.boxEpoch } = {}) {
+  const out = { to: null, uidValidity: null, map: [], box: null };
+  const done = [];
+  for (const part of chunksOf(uids)) {
+    let r;
+    try {
+      // A conta mudou de caixa desde o gesto (1.7): os pedaços que faltam iriam para as mesmas UIDs na caixa nova
+      if (state.boxEpoch !== epoch) throw boxGoneError();
+      r = await call('move', uidValidity ? { folder, uids: part, to, uidValidity, box } : { folder, uids: part, to });
+    } catch (err) {
+      err.done = done.slice();
+      err.result = done.length ? out : null;
+      throw err;
+    }
+    if (r && typeof r.to === 'string' && !out.to) out.to = r.to;
+    noteAway(folder, part, r);
+    const pairs = r && Array.isArray(r.map) ? r.map : null;
+    const rBox = r ? boxText(r.box) : null;
+    if (!pairs) out.map = null;
+    else if (out.map && pairs.length) {
+      const v = r && typeof r.uidValidity === 'string' ? r.uidValidity : null;
+      if (!v || !rBox || (out.uidValidity && out.uidValidity !== v) || (out.box && out.box !== rBox)) out.map = null;
+      else {
+        out.uidValidity = v;
+        out.box = rBox;
+        out.map.push(...pairs);
+      }
+    }
+    done.push(...part);
+    if (onChunk) onChunk(done.length);
+  }
+  if (!out.map) {
+    out.uidValidity = null;
+    out.box = null;
+  }
+  return out;
+}
+
+/**
  * Move as mensagens. to = 'trash' | 'archive' | 'junk' | 'inbox' (especiais) ou { folder: caminho } (pasta comum).
  * folder = a pasta delas (a conversa guarda a dela: a tela pode ter mudado de pasta enquanto o motor respondia);
- * conversation = o aviso fala da conversa.
+ * conversation = o aviso fala da conversa. Com o mapa do motor, o aviso ganha "Desfazer" (8 s; ⌘Z/Ctrl+Z também).
  */
 async function moveMessages(uids, to, { folder = openPath(), conversation = false } = {}) {
   const list = uidList(uids);
@@ -5106,14 +7282,147 @@ async function moveMessages(uids, to, { folder = openPath(), conversation = fals
     const index = takeFromList(list);
     if (showsAny(list, folder)) selectAfterRemoval(Math.max(0, index));
   } else if (state.openFolder === folder && list.includes(state.openUid)) closeReader({ keepSelection: true });
+  // A caixa do gesto (1.7): mudou enquanto o motor movia = sem "Desfazer" (agiria na caixa nova)
+  const epoch = state.boxEpoch;
   try {
-    await call('move', { folder, uids: list, to: target });
-    toast(moveDoneText(target, list.length, conversation));
+    const result = await runMove(list, target, { folder, epoch });
+    const undo = state.boxEpoch === epoch ? undoOf(result, folder, conversation) : null;
+    toast(moveDoneText(target, list.length, conversation), undo ? { action: { label: 'Desfazer', run: () => undoMove(undo) }, undo: true } : {});
   } catch (err) {
     toastError('Não foi possível mover', err);
     if (folder === openPath()) loadList({ keep: true });
   }
   scheduleFolders();
+}
+
+/**
+ * Texto do aviso depois do "Desfazer" (o nome da pasta como a tela o mostra: a Entrada é "Entrada"). convs = o lote da
+ * seleção (1.7) era de várias conversas: "3 conversas de volta a “Entrada”".
+ */
+function undoneText(folder, count, conversation, convs = 0) {
+  const f = folderByPath(folder);
+  const name = el('bdi', { text: (f && f.name) || (isInboxPath(folder) ? 'Entrada' : folder) });
+  if (convs > 1) return [`${convs.toLocaleString('pt-BR')} conversas de volta a “`, name, '”'];
+  if (conversation) return ['Conversa de volta a “', name, '”'];
+  return count === 1 ? ['Mensagem de volta a “', name, '”'] : [`${count.toLocaleString('pt-BR')} mensagens de volta a “`, name, '”'];
+}
+
+/**
+ * Desfaz um mover (1.7): as UIDs do mapa, da pasta de destino de volta à de origem, com a UIDVALIDITY do destino — se a
+ * pasta mudou no servidor desde então (a mesma UID pode ser outra mensagem), o motor recusa ('stale'). Em pedaços, como
+ * o mover. As listas à vista (origem ou destino) recarregam. Lote da seleção (restore): com a mesma lista à vista, as que
+ * voltaram entram nela já com as UIDs novas (a recarga só refaz a 1ª página) e, sem gesto novo desde o lote, voltam
+ * marcadas. A caixa do mover vai junto (box): a conta que mudou de servidor, porta ou usuário desde então não desfaz
+ * (a tela confere o epoch; o motor, a caixa — 'stale' sem comando).
+ */
+async function undoMove({ from, dest, uidValidity, box, epoch, uids, conversation, convs = 0, restore = null }) {
+  if (epoch !== state.boxEpoch || !boxText(box)) {
+    toast(UNDO_BOX_GONE, { error: true });
+    return;
+  }
+  const progress = restore && uids.length > batchChunk() ? progressToast() : null;
+  const label = `Devolvendo ${plural(uids.length, 'mensagem', 'mensagens')}…`;
+  if (progress) progress.set(label, 0, uids.length);
+  let back = [];
+  try {
+    const result = await runMove(uids, { folder: from }, { folder: dest, uidValidity, box, onChunk: progress ? (n) => progress.set(label, n, uids.length) : null });
+    back = result && Array.isArray(result.map) ? result.map : [];
+    const count = result && Array.isArray(result.map) ? result.map.length : uids.length;
+    if (progress) progress.close();
+    if (!count) toast('Nada para desfazer: as mensagens já não estão lá.', { error: true });
+    else toast(undoneText(from, count, conversation, convs));
+  } catch (err) {
+    if (progress) progress.close();
+    if (err && Array.isArray(err.result && err.result.map)) back = err.result.map;
+    if (err && err.code === 'stale') toast(err.message, { error: true });
+    else toastError('Não foi possível desfazer', err);
+  }
+  // Lote da seleção: as que voltaram ficam marcadas (mesma lista, sem gesto novo) quando a recarga as traz
+  const restored = restore && state.list === restore.list && openPath() === from && restore.epoch === state.selEpoch ? uidList(back.map((pair) => (Array.isArray(pair) ? pair[1] : null))) : [];
+  if (restored.length) {
+    const mine = { uids: new Set(restored), epoch: restore.epoch };
+    const list = state.list;
+    list.sel.reselect = mine;
+    // A recarga pega também as que voltaram (as UIDs novas são as mais novas da pasta: vêm nas primeiras páginas, que a
+    // recarga com keep pede até encostar no que a lista tinha — sel-1); a do fim do lote também, pelo wantRows
+    wantRows(restored.length);
+    if (batchRunning(from)) list.sel.reloadAfterBatch = true;
+    else {
+      scheduleListRefresh.cancel();
+      await loadList({ keep: true, atLeast: restored.length });
+    }
+  } else if (openPath() === from || openPath() === dest) {
+    // A lista à vista recarrega, também nos Resultados da busca (a busca roda na pasta: tela-3, revisão W2)
+    if (openPath() === from && back.length) wantRows(back.length);
+    scheduleListRefresh();
+  }
+  scheduleFolders();
+}
+
+const UNDO_BOX_GONE = 'Não dá mais para desfazer: a conta mudou de servidor ou de usuário.';
+/** O erro de um pedido em pedaços que parou porque a conta mudou de caixa no meio (o aviso do lote diz o que já foi). */
+function boxGoneError() {
+  const err = new Error(EMPTY_BOX_GONE);
+  err.code = 'canceled';
+  return err;
+}
+
+// Os modais de pasta abertos (apagar, renomear ou mover, nova pasta, a pergunta do "Marcar todas como lidas", o seletor
+// de pasta do "Mover para…", o "Apagar de vez?" do lote): a troca de caixa os fecha sem mandar nada (o que eles mostram
+// é da caixa de antes). modal → null, ou uma função que diz se o pedido dele já está no motor (renomear e nova pasta,
+// "Salvando…"/"Criando…"): esse não fecha — o resultado do pedido é que fala, sem o "Nada foi feito na pasta." (W5)
+const folderModals = new WeakMap();
+const BOX_CLOSED_MODAL = 'A conta mudou de servidor ou de usuário. Nada foi feito na pasta.';
+const BOX_CHANGED_MEANWHILE = 'A conta mudou de servidor ou de usuário enquanto isso. Confira as pastas.';
+
+/**
+ * A conta mudou de caixa (1.7: o evento 'account' trouxe outra box — servidor, porta ou usuário editados): o que foi
+ * mostrado ou mapeado na caixa de antes não vale mais — a mesma UID (e o mesmo caminho de pasta) agora é outra coisa. O
+ * esvaziamento em curso para depois da fatia (sem "Continuar"), o "Continuar" dos avisos sai, os avisos com "Desfazer" à
+ * vista saem (o ⌘Z fica sem nada), os modais de pasta fecham sem mandar nada (menos o que já mandou: renomear e nova
+ * pasta com o pedido no motor), o editor perde o original da resposta e do encaminhar (composeBoxGone), e o leitor, a
+ * seleção (sem anunciar) e a lista saem: a lista recomeça em esqueleto até chegar a 1ª página da caixa nova (a que
+ * chegar da caixa de antes — o pedido saiu antes de o motor trocar — não entra: retiredBoxes). O motor recusa o que
+ * leva a caixa (canceled/stale); isto tira da tela o que agiria na caixa nova com o que a pessoa viu na de antes.
+ */
+function onBoxChanged(before = null) {
+  state.boxEpoch++;
+  if (before) state.retiredBoxes.add(before);
+  for (const { node } of emptyRetries.splice(0)) {
+    const button = node.isConnected ? node.querySelector('.toast-action') : null;
+    if (button) button.remove();
+  }
+  for (const { node, button } of undoToasts.splice(0)) {
+    button.disabled = true;
+    if (!node.isConnected || node.classList.contains('leaving')) continue;
+    node.classList.add('leaving');
+    setTimeout(() => node.remove(), 250);
+  }
+  if (state.modal && folderModals.has(state.modal)) {
+    const inFlight = folderModals.get(state.modal);
+    if (!(typeof inFlight === 'function' && inFlight())) {
+      closeModal(null);
+      toast(BOX_CLOSED_MODAL, { error: true });
+    }
+  }
+  // O editor de responder/encaminhar guarda pasta + UID da caixa de antes: perdem o valor (W5)
+  composeBoxGone();
+  bodyCache.clear();
+  scheduleListRefresh.cancel();
+  // Agendados não é da caixa (o agendador do main confere o servidor do agendado): fica como está
+  if (!currentFolder()) return;
+  clearSelection({ announce: false });
+  closeReader();
+  replaceList({ ...freshList(), search: state.list.search });
+  rows.clear();
+  loadList();
+}
+
+/** As UIDs (da pasta `folder`) são da mensagem aberta ou da conversa aberta no leitor (a pasta da lista). */
+function touchesOpen(uids, folder) {
+  if (state.openUid && state.openFolder === folder && uids.includes(state.openUid)) return true;
+  const c = state.conv;
+  return !!c && c.folder === folder && uids.some((u) => c.folderUids.includes(u));
 }
 
 /** Apagar: fora da Lixeira, move para ela; na Lixeira, apaga de vez (com confirmação que começa no Cancelar). */
@@ -5124,6 +7433,11 @@ async function deleteMessages(uids, { folder: from = openPath(), conversation = 
     moveMessages(list, 'trash', { conversation });
     return;
   }
+  const epoch = state.boxEpoch;
+  // A UIDVALIDITY e a caixa (1.7): mudou no servidor até o apagar = nada é apagado. O apagar da mensagem (ou da
+  // conversa) aberta leva as de quando ela foi aberta — o leitor pode mostrar uma de antes da lista de agora; o resto, as
+  // da lista que a pessoa está vendo
+  const guard = touchesOpen(list, from) ? state.openGuard : listGuard(state.list);
   let text;
   if (conversation) {
     text = list.length === 1
@@ -5139,28 +7453,33 @@ async function deleteMessages(uids, { folder: from = openPath(), conversation = 
   }
   const ok = await confirmModal({ title: 'Apagar de vez?', text, okLabel: 'Apagar de vez', danger: true });
   if (!ok) return;
+  // A conta mudou de caixa durante a pergunta: a mensagem confirmada era da caixa de antes
+  if (state.boxEpoch !== epoch) {
+    toast(EMPTY_BOX_GONE, { error: true });
+    return;
+  }
   const folder = openPath();
   if (!folder || folder !== from) return;
   const index = takeFromList(list, { counts: false });
   const convOpen = conversation && state.conv && state.conv.folder === folder && list.some((u) => state.conv.folderUids.includes(u));
   if (showsAny(list, folder) || convOpen) selectAfterRemoval(Math.max(0, index));
   try {
-    await call('deleteForever', { folder, uids: list });
+    await call('deleteForever', { folder, uids: list, ...guard });
     toast(conversation ? 'Conversa apagada de vez' : list.length === 1 ? 'Apagada de vez' : `${plural(list.length, 'mensagem apagada', 'mensagens apagadas')} de vez`);
   } catch (err) {
-    toastError('Não foi possível apagar', err);
+    if (err && err.code === 'stale') toast(`Nada foi apagado. ${err.message}`, { error: true });
+    else toastError('Não foi possível apagar', err);
     if (folder === openPath()) loadList({ keep: true });
   }
   scheduleFolders();
 }
 
 /**
- * Marca (on) ou desmarca uma flag (\Seen ou \Flagged), otimista: volta atrás se o servidor recusar. folder = a pasta
- * delas (um bloco da conversa pode ser de Enviados); os blocos da conversa aberta acompanham.
+ * A parte da tela de marcar (on) ou desmarcar uma flag (\Seen ou \Flagged): as da lista aberta (se é a pasta delas), a
+ * aberta e os blocos da conversa mudam já. → { before (uid → valor de antes, das da lista), revert(feitas) }: revert
+ * volta atrás tudo, menos as UIDs em `feitas` (os pedaços que o servidor já aceitou).
  */
-async function setFlags(uids, flag, on, { folder = openPath() } = {}) {
-  const list = uidList(uids);
-  if (!list.length || !folder) return;
+function editFlags(list, flag, on, folder) {
   const key = flag === '\\Seen' ? 'seen' : 'flagged';
   const set = new Set(list);
   const hit = folder === openPath() ? state.list.messages.filter((m) => set.has(m.uid)) : [];
@@ -5170,23 +7489,68 @@ async function setFlags(uids, flag, on, { folder = openPath() } = {}) {
   const blocksBefore = blocks.map((m) => m[key]);
   const openBefore = open ? open[key] : null;
   // Não lidas que mudam de verdade (marcar como lida uma já lida não desconta)
-  const unseenDelta = key === 'seen' ? hit.filter((m) => !!m.seen !== on).length * (on ? -1 : 1) : 0;
-  const apply = (restore) => {
-    for (const m of hit) m[key] = restore ? before.get(m.uid) : on;
-    blocks.forEach((m, i) => {
-      m[key] = restore ? blocksBefore[i] : on;
-    });
-    if (open) open[key] = restore ? openBefore : on;
-    if (unseenDelta) adjustUnseen(folder, restore ? -unseenDelta : unseenDelta);
+  const flips = key === 'seen' ? hit.filter((m) => !!m.seen !== on).map((m) => m.uid) : [];
+  const sign = on ? -1 : 1;
+  const paint = () => {
     renderList();
     if (blocks.length) refreshConversation();
     else refreshReaderActions();
   };
-  apply(false);
+  for (const m of hit) m[key] = on;
+  for (const m of blocks) m[key] = on;
+  if (open) open[key] = on;
+  if (flips.length) adjustUnseen(folder, sign * flips.length);
+  paint();
+  return {
+    before,
+    revert(done = []) {
+      const keep = new Set(done);
+      for (const m of hit) if (!keep.has(m.uid)) m[key] = before.get(m.uid);
+      blocks.forEach((m, i) => {
+        if (!keep.has(m.uid)) m[key] = blocksBefore[i];
+      });
+      if (open && !keep.has(open.uid)) open[key] = openBefore;
+      const back = flips.filter((u) => !keep.has(u)).length;
+      if (back) adjustUnseen(folder, -sign * back);
+      paint();
+    },
+  };
+}
+
+/**
+ * Manda um método de lista de UIDs ao motor em pedaços (batchChunk; até 200, um pedido só), um depois do outro.
+ * params(pedaço) → os parâmetros. Falha num pedaço: os seguintes não vão e o erro leva done (as UIDs já aceitas).
+ */
+async function sendChunks(method, uids, params, onChunk = null, epoch = state.boxEpoch) {
+  const done = [];
+  for (const part of chunksOf(uids)) {
+    try {
+      // A conta mudou de caixa desde o gesto (1.7): os pedaços que faltam iriam para as mesmas UIDs na caixa nova
+      if (state.boxEpoch !== epoch) throw boxGoneError();
+      await call(method, params(part));
+    } catch (err) {
+      err.done = done.slice();
+      throw err;
+    }
+    done.push(...part);
+    if (onChunk) onChunk(done.length);
+  }
+  return done;
+}
+
+/**
+ * Marca (on) ou desmarca uma flag (\Seen ou \Flagged), otimista: volta atrás se o servidor recusar (em pedaços de 200,
+ * só os que não foram). folder = a pasta delas (um bloco da conversa pode ser de Enviados); os blocos da conversa aberta
+ * acompanham. epoch = a caixa das UIDs (o Desfazer do lote passa a do gesto): a conta que mudou de caixa = nada vai.
+ */
+async function setFlags(uids, flag, on, { folder = openPath(), epoch = state.boxEpoch } = {}) {
+  const list = uidList(uids);
+  if (!list.length || !folder) return;
+  const edit = editFlags(list, flag, on, folder);
   try {
-    await call('setFlags', { folder, uids: list, add: on ? [flag] : [], remove: on ? [] : [flag] });
+    await sendChunks('setFlags', list, (part) => ({ folder, uids: part, add: on ? [flag] : [], remove: on ? [] : [flag] }), null, epoch);
   } catch (err) {
-    apply(true);
+    edit.revert(err.done);
     toastError('Não foi possível marcar', err);
   }
 }
@@ -5205,6 +7569,7 @@ function refreshReaderActions() {
 function runAction(action) {
   const m = state.message;
   const uid = state.openUid;
+  if (typeof action === 'string' && action.startsWith('sel-')) return runSelAction(action);
   if (action === 'back') return closeReader({ keepSelection: true });
   if (!m || !uid) return;
   // Conversa: a barra age na conversa inteira desta pasta; responder, encaminhar e a estrela, na mensagem expandida
@@ -5815,6 +8180,9 @@ function newMessageId() {
 
 /** Abre o editor. Já há um rascunho com texto? Pergunta antes de trocar. */
 async function openCompose(preset = {}) {
+  // A caixa de quando o preset foi montado (replyTo e forward são pasta + UID dela): a conta pode mudar de servidor ou de
+  // usuário com o "Descartar o rascunho atual?" aberto
+  const epoch = state.boxEpoch;
   // Enviando: nada de trocar o editor (Escrever, atalhos, Responder, mailto) — a mensagem ainda não saiu
   if (state.compose && state.compose.sending) {
     restoreCompose();
@@ -5856,6 +8224,9 @@ async function openCompose(preset = {}) {
     references: preset.references || [],
     replyTo: preset.replyTo || null,
     forward: preset.forward || null,
+    // A caixa (W5): replyTo e forward são pasta + UID desta caixa — a conta que muda de servidor, porta ou usuário com o
+    // editor aberto os tira (composeBoxGone), e o envio confere de novo (composeMessage)
+    boxEpoch: epoch,
     attachments: Array.isArray(preset.attachments) ? preset.attachments.filter((f) => f && typeof f.token === 'string').map((f) => ({ token: f.token, name: String(f.name || 'arquivo'), size: Number(f.size) || 0 })) : [],
     sending: false,
     minimized: false,
@@ -5886,7 +8257,9 @@ async function openCompose(preset = {}) {
   state.compose.initial = job && job.canceled ? '' : composeSnapshot();
   setAddrError('');
   setComposeError('');
+  setComposeBoxNote('');
   renderComposeFiles();
+  composeBoxGone(); // a conta mudou com o "Descartar…" aberto: o editor já nasce sem o original, com o aviso
   renderComposeState();
   $('#compose-sig').classList.remove('open');
   renderComposeSig();
@@ -5912,6 +8285,7 @@ function resetCompose() {
   document.body.classList.remove('composing');
   setAddrError('');
   setComposeError('');
+  setComposeBoxNote('');
   renderComposeFiles();
   renderComposeState(); // devolve o "Escrever" e os campos editáveis
   renderComposeSig();
@@ -5968,6 +8342,43 @@ function setComposeError(text) {
   const box = $('#compose-error');
   box.textContent = text;
   box.hidden = !text;
+}
+
+/**
+ * Aviso fixo do editor (W5) de que a conta mudou de caixa: fica até o editor fechar (o Enviar não o apaga, como apaga o
+ * erro). Criado na primeira vez, antes dos anexos, com o visual do erro do editor.
+ */
+function setComposeBoxNote(text) {
+  let box = document.getElementById('compose-box-note');
+  if (!box) {
+    if (!text) return;
+    box = el('div', { id: 'compose-box-note', class: 'compose-error', role: 'alert' });
+    $('#compose-files').before(box);
+  }
+  box.textContent = text;
+  box.hidden = !text;
+}
+
+/**
+ * A conta mudou de servidor, porta ou usuário (onBoxChanged; e o envio confere de novo): a resposta e o encaminhar do
+ * editor apontam para pasta + UID da caixa de antes — na nova, a mesma UID é outra mensagem (os anexos de outra
+ * mensagem iriam no e-mail; \Answered, em outra). Saem os dois (o chip "+ N anexos do original" some), com o aviso
+ * fixo; In-Reply-To/References e o texto ficam como estão, e os anexos postos à mão também. O editor de um agendado
+ * não tem forward (os anexos do original foram copiados ao agendar e estão nos anexos dele): perde só o replyTo.
+ */
+function composeBoxGone(c = state.compose) {
+  if (!c || c.boxEpoch === state.boxEpoch) return;
+  c.boxEpoch = state.boxEpoch;
+  const forward = !!c.forward;
+  const reply = !!c.replyTo;
+  if (!forward && !reply) return;
+  c.forward = null;
+  c.replyTo = null;
+  const lost = [forward ? 'os anexos do original não vão mais' : null, reply ? 'a mensagem respondida não vai ficar marcada como respondida' : null].filter(Boolean).join(' e ');
+  if (state.compose === c) {
+    renderComposeFiles();
+    setComposeBoxNote(`A conta mudou de servidor ou de usuário: ${lost}.`);
+  }
 }
 
 /** Marca os campos de endereço com algo inválido (no blur e ao enviar). */
@@ -6107,6 +8518,8 @@ function composeRecipients(c) {
 
 /** A mensagem do editor como vai ao main (Enviar e Enviar mais tarde). */
 function composeMessage(c, { to, cc, bcc, subject }) {
+  // A caixa mudou desde que o editor abriu e o onBoxChanged não passou por ele: o original não vai (W5)
+  composeBoxGone(c);
   return {
     to,
     cc,
@@ -6767,14 +9180,14 @@ function applyScheduledSummary(data) {
 
 /** Abre a visão "Agendados" (id: já com esse agendado aberto no leitor). */
 function openScheduled({ id = null } = {}) {
-  closeDrawer();
+  const fromDrawer = closeDrawer({ focus: 'none' });
   if (!inScheduled()) {
     // a lista (ou a busca) da pasta que estava carregando não vale mais: a resposta atrasada (um not-found que manda
     // para a Entrada, por exemplo) não tira a pessoa de Agendados
     listToken++;
     state.view = { kind: 'scheduled' };
     $('#search').value = '';
-    state.list = freshList();
+    replaceList(freshList());
     rows.clear();
     syncSearchClear();
     state.sched.selected = null;
@@ -6785,6 +9198,7 @@ function openScheduled({ id = null } = {}) {
   renderFolders();
   renderFilterBar();
   renderList();
+  if (fromDrawer) focusList();
   loadScheduled().then(() => {
     if (id && inScheduled() && state.sched.list.some((j) => j.id === id)) openJobView(id);
   });
@@ -7874,6 +10288,8 @@ function handleEvent(name, data) {
       break;
     case 'prefs':
       if (data && typeof data.conversations === 'boolean') applyConversations(data.conversations);
+      // Painel recolhido mudou noutra tela (ou é o eco da gravação daqui, que já está aplicada): sem animação
+      if (data && typeof data.foldersCollapsed === 'boolean' && !paneSaves) applyFoldersCollapsed(data.foldersCollapsed);
       break;
     case 'templates':
       // Modelos (1.6.0) mudaram nesta ou noutra tela de e-mail: só a revisão vem; a lista é pedida quando aparece
@@ -7912,6 +10328,13 @@ function handleEvent(name, data) {
         if ('sig' in data) state.info.sig = cleanSigSummary(data.sig);
         if (typeof data.sigBlock === 'string') state.info.sigBlock = data.sigBlock;
         if (Number.isInteger(data.contactsCount)) state.info.contactsCount = data.contactsCount;
+        // Servidor, porta ou usuário editados (1.7): outra caixa — o esvaziar pendente e os "Desfazer" de antes saem
+        const box = boxText(data.box);
+        if (box) {
+          const before = boxText(state.info.box);
+          state.info.box = box;
+          if (before && before !== box) onBoxChanged(before);
+        }
         renderAccount();
         renderComposeSig();
         if (Array.isArray(data.tags)) onTagsChanged(cleanTags(data.tags));
@@ -8066,6 +10489,47 @@ const KEYMAP = new Map([
   ['shift+u', () => toggleFilter('unseen')],
   ['shift+s', () => toggleFilter('flagged')],
   ['l', tagShown],
+  // Seleção múltipla (1.7): x marca a escolhida; Shift+↑/↓ e Shift+J/K entram no modo com a vizinha
+  ['x', toggleCursor],
+  ['shift+arrowdown', () => extendBy(1)],
+  ['shift+j', () => extendBy(1)],
+  ['shift+arrowup', () => extendBy(-1)],
+  ['shift+k', () => extendBy(-1)],
+]);
+
+// No modo de seleção (1.7): andar move só o cursor, x/Espaço marcam, Shift estende, Enter abre o cursor (sai do modo);
+// buscar, escrever e os filtros como sempre. As teclas de ação valem para as marcadas (lotes); responder e os blocos da
+// conversa (r/a/f/[/]) não fazem nada além de um aviso
+const replyHint = () => toastOnce(REPLY_IN_SELECTION);
+const SEL_KEYMAP = new Map([
+  ['delete', () => runSelAction('sel-delete')],
+  ['backspace', () => runSelAction('sel-delete')],
+  ['e', () => runSelAction('sel-archive')],
+  ['v', () => runSelAction('sel-move')],
+  ['u', () => selSeenKey()],
+  ['s', () => runSelAction('sel-flag')],
+  ['l', () => runSelAction('sel-tags')],
+  ['r', replyHint],
+  ['a', replyHint],
+  ['f', replyHint],
+  ['[', replyHint],
+  [']', replyHint],
+  ['arrowdown', () => moveCursor(1)],
+  ['j', () => moveCursor(1)],
+  ['arrowup', () => moveCursor(-1)],
+  ['k', () => moveCursor(-1)],
+  ['shift+arrowdown', () => extendBy(1)],
+  ['shift+j', () => extendBy(1)],
+  ['shift+arrowup', () => extendBy(-1)],
+  ['shift+k', () => extendBy(-1)],
+  ['x', toggleCursor],
+  [' ', toggleCursor],
+  ['enter', openSelected],
+  ['/', () => $('#search').focus()],
+  ['c', composeNew],
+  ['n', composeNew],
+  ['shift+u', () => toggleFilter('unseen')],
+  ['shift+s', () => toggleFilter('flagged')],
 ]);
 
 // Agendados (1.6.0): só andar na lista, excluir e escrever (as teclas da mensagem não valem para um agendado)
@@ -8115,9 +10579,17 @@ function onKeydown(event) {
     openTemplates();
     return;
   }
+  // ⌘B (macOS; o ⌃B fica para o cursor) / Ctrl+B: recolher ou mostrar as pastas (1.7). Vale também na busca e no editor
+  // (o Chromium não usa ⌘B em campos de texto puro); com menu ou popover aberto, não (o modal já saiu acima). A tecla
+  // física B só conta num teclado em que ela não é uma letra latina (no Dvorak ela é o X do ⌘X)
+  if ((isMac() ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) && !event.shiftKey && !event.altKey && (lower(event.key) === 'b' || (event.code === 'KeyB' && !/^[a-z]$/i.test(event.key)))) {
+    event.preventDefault();
+    if (!state.menu && !event.repeat) togglePane();
+    return;
+  }
   if (event.key === 'Escape') {
-    if (document.body.classList.contains('drawer-open')) {
-      closeDrawer();
+    if (drawerOpen()) {
+      closeDrawer({ focus: 'menu' });
       return;
     }
     if (event.target === $('#search')) {
@@ -8130,6 +10602,12 @@ function onKeydown(event) {
       composeEl().classList.add('min');
       state.compose.minimized = true;
       document.activeElement.blur();
+      return;
+    }
+    // A seleção múltipla (1.7): limpa; o cursor fica escolhido e nada abre
+    if (selecting() && !isTyping(event.target) && !state.menu) {
+      event.preventDefault();
+      clearSelection();
       return;
     }
     if (state.openUid && document.body.classList.contains('single')) {
@@ -8148,20 +10626,55 @@ function onKeydown(event) {
     return;
   }
   if (isTyping(event.target) || inCompose) return;
+  // ⌘Z (macOS) / Ctrl+Z: o último "Desfazer" de mover que está à vista (1.7), fora de campos e do editor; com menu
+  // aberto, não. Sem nenhum, o atalho segue para o menu Editar (lá não faz nada fora de um campo)
+  if ((isMac() ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) && !event.shiftKey && !event.altKey && (lower(event.key) === 'z' || (event.code === 'KeyZ' && !/^[a-z]$/i.test(event.key)))) {
+    const undo = state.menu ? null : lastUndo();
+    if (!undo) return;
+    event.preventDefault();
+    if (!event.repeat) undo.button.click();
+    return;
+  }
+  // ⌘A (macOS) / Ctrl+A: marca todas as linhas carregadas (1.7). Só com o foco na lista (ou no cabeçalho e nos filtros
+  // dela), no painel da seleção ou em lugar nenhum — nunca num campo, no editor (saíram acima), num menu, em Agendados,
+  // fora de uma pasta, nem com texto do leitor selecionado: aí segue para o menu Editar, como antes. A página recebe a
+  // tecla antes do menu nas três plataformas (keys-probe.md da 1.7), e o preventDefault o segura
+  if ((isMac() ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) && !event.shiftKey && !event.altKey && (lower(event.key) === 'a' || (event.code === 'KeyA' && !/^[a-z]$/i.test(event.key)))) {
+    if (state.menu || inScheduled() || !currentFolder() || !selectAllTarget(event.target)) return;
+    event.preventDefault();
+    if (!event.repeat) selectAllLoaded();
+    return;
+  }
   if (event.altKey || (mod && !['ArrowUp', 'ArrowDown'].includes(event.key))) return;
   // Com o foco no painel de pastas, as teclas da mensagem (Delete, E, V…) não agem na mensagem selecionada na lista: só
   // buscar e escrever. As de andar (j/k/↑/↓, como na 1.5.1 depois de clicar numa pasta) levam o foco para a lista e andam
-  if (event.target && event.target.closest && event.target.closest('#folders') && !FOLDER_PANE_KEYS.has(keyId(event))) {
-    if (!FOLDER_NAV_KEYS.has(keyId(event))) return;
+  if (event.target && event.target.closest && event.target.closest('#folders-pane') && !FOLDER_PANE_KEYS.has(keyId(event))) {
+    // Shift+J/K (1.7, estender a seleção) andam como j/k: levam o foco à lista
+    if (!FOLDER_NAV_KEYS.has(keyId(event).replace(/^shift\+/, ''))) return;
+    closeDrawer({ focus: 'none' }); // na gaveta: ela fecha e a lista atrás dela anda
     const list = $('#list');
     if (list && !list.hidden) list.focus({ preventScroll: true });
   }
   // Enter/espaço num botão ou link focado é do próprio botão
   if ((event.key === 'Enter' || event.key === ' ') && event.target.closest && event.target.closest('button, a, [role=button]')) return;
-  const run = (inScheduled() ? SCHED_KEYMAP : KEYMAP).get(keyId(event));
+  const map = inScheduled() ? SCHED_KEYMAP : selecting() ? SEL_KEYMAP : KEYMAP;
+  // Shift+↑/↓ estendem a seleção (1.7; keyId não conta o Shift das setas); em Agendados continuam sendo ↑/↓
+  const id = keyId(event);
+  const run = (event.shiftKey && (id === 'arrowup' || id === 'arrowdown') && map.get(`shift+${id}`)) || map.get(id);
   if (!run) return;
   run();
   event.preventDefault();
+}
+
+/** ⌘A marca as linhas com o foco na lista, no painel da seleção ou em lugar nenhum (sem texto do leitor selecionado). */
+function selectAllTarget(target) {
+  if (!target || !target.closest) return false;
+  if (target.closest('#list-pane')) return true;
+  if (selecting() && target.closest('#reader')) return true;
+  if (target !== document.body && target !== document.documentElement) return false;
+  // Clicou no assunto ou no remetente do leitor (texto que se seleciona): o ⌘A é o "Selecionar tudo" de sempre
+  const sel = document.getSelection();
+  return selecting() || !(sel && sel.rangeCount && sel.anchorNode && $('#reader').contains(sel.anchorNode));
 }
 
 function trapFocus(event) {
@@ -8196,8 +10709,22 @@ function wire() {
   $('#compose-later').append(icon('clock'));
   $('#compose-hint').textContent = `${isMac() ? '⌘' : 'Ctrl'}+Enter envia`;
 
-  $('#menu-btn').addEventListener('click', () => (document.body.classList.contains('drawer-open') ? closeDrawer() : openDrawer()));
-  $('#drawer-backdrop').addEventListener('click', closeDrawer);
+  setIcon($('#pane-pin .ico-slot'), 'pin');
+  const menuButton = $('#menu-btn');
+  menuButton.addEventListener('click', onMenuButton);
+  menuButton.addEventListener('dragover', onMenuDragOver);
+  menuButton.addEventListener('dragleave', (event) => {
+    if (!event.relatedTarget || !menuButton.contains(event.relatedTarget)) cancelMenuHold();
+  });
+  $('#drawer-backdrop').addEventListener('click', () => closeDrawer({ focus: 'none' }));
+  $('#pane-pin').addEventListener('click', () => setFoldersCollapsed(false));
+  // Tab (ou clique) saindo da gaveta para a lista, o leitor, o topo ou o editor fecha a gaveta; o "…" (popMenu), os
+  // popovers e os modais abertos a partir dela ficam fora do #app e não fecham
+  $('#folders-pane').addEventListener('focusout', (event) => {
+    const to = event.relatedTarget;
+    if (!drawerOpen() || !to || !to.closest || to.closest('#menu-btn')) return;
+    if ($('#app').contains(to) && !$('#folders-pane').contains(to)) closeDrawer({ focus: 'none' });
+  });
   $('#compose-btn').addEventListener('click', () => openCompose({ mode: 'new' }));
   $('#identity-btn').addEventListener('click', identityModal);
 
@@ -8230,7 +10757,7 @@ function wire() {
       return;
     }
     const button = event.target.closest('.folder[data-path]');
-    if (button && !button.disabled && button.getAttribute('aria-disabled') !== 'true' && !state.busyFolders.has(button.dataset.path)) setFolder(button.dataset.path);
+    if (button && !button.disabled && button.getAttribute('aria-disabled') !== 'true' && (!state.busyFolders.has(button.dataset.path) || (state.emptying && state.emptying.path === button.dataset.path))) setFolder(button.dataset.path);
   });
   // Botão direito numa pasta: o menu dela no ponto do clique (e não o menu de contexto da página). Agendados não tem
   folders.addEventListener('contextmenu', (event) => {
@@ -8273,13 +10800,23 @@ function wire() {
     // Só o que saiu desta lista, neste arrasto: a marca do dragstart, a pasta aberta e mensagens que estão nela
     const token = dragToken;
     dragToken = null;
+    const snap = dragSnap;
+    dragSnap = null;
     if (!data || typeof data !== 'object' || !token || data.token !== token) return;
+    // A seleção (1.7): as linhas do instantâneo do dragstart, em lote, se a lista e a pasta ainda são as dele
+    if (data.kind === 'selection') {
+      if (!snap || snap.token !== token || snap.folder !== openPath() || snap.list !== state.list || !selecting()) return;
+      batch('move', { to: { folder: target.dataset.path } }, snap);
+      if (drawerByDrag) closeDrawer({ focus: 'none' });
+      return;
+    }
     if (data.folder !== openPath() || !Array.isArray(data.uids) || data.uids.length > 500) return;
     const uids = uidList(data.uids);
     if (!uids.length || uids.length !== data.uids.length || !uids.every((u) => findMessage(u))) return;
     // Linha de conversa: vai a conversa inteira desta pasta
     if (uids.length > 1 && groupingHere()) convMove({ folder: target.dataset.path }, convTarget(uids));
     else moveMessages(uids, { folder: target.dataset.path });
+    if (drawerByDrag) closeDrawer({ focus: 'none' });
   });
 
   const list = $('#list');
@@ -8291,6 +10828,10 @@ function wire() {
     }
     const row = event.target.closest('.msg[data-uid]');
     if (!row || row.classList.contains('skeleton')) return;
+    // Seleção múltipla (1.7): no Mac o Ctrl-clique é o botão direito (o menu da linha; o click nem vem, mas por garantia
+    // não abre); Shift, ⌘/Ctrl e a caixa da linha (no modo) marcam sem abrir
+    if (isMac() && event.ctrlKey && !event.metaKey) return;
+    if (selectionClick(row, event)) return;
     const uids = rowUids.get(row) || [Number(row.dataset.uid)];
     const folder = openPath();
     // A linha da conversa (ou mensagem) que já está aberta: nada muda. Outra linha que o motor juntou à conversa aberta
@@ -8331,12 +10872,23 @@ function wire() {
     }
     event.dataTransfer.clearData();
     dragToken = newDragToken();
-    event.dataTransfer.setData(DRAG_TYPE, JSON.stringify({ folder, uids, token: dragToken }));
+    dragSnap = null;
     event.dataTransfer.effectAllowed = 'move';
+    // Linha marcada, no modo: vai a seleção inteira (a de fora vai sozinha, como na 1.6.0)
+    if (selecting() && isPicked(uids)) {
+      dragSnap = { ...selectionSnapshot(), token: dragToken };
+      event.dataTransfer.setData(DRAG_TYPE, JSON.stringify({ token: dragToken, kind: 'selection' }));
+      dragPill(event, batchUnit(dragSnap));
+      return;
+    }
+    event.dataTransfer.setData(DRAG_TYPE, JSON.stringify({ folder, uids, token: dragToken }));
   });
   list.addEventListener('dragend', () => {
     setDropTarget(null);
     dragToken = null; // o drop (se houve) vem antes do dragend: depois do fim do arrasto a marca não vale mais
+    dragSnap = null;
+    cancelMenuHold();
+    if (drawerByDrag) closeDrawer({ focus: 'none' }); // a gaveta que o arrasto abriu (solto fora ou numa pasta)
   });
 
   $('#reader').addEventListener('click', (event) => {
@@ -8434,8 +10986,14 @@ function wire() {
   });
   const single = matchMedia('(max-width: 720px)');
   const applySingle = () => document.body.classList.toggle('single', single.matches);
-  single.addEventListener('change', applySingle);
+  // Na coluna única as ações da seleção vão para o cabeçalho da lista (o painel do leitor não aparece lá)
+  single.addEventListener('change', () => {
+    applySingle();
+    if (selecting()) renderListHead();
+  });
   applySingle();
+  narrowPane.addEventListener('change', onPaneWidth);
+  renderMenuButton();
 }
 
 // ---------- estado para o smoke (só leitura do que a tela já mostra) ----------
@@ -8469,6 +11027,11 @@ Object.defineProperty(window, '__mailSmoke', {
         conversations: conversationsOn(),
         iframes: document.querySelectorAll('#reader iframe').length,
         iframe: frame ? { sandbox: frame.getAttribute('sandbox'), csp: frame.getAttribute('csp') } : null,
+        // Guardião do corpo (1.7): iframe vazio fora do leitor enquanto há mensagem aberta
+        keeper: (() => {
+          const k = document.querySelector('iframe.body-keeper');
+          return { present: !!k, sandbox: k ? k.getAttribute('sandbox') : null, csp: k ? k.getAttribute('csp') : null, inReader: !!(k && k.closest('#reader')) };
+        })(),
         composeOpen: !!state.compose && !composeEl().hidden,
         banner: bannerState(),
         bannerText: $('#banner').hidden ? '' : $('#banner').textContent.trim(),
@@ -8478,6 +11041,12 @@ Object.defineProperty(window, '__mailSmoke', {
         remoteContent: state.content ? state.content.remote : 0,
         largeBody: !!(state.content && state.content.large),
         toasts: Array.from(document.querySelectorAll('#toasts .toast:not(.leaving) .toast-text'), (t) => t.textContent),
+        // 1.7: o "Desfazer" que o ⌘Z/Ctrl+Z acionaria agora (o texto do aviso dele), ou null
+        undo: (() => {
+          const u = lastUndo();
+          const t = u && u.node.querySelector('.toast-text');
+          return t ? t.textContent : null;
+        })(),
         remoteImages: state.remoteImages,
         modal: state.modal ? state.modal.kind : null,
         menu: state.menu ? { label: state.menu.label, items: state.menu.items.slice() } : null,
@@ -8486,7 +11055,35 @@ Object.defineProperty(window, '__mailSmoke', {
           return e ? e.textContent : null;
         })(),
         busyFolders: Array.from(state.busyFolders.keys()),
+        // Esvaziar (1.7): o esvaziamento em curso e os rótulos dos botões do cabeçalho da lista
+        emptying: state.emptying ? { path: state.emptying.path, done: state.emptying.done, expect: state.emptying.expect } : null,
+        // A caixa (1.7): a da lista (vai no apagar de vez), a do main e quantas vezes a conta mudou de caixa nesta tela
+        box: { list: state.list.box, info: state.info ? state.info.box || null : null, epoch: state.boxEpoch, open: { ...state.openGuard } },
+        // Os botões dos avisos à vista ("Desfazer", "Continuar"), com o texto do aviso
+        toastActions: Array.from(document.querySelectorAll('#toasts .toast:not(.leaving)'), (t) => ({ text: (t.querySelector('.toast-text') || {}).textContent || '', action: (t.querySelector('.toast-action') || {}).textContent || null })),
+        listTools: Array.from(document.querySelectorAll('#list-head .list-tools button'), (b) => b.getAttribute('aria-label') || b.textContent.trim()),
+        // Seleção múltipla (1.7): o modo, as linhas marcadas (chaves) e as UIDs, o cursor e a âncora; o painel do leitor
+        selection: (() => {
+          const sel = state.list.sel;
+          const on = selecting();
+          const picked = on ? rowLists().filter((l) => l.some((u) => sel.uids.has(u))) : [];
+          return { mode: on, count: picked.length, rows: picked.map((l) => `u:${l[0]}`), uids: [...sel.uids].sort((a, b) => a - b), cursor: state.selectedUid, anchor: sel.anchor, status: ($('#sel-status') || {}).textContent || '' };
+        })(),
+        selPanel: (() => {
+          const p = selecting() && selPanel && $('#reader').contains(selPanel.node) ? selPanel : null;
+          return p ? { title: p.title.textContent, sub: p.summary.textContent, notes: Array.from(p.notes.children, (n) => n.textContent), keys: p.keys.textContent, actions: Array.from(p.node.querySelectorAll('#reader-actions [data-action]'), (b) => (b.disabled ? `${b.dataset.action}:off` : b.dataset.action)),
+            tools: Array.from(p.node.querySelectorAll('#reader-actions [data-action]'), (b) => ({ action: b.dataset.action, label: ($('.lbl', b) || {}).textContent || '', title: b.title, aria: b.getAttribute('aria-label'), pressed: b.getAttribute('aria-pressed'), off: b.disabled })) } : null;
+        })(),
+        // Lotes da seleção (1.7): as pastas com lote na fila ou em curso e o aviso de progresso à vista
+        batching: Array.from(batchFolders.keys()),
+        progress: ($('#toasts .toast.progress .toast-text') || {}).textContent || null,
         dropTarget: dropTarget ? dropTarget.dataset.path || null : null,
+        // Painel de pastas (1.7): o modo, a gaveta (e se o arrasto a abriu), o ≡ e o pontinho
+        pane: (() => {
+          const b = $('#menu-btn');
+          const dot = $('.menu-dot', b);
+          return { mode: paneMode(), collapsed: state.foldersCollapsed, drawer: drawerOpen(), byDrag: drawerByDrag, title: b.title, label: b.getAttribute('aria-label'), expanded: b.getAttribute('aria-expanded'), dot: dot && !dot.hidden ? dot.dataset.tone || null : null, animating: document.body.classList.contains('folders-anim') || document.body.classList.contains('folders-collapsing') };
+        })(),
         // Assinatura (1.6.0): o resumo, a faixa do editor e as prévias (iframes com sandbox e CSP)
         sig: richSig() ? { kind: richSig().kind, rev: richSig().rev, images: richSig().images } : null,
         sigBlock: SIG(),
@@ -8542,6 +11139,8 @@ async function init() {
   }
   state.info = info;
   state.info.tags = cleanTags(info.tags);
+  // Painel recolhido (1.7) antes de as pastas chegarem, sem animação
+  applyFoldersCollapsed(info.foldersCollapsed === true);
   renderAccount();
   renderFilterBar();
   $('#compose-hint').textContent = `${isMac() ? '⌘' : 'Ctrl'}+Enter envia`;

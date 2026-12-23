@@ -783,7 +783,16 @@ async function main() {
   if (inTrash) {
     res = await call('move', { account: W, folder: PB.trash, uids: [inTrash.uid], to: 'trash' });
     check('trash estando na Lixeira: invalid', errCode(res) === 'invalid', describe(res));
-    res = await call('deleteForever', { account: W, folder: PB.trash, uids: [inTrash.uid] });
+    // 1.7 (seg-2): com a UIDVALIDITY e a caixa da lista; outra UIDVALIDITY ou outra caixa = stale e nada sai
+    const trashPage = value(await call('list', { account: W, folder: PB.trash, limit: 5 }));
+    check('lista da Lixeira traz a UIDVALIDITY e a caixa (16 hex)', !!trashPage && /^\d+$/.test(trashPage.uidValidity || '') && /^[0-9a-f]{16}$/.test(trashPage.box || ''), trashPage && { uidValidity: trashPage.uidValidity, box: trashPage.box });
+    if (trashPage) {
+      res = await call('deleteForever', { account: W, folder: PB.trash, uids: [inTrash.uid], uidValidity: `1${trashPage.uidValidity}`, box: trashPage.box });
+      check('apagar de vez com outra UIDVALIDITY: stale e a mensagem fica', errCode(res) === 'stale' && (await hits(W, PB.trash, dupSubject)) >= 1, describe(res));
+      res = await call('deleteForever', { account: W, folder: PB.trash, uids: [inTrash.uid], uidValidity: trashPage.uidValidity, box: trashPage.box === 'f'.repeat(16) ? 'e'.repeat(16) : 'f'.repeat(16) });
+      check('apagar de vez com outra caixa: stale e a mensagem fica', errCode(res) === 'stale' && (await hits(W, PB.trash, dupSubject)) >= 1, describe(res));
+    }
+    res = await call('deleteForever', { account: W, folder: PB.trash, uids: [inTrash.uid], ...(trashPage ? { uidValidity: trashPage.uidValidity, box: trashPage.box } : {}) });
     check('deleteForever', value(res) === true, describe(res));
     check('apagada de vez', (await listAll(W, PB.trash)).every((m) => m.uid !== inTrash.uid));
   }
@@ -844,12 +853,116 @@ async function main() {
   const subNow = fl.find((f) => f.path === `${FB}/2027`);
   check('markFolderRead: count 1 e a pasta sem não lidas', value(res) && value(res).count === 1 && !!subNow && subNow.unseen === 0, { res: describe(res), unseen: subNow && subNow.unseen });
   res = await call('deleteFolder', { account: W, folder: FB, dryRun: true });
-  check('deleteFolder (plano): trash, 1 mensagem, 1 subpasta', value(res) && value(res).mode === 'trash' && value(res).messages === 1 && value(res).subfolders === 1, describe(res));
-  res = await call('deleteFolder', { account: W, folder: FB, expect: 0, mode: 'trash' });
+  const planFB = value(res);
+  check('deleteFolder (plano): trash, 1 mensagem, 1 subpasta e a caixa (16 hex)', planFB && planFB.mode === 'trash' && planFB.messages === 1 && planFB.subfolders === 1 && /^[0-9a-f]{16}$/.test(planFB.box || ''), describe(res));
+  const boxFB = planFB && planFB.box;
+  // 1.7 (w4-caixa, delta-motor-1): a execução com outra caixa (a conta teria mudado de servidor ou usuário desde o
+  // plano) = canceled antes de qualquer comando; sem a caixa = invalid
+  res = await call('deleteFolder', { account: W, folder: FB, expect: 1, mode: 'trash', subfolders: 1, box: boxFB === 'f'.repeat(16) ? 'e'.repeat(16) : 'f'.repeat(16) });
+  check('deleteFolder com a caixa de outra conta: canceled "A conta mudou desde a confirmação." e nada sai', errCode(res) === 'canceled' && !res.ok && res.error.message === 'A conta mudou desde a confirmação.' && (await pathsOf()).includes(`${FB}/2027`), describe(res));
+  res = await call('deleteFolder', { account: W, folder: FB, expect: 1, mode: 'trash', subfolders: 1 });
+  check('deleteFolder sem a caixa: invalid e nada sai', errCode(res) === 'invalid' && (await pathsOf()).includes(`${FB}/2027`), describe(res));
+  res = await call('deleteFolder', { account: W, folder: FB, expect: 1, mode: 'trash', subfolders: 0, box: boxFB });
+  check('deleteFolder com menos subpastas do que há (0 de 1): canceled e nada sai', errCode(res) === 'canceled' && (await pathsOf()).includes(`${FB}/2027`), describe(res));
+  res = await call('deleteFolder', { account: W, folder: FB, expect: 0, mode: 'trash', subfolders: 1, box: boxFB });
   check('expect 0 com 1 mensagem: canceled e nada sai', errCode(res) === 'canceled' && (await pathsOf()).includes(`${FB}/2027`), describe(res));
-  res = await call('deleteFolder', { account: W, folder: FB, expect: 1, mode: 'trash' });
+  res = await call('deleteFolder', { account: W, folder: FB, expect: 1, mode: 'trash', subfolders: 1, box: boxFB });
   const afterDelete = await pathsOf();
   check('deleteFolder: as duas pastas saem e a mensagem vai para a Lixeira', value(res) && value(res).messages === 1 && !afterDelete.some((x) => x.startsWith(TAG)) && !!(await findUid(W, PB.trash, lateSubject, 5000)), describe(res));
+
+  // 13b2. Esvaziar a Lixeira e o Spam (1.7), na caixa do bruno: o plano, a que chega depois dele fica, expect menor =
+  // canceled, o Spam e as recusas (Entrada, Arquivo). Esvazia a Lixeira e o Spam inteiros do bruno (usuário de teste; o
+  // reset do fim volta o semeado); com MAIL_NO_RESET=1 e outras mensagens lá, só o plano (aviso)
+  console.log('== esvaziar Lixeira e Spam (1.7)');
+  const ES = [1, 2, 3].map((i) => `${TAG} esvaziar ${i}`);
+  for (const subject of ES) await call('send', { account: W, message: outgoing({ subject, text: 'Para esvaziar.' }) }, 60000);
+  const esv = [];
+  for (const subject of ES) esv.push(await findUid(W, 'INBOX', subject, 20000));
+  check('esvaziar: as 3 mensagens da rodada chegaram', esv.every(Boolean), esv.map((m) => !!m));
+  if (esv.every(Boolean)) {
+    res = await call('move', { account: W, folder: 'INBOX', uids: [esv[0].uid, esv[1].uid], to: 'trash' });
+    check('esvaziar: 2 vão para a Lixeira', value(res) && value(res).to === PB.trash, describe(res));
+    await findUid(W, PB.trash, ES[1], 5000);
+    const planT = value(await call('emptyFolder', { account: W, folder: PB.trash, dryRun: true }));
+    check('plano da Lixeira: trash, pelo menos as 2, maior UID, UIDVALIDITY em texto, UIDPLUS e pode apagar', !!planT && planT.kind === 'trash' && planT.messages >= 2 && Number.isInteger(planT.maxUid) && planT.maxUid > 0 && /^\d+$/.test(planT.uidValidity) && planT.uidplus === true && planT.canDelete === true && /^[0-9a-f]{16}$/.test(planT.box || ''), planT);
+    res = await call('move', { account: W, folder: 'INBOX', uids: [esv[2].uid], to: 'trash' });
+    check('esvaziar: a 3ª chega à Lixeira depois do plano', value(res) && value(res).to === PB.trash && !!(await findUid(W, PB.trash, ES[2], 5000)), describe(res));
+    const othersIn = async (folder) => (await listAll(W, folder)).filter((m) => !String(m.subject || '').includes(TAG)).length;
+    const keepSeeded = !!process.env.MAIL_NO_RESET && (await othersIn(PB.trash)) + (await othersIn(PB.junk)) > 0;
+    warn('esvaziar: execução (com MAIL_NO_RESET=1 e mensagens semeadas na Lixeira/Spam do bruno, só o plano)', !keepSeeded);
+    if (planT && !keepSeeded) {
+      res = await call('emptyFolder', { account: W, folder: PB.trash, expect: planT.messages - 1, maxUid: planT.maxUid, uidValidity: planT.uidValidity, box: planT.box });
+      check('expect menor que o escopo: canceled e nada sai', errCode(res) === 'canceled' && (await hits(W, PB.trash, ES[0])) === 1, describe(res));
+      res = await call('emptyFolder', { account: W, folder: PB.trash, expect: planT.messages, maxUid: planT.maxUid, uidValidity: '1' + planT.uidValidity, box: planT.box });
+      check('UIDVALIDITY diferente: canceled e nada sai', errCode(res) === 'canceled' && (await hits(W, PB.trash, ES[0])) === 1, describe(res));
+      // 1.7 (motor-1/seg-1): o plano de outra caixa (servidor, porta ou usuário) não roda aqui
+      res = await call('emptyFolder', { account: W, folder: PB.trash, expect: planT.messages, maxUid: planT.maxUid, uidValidity: planT.uidValidity, box: planT.box === 'f'.repeat(16) ? 'e'.repeat(16) : 'f'.repeat(16) });
+      check('caixa diferente: canceled ("A conta mudou desde a confirmação.") e nada sai', errCode(res) === 'canceled' && res.error.message === 'A conta mudou desde a confirmação.' && (await hits(W, PB.trash, ES[0])) === 1, describe(res));
+      res = await call('emptyFolder', { account: W, folder: PB.trash, expect: planT.messages, maxUid: planT.maxUid, uidValidity: planT.uidValidity });
+      check('fatia sem a caixa: invalid e nada sai', errCode(res) === 'invalid' && (await hits(W, PB.trash, ES[0])) === 1, describe(res));
+      mark = events.length;
+      let rv = null;
+      let deleted = 0;
+      for (let round = 0; round < 10; round++) {
+        res = await call('emptyFolder', { account: W, folder: PB.trash, expect: planT.messages, maxUid: planT.maxUid, uidValidity: planT.uidValidity, box: planT.box }, 90000);
+        rv = value(res);
+        if (!rv) break;
+        deleted += rv.deleted;
+        if (rv.done || !rv.deleted) break;
+      }
+      check('esvaziar a Lixeira: as do plano saem (remaining 0), a 3ª fica (newer ≥ 1)', !!rv && rv.done === true && rv.remaining === 0 && deleted === planT.messages && rv.newer >= 1, { res: describe(res), rv, deleted });
+      check('... no servidor: as 2 sumiram e a 3ª continua na Lixeira', (await hits(W, PB.trash, ES[0])) === 0 && (await hits(W, PB.trash, ES[1])) === 0 && (await hits(W, PB.trash, ES[2])) === 1);
+      warn('evento changed da Lixeira', !!(await waitEvent((e) => e.account === W && e.name === 'changed' && e.data && e.data.folder === PB.trash, 5000, mark)));
+    }
+    const third = keepSeeded ? null : await findUid(W, PB.trash, ES[2], 5000);
+    res = third ? await call('move', { account: W, folder: PB.trash, uids: [third.uid], to: 'junk' }) : { ok: false, error: { code: 'sem-mensagem' } };
+    if (!keepSeeded) {
+      check('esvaziar: a 3ª vai para o Spam', value(res) && value(res).to === PB.junk, describe(res));
+      await findUid(W, PB.junk, ES[2], 5000);
+      const planJ = value(await call('emptyFolder', { account: W, folder: PB.junk, dryRun: true }));
+      check('plano do Spam: junk, pelo menos 1', !!planJ && planJ.kind === 'junk' && planJ.messages >= 1, planJ);
+      res = planJ ? await call('emptyFolder', { account: W, folder: PB.junk, expect: planJ.messages, maxUid: planJ.maxUid, uidValidity: planJ.uidValidity, box: planJ.box }, 90000) : res;
+      check('esvaziar o Spam: done e a da rodada sumiu', value(res) && value(res).done === true && (await hits(W, PB.junk, ES[2])) === 0, describe(res));
+    }
+  }
+  const refusedEmpty = [];
+  for (const folder of ['INBOX', PB.archive, 'Clientes/2026']) {
+    const r = await call('emptyFolder', { account: W, folder, dryRun: true });
+    refusedEmpty.push({ folder: folder === 'INBOX' ? 'INBOX' : 'outra', code: errCode(r) });
+  }
+  check('esvaziar Entrada, Arquivo ou pasta comum: invalid', refusedEmpty.every((r) => r.code === 'invalid'), refusedEmpty);
+
+  // 13b3. Mover com o mapa (1.7), na caixa do bruno: 3 para o Arquivo e o "Desfazer" pelo mapa (voltam à Entrada com
+  // UIDs novas, a UIDVALIDITY do Arquivo conferida); de novo com a UIDVALIDITY errada = stale e nada sai
+  console.log('== mover e desfazer pelo mapa (1.7)');
+  const MV = [1, 2, 3].map((i) => `${TAG} desfazer ${i}`);
+  for (const subject of MV) await call('send', { account: W, message: outgoing({ subject, text: 'Para desfazer.' }) }, 60000);
+  const mvs = [];
+  for (const subject of MV) mvs.push(await findUid(W, 'INBOX', subject, 20000));
+  check('desfazer: as 3 mensagens da rodada chegaram', mvs.every(Boolean), mvs.map((m) => !!m));
+  if (mvs.every(Boolean)) {
+    const origUids = mvs.map((m) => m.uid).sort((a, b) => a - b);
+    res = await call('move', { account: W, folder: 'INBOX', uids: origUids, to: 'archive' });
+    const mv = value(res);
+    check('mover 3 para o Arquivo: o mapa com as 3 (origem = as pedidas) e a UIDVALIDITY do Arquivo em texto', !!mv && mv.to === PB.archive && Array.isArray(mv.map) && mv.map.length === 3 && JSON.stringify(mv.map.map((x) => x[0])) === JSON.stringify(origUids) && /^\d+$/.test(mv.uidValidity || '') && /^[0-9a-f]{16}$/.test(mv.box || ''), { res: describe(res), mv });
+    if (mv && Array.isArray(mv.map) && mv.map.length) {
+      // 1.7 (motor-1): o mapa com a caixa de outra conta = stale, nada sai do Arquivo; com a caixa do mover, volta
+      res = await call('move', { account: W, folder: mv.to, uids: mv.map.map((x) => x[1]), to: { folder: 'INBOX' }, uidValidity: mv.uidValidity, box: mv.box === 'f'.repeat(16) ? 'e'.repeat(16) : 'f'.repeat(16) });
+      check('desfazer com a caixa de outra conta: stale e nada sai do Arquivo', errCode(res) === 'stale' && (await hits(W, PB.archive, MV[0])) === 1, describe(res));
+      res = await call('move', { account: W, folder: mv.to, uids: mv.map.map((x) => x[1]), to: { folder: 'INBOX' }, uidValidity: mv.uidValidity });
+      check('desfazer com a uidValidity e sem a caixa: invalid', errCode(res) === 'invalid', describe(res));
+      res = await call('move', { account: W, folder: mv.to, uids: mv.map.map((x) => x[1]), to: { folder: 'INBOX' }, uidValidity: mv.uidValidity, box: mv.box });
+      const back = value(res);
+      const nowIn = [];
+      for (const subject of MV) nowIn.push(await findUid(W, 'INBOX', subject, 5000));
+      const newUids = nowIn.filter(Boolean).map((m) => m.uid).sort((a, b) => a - b);
+      check('desfazer pelo mapa: as 3 de volta na Entrada com UIDs novas (as do mapa da volta) e fora do Arquivo', !!back && back.to === 'INBOX' && Array.isArray(back.map) && back.map.length === 3 && newUids.length === 3 && JSON.stringify(back.map.map((x) => x[1]).sort((a, b) => a - b)) === JSON.stringify(newUids) && newUids.every((u) => !origUids.includes(u)) && (await hits(W, PB.archive, MV[0])) === 0, { res: describe(res), back, newUids });
+      if (back && Array.isArray(back.map) && back.map.length) {
+        res = await call('move', { account: W, folder: 'INBOX', uids: newUids, to: 'archive', uidValidity: `1${back.uidValidity}`, box: back.box });
+        check('UIDVALIDITY errada: stale e nada sai da Entrada', errCode(res) === 'stale' && (await hits(W, 'INBOX', MV[1])) === 1 && (await hits(W, PB.archive, MV[1])) === 0, describe(res));
+      }
+    }
+  }
 
   // 13c. Filtros, etiquetas, sugestões e conversas (1.6.0), na caixa do bruno, com mensagens desta rodada: conversa pelos
   // cabeçalhos (sem a forjada, sem mexer no \Seen; PALETTE_MAIL_NO_THREADID=1 força esse caminho num servidor com
@@ -1163,7 +1276,7 @@ async function main() {
   // Pastas desta rodada que sobraram (o "gerenciar pastas" parou no meio): saem com o que tiverem
   for (const f of fW2.filter((x) => x.path.startsWith(TAG) && !x.parent)) {
     const plan = value(await call('deleteFolder', { account: W, folder: f.path, dryRun: true }));
-    if (plan) await call('deleteFolder', { account: W, folder: f.path, expect: plan.messages, mode: plan.mode });
+    if (plan) await call('deleteFolder', { account: W, folder: f.path, expect: plan.messages, mode: plan.mode, subfolders: plan.subfolders, box: plan.box });
   }
   const leftFolders = ((value(await call('folders', { account: W })) || []).filter((x) => x.path.startsWith(TAG))).length;
   check('limpeza: nenhuma pasta desta rodada ficou', leftFolders === 0, { pastas: leftFolders });

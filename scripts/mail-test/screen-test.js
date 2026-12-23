@@ -155,7 +155,151 @@
 //      some com o menu da pasta aberto; rótulos do agendar inteiros; "Dezembro de 2026".
 //  56. Editor de um agendado com a assinatura rica de então e a conta em "Só texto": faixa "Vai com a assinatura de
 //      quando foi agendada" + "Usar só o texto".
-// Imprime PASS/FAIL por conferência; código de saída ≠ 0 se alguma falhar. Leva cerca de 5 min.
+// 1.7:
+//  63. Guardião do corpo: 10 mensagens abertas em sequência (open de 300 ms, como o servidor) ficam no mesmo processo
+//      (osProcessId dos frames pelo framesInSubtree) e os renderers não passam de base + 2; o guardião é um iframe
+//      escondido no body (fora do #reader) com o sandbox do corpo e CSP default-src 'none', o mesmo nó do começo ao
+//      fim; o closeReader o tira e o processo do corpo some.
+//  64. Painel de pastas recolhível: o ≡ à vista em 1180 px ("Recolher pastas (⌘B)", aria-controls); o clique recolhe
+//      (animado; o painel sai do Tab, o leitor alarga) e grava só { on } pelo setFoldersCollapsed; o 'prefs' de outra
+//      tela desfaz sem animação; ⌘B (darwin) e Ctrl+B (linux, também na busca e com teclado não latino) trocam; ⌘B no
+//      painel leva o foco à lista; não agem ⌃B no Mac, ⌘⇧B, ⌘⌥B, tecla segurada, ⌘X do Dvorak, ⌘B com modal ou menu;
+//      no editor ⌘⇧M, ⌘⇧Enter e ⌘Enter continuam; recolhido no mail:info abre recolhido sem a classe de animação.
+//  65. Gaveta do painel recolhido: o ≡ abre com o foco na pasta aberta; escolher fecha e leva o foco à lista; Esc
+//      devolve ao ≡; o foco saindo para a lista ou o topo fecha; o "…" e o modal de pasta não; j fecha e anda;
+//      etiqueta filtra e fecha; o pontinho (teal com a Entrada não lida, âmbar com agendado; nada ao lado); "Fixar ao
+//      lado" e ⌘B com a gaveta aberta fixam na hora.
+//  66. Segurar o arrasto sobre o ≡ 600 ms abre a gaveta (só o arrasto desta tela; o foco fica), soltar numa pasta move e
+//      fecha, o dragend fecha; 860 px (gaveta, foco, arrasto), 640 px (dragstart cancelado); 860 → 1180 px com a gaveta
+//      aberta e o painel ao lado tira a gaveta e o fundo escuro (recolhido, ela fica).
+//  67. Esvaziar a Lixeira e o Spam: o botão "Esvaziar" (1º do cabeçalho, rótulo "… apaga tudo para sempre") só na
+//      Lixeira e no Spam com mensagens (nem na Entrada, nem nos "Resultados", nem vazio) e o item do menu da pasta; o
+//      plano antes, a confirmação com a contagem dele (Cancelar primeiro; a nota das subpastas); Cancelar não manda
+//      nada; durante: lista "Esvaziando a Lixeira… X de Y apagadas" (role=status), leitor fechado, sem página nem linhas
+//      de volta no changed, o Esvaziar ocupado e com o foco; as fatias com o escopo do plano; o fim com "… · 1 que
+//      chegou depois ficou" e a lista recarregada; Spam com os textos dele.
+//  68. Esvaziar: plano 0 ("já está vazio"), canDelete false, erro no meio (aviso fixo com o progresso e "Continuar", que
+//      segue o mesmo escopo sem perguntar), canceled sem Continuar, editor encaminhando da Lixeira, modal aberto quando o
+//      plano chega (fica), trocar de pasta durante (continua; o outro Esvaziar espera; a Lixeira abre com o progresso).
+//  69. "Desfazer" em todo mover (o modelo devolve o mapa por padrão; moveMap: false = sem UIDPLUS): arquivar uma
+//      mensagem mostra "Arquivada" com "Desfazer" (8 s); o clique e o ⌘Z/Ctrl+Z mandam o move de volta (as UIDs do
+//      mapa, to { folder: origem }, a uidValidity do destino) e "Mensagem de volta a “Entrada”", com a lista da origem
+//      recarregada; conversa ("Conversa arquivada" → "Conversa de volta a “Entrada”"); mover para uma pasta (V); sem
+//      mapa, sem botão e o ⌘Z não faz nada; o ⌘Z depois de o aviso sair (tempo) não faz nada; quatro arquivar seguidos:
+//      o 1º perde o "Desfazer", o ⌘Z desfaz o 4º e depois o 3º; stale mostra o texto do motor, mapa vazio "Nada para
+//      desfazer…" e outro erro "Não foi possível desfazer: …"; o ⌘Z não age num campo de texto, com Shift, com menu
+//      aberto, com ⌃Z no Mac, nem com ⌘Z no Linux (lá é Ctrl+Z).
+// Seleção múltipla (1.7; model.info.platform escolhe Mac ou Win/Linux; o move/open contam no calls[]):
+//  70. Gestos de verdade (sendInputEvent com Shift e ⌘ ou Ctrl) e sintéticos: Shift-clique faz a faixa a partir da
+//      escolhida e estende sem desfazer (base ∪ faixa da âncora); ⌘/Ctrl-clique alterna; a caixa só no modo, por cima do
+//      avatar (fora dele o avatar abre); x e Espaço alternam o cursor; j só anda; Shift+↑/↓ e Shift+J estendem (e
+//      cancelam a abertura que vinha); ⌘A/Ctrl+A = as carregadas; Esc limpa e o cursor fica; nenhum 'open' em nenhum
+//      gesto; aria-multiselectable, aria-selected, aria-activedescendant e o #sel-status.
+//  71. Mac × Win/Linux: no Mac o click com Ctrl não marca nem abre e o Ctrl-clique de verdade (o Blink faz dele o botão
+//      direito) abre o menu da linha; ⌃A no Mac e Super+A no Linux não agem; Ctrl-clique no Linux marca sem menu e o
+//      clique com Super abre; ⌘A fica com o campo de busca, o editor e o menu aberto; os textos de teclas de cada um.
+//  72. Painel: "2 conversas selecionadas", "4 mensagens · 2 não lidas · 1 com estrela", as notas (conversas inteiras;
+//      "Só as carregadas" com mais páginas), a barra (na E8a só "Limpar seleção"; desde a E8b com as ações em lote),
+//      atualizado no lugar; o cabeçalho com
+//      "em Entrada · 4 mensagens", a caixa (mista, marca todas, limpa) e o ×; o foco volta à lista; Esc; Enter abre o
+//      cursor; a recarga tira a que sumiu ("1 saiu da seleção") e a UIDVALIDITY nova limpa; coluna única sem
+//      body.reading; Agendados com aria-multiselectable="false", sem caixa e sem gestos. 72b (o resto, roda com o 72):
+//      os botões Arquivar (E), Mover (V), Spam, Apagar, Lidas, Não lidas, Estrela, Etiquetas (L), lidas/não lidas
+//      desligadas pela regra, a estrela apertada, Arquivar desligado no Arquivo ("Já está no arquivo"), "Não é spam" no
+//      Spam (move para a Entrada), "Apagar de vez" na Lixeira e Etiquetas desligadas com canTag false.
+// Os lotes (73–78, 81) usam o batchModel: um servidor de mentira que move de verdade (UIDs novas no destino), guarda
+// lidas/estrela/etiquetas, responde thread pelo threadId, conta pedidos em voo e recusa o n-ésimo pedido.
+//  73. Teclas no modo: Delete/Backspace/E/V/U/S/L com as UIDs das marcadas (regras do U e do S), r/a/f/[/] só avisam
+//      (um aviso), foco nas pastas não age e j leva à lista, Shift+U limpa a seleção.
+//  74. Conversas: thread só das linhas de 2+, um de cada vez, "Preparando 2 conversas… N de 2", a estrela na mais
+//      nova sem thread, thread que falha = as carregadas + um aviso, capped (as 100 mais novas), a que chega no meio do
+//      lote vai junto e o Desfazer a traz (marcada).
+//  75. 450 marcadas: 3 move de 200/200/50 em sequência, progresso "Arquivando 450 mensagens… N de 450", nenhum list
+//      da pasta durante o lote (nem com "changed") e um depois, "450 mensagens arquivadas" com Desfazer.
+//  76. 2º pedaço falha: "Arquivadas 200 de 450 mensagens. As outras ficaram na pasta: …" com Desfazer das 200, o 3º não
+//      vai, as 250 voltam marcadas; com um clique durante o lote voltam sem marcar; marcar com falha no meio volta só o
+//      que não foi.
+//  77. Desfazer do lote em pedaços (batchChunk do mail:info), as que voltam ficam marcadas, ⌘Z, stale; lidas e estrela
+//      só nas que mudaram (também a que só o thread conhecia); batchChunk que não é inteiro de 1 a 500 é ignorado.
+//  78. "changed" durante um lote só recarrega no fim; a conversa marcada que ganha uma (u:15 → u:17) continua marcada;
+//      UIDVALIDITY nova limpa; carregar mais não marca e ⌘A de novo marca.
+//  81. Apagar de vez em lote na Lixeira: a pergunta com a contagem real (as conversas resolvidas antes), começa no
+//      Cancelar, Cancelar não manda nada, pedaços sem Desfazer, Esvaziar recusado durante o lote, falha no meio.
+//  79. Arrastar a seleção: o dataTransfer só com { token, kind: 'selection' }, a pílula "3 mensagens"/"2 conversas"
+//      (sai no tique seguinte), o drop move as do instantâneo em lote; a linha fora da seleção vai sozinha (1.6.0);
+//      marca velha, token de outro arrasto, kind forjado e UIDs no dataTransfer não contam; coluna única sem arrastar.
+//  80. Menus: "Selecionar" no fim do menu da linha (o 1º item igual; título ⌘/Ctrl+clique; entra com a escolhida),
+//      botão direito fora da seleção age só na linha (.menu-target; cursor e seleção ficam), "Ações das selecionadas"
+//      com as etiquetas mistas (traço; escolher põe em todas, o menu fica), "Tirar da seleção", Shift+F10 na marcada e
+//      na de fora, Arquivar do menu; coluna única: Arquivar/Apagar/Mover/"Mais ações" no cabeçalho.
+//  82. Agendados sem seleção (guarda: passa antes da E8c): a seleção da pasta some, sem caixa, Shift/⌘/Ctrl-clique
+//      abrem, x/Espaço/⌘A/Shift+↓ não marcam, sem menu da linha nem arrastar, Delete pergunta como na 1.6.0.
+//  83. Desempenho: 5000 carregadas → alternar, faixa de 5000, markSelection, ⌘A e Esc abaixo de 50 ms (o evento mais o
+//      estilo e o layout forçados), com as de cima desenhadas e as de baixo puladas (content-visibility).
+// A caixa e a contagem (1.7, revisão W2: seg-2, motor-1, tela-2):
+//  90. Apagar de vez: o lote (⌘A + Delete na Lixeira) e uma mensagem levam a uidValidity e a caixa da lista; UIDVALIDITY
+//      nova (Lixeira recriada) e a caixa de outra conta = stale "Nada foi apagado. …", nada sai e a lista recarrega.
+//  91. Evento 'account' com outra caixa: o aviso com "Desfazer" sai (o ⌘Z não manda nada; a mesma caixa não mexe), o
+//      aviso fixo do esvaziar perde o "Continuar", o esvaziar em curso para depois da fatia (sem "Continuar") e o plano
+//      pedido antes e confirmado depois não roda.
+//  92. Contagem do esvaziar: a fatia que caiu com deleted 1000 = "3.000 de 5.000" e o Continuar fecha em 5.000; sem o
+//      deleted, o Continuar acerta pelo escopo (expect − remaining); o "Desfazer" (Lixeira → Entrada) no meio não conta.
+// A tela (1.7, revisão W2: tela-1, sel-1, sel-2, sel-3, tela-3, tela-4, testes-1):
+//  93. O "Continuar" do esvaziar confere o que o Esvaziar confere: lote da seleção na pasta ("Espere a ação nas
+//      selecionadas terminar."), outro esvaziamento ("Espere terminar de esvaziar o Spam.") e o editor encaminhando da
+//      Lixeira; barrado, nenhuma fatia e o aviso fixo volta com o mesmo "Continuar" (depois termina, sem contar as que o
+//      lote tirou). O aviso do lote de mover conta pelo mapa: vazio = "Nada foi movido…", parcial = as que saíram; sem
+//      UIDPLUS, como antes.
+//  94. Desfazer de lote de mais de 100 (150 de 200 carregadas; ⌘A nas 200; a falha no 2º pedaço de 450): as que voltam
+//      aparecem todas na lista, marcadas, e rolando a lista = o servidor; 250 novas com 50 carregadas: a recarga pede a
+//      página seguinte e, sem encostar, recomeça sem buraco.
+//  95. Seleção ligada antes de rolar (o mapa UID → resumo acompanha o "carregar mais"): painel "2 mensagens · 1 não lida",
+//      Lidas e "Marcar como lidas" ligados, U marca como lidas, "Com estrela" e S tira das duas.
+//  96. Apagar de vez em lote com o thread lento: o 2º Delete avisa e não pergunta de novo (um deleteForever, nenhum aviso
+//      falso); Esc ou um gesto novo durante o "Preparando…" = sem pergunta; o Delete seguinte pergunta pela seleção nova.
+//  97. Desfazer de um mover feito nos Resultados da busca: a busca é refeita e a mensagem (UID nova) volta à lista.
+//  98. Largura CSS entre 900 e 901 px (setZoomLevel 0.5, como o ⌘=): o painel recolhido continua gaveta e o ≡ a mostra.
+//  99. Seleção × esvaziar (decisions §1.1 itens 11 e 12): a seleção sai ao começar; a lista só com o progresso (nada a
+//      clicar); Shift+↓, x e ⌘A avisam e não marcam; com linhas marcadas à mão, E e Delete avisam e não mandam move nem
+//      deleteForever.
+// 1.7, revisão W3 (w4-caixa: delta-motor-1 e delta-tela-3):
+// 100. Apagar pasta preso à caixa: a execução leva { folder, expect, mode, subfolders, box } do plano; com o modal de
+//      apagar aberto, a troca de caixa o fecha (aviso "Nada foi feito na pasta.") e nenhuma execução sai; plano pedido
+//      antes da troca e chegado depois = "A conta mudou desde a confirmação." sem modal; os modais de renomear e a
+//      pergunta do "Marcar todas como lidas" fecham sem renameFolder nem markFolderRead; plano sem caixa = nada.
+// 101. A troca de caixa invalida a tela (sondas R3a/R3b do refutador): com a 7 aberta, o leitor fecha e o E não manda
+//      move; com a 3 da Lixeira aberta e a recarga do online, o Delete não apaga de vez a 3 na caixa nova; a seleção
+//      sai sem anunciar; a página da caixa de antes (o pedido saiu antes de o motor trocar) não entra e a volta ao
+//      online traz a da caixa nova; o lote no meio (pedaços de 4) para depois do pedaço em curso.
+// 102. UIDVALIDITY nova com o leitor aberto: a recarga fecha o leitor; o apagar de vez pelo leitor leva a UIDVALIDITY e
+//      a caixa de quando a mensagem abriu (as do motor na resposta, senão as da lista de então), não as da lista de agora.
+// 1.7, revisão W3 (w4-tela: delta-tela-1, 2, 4, 5 e 6): 92c/92d (o que outro aparelho tira da Lixeira entre as fatias
+//      não conta como apagado; a fatia que caiu sem deleted conta só o que sumiu desde a última que respondeu), 93i (o
+//      Continuar durante o "Verificando…" do Esvaziar da mesma pasta), 93j (o Esvaziar novo da mesma pasta, confirmado
+//      ou com o plano 0, tira o "Continuar" do aviso velho), 94e (o changed na frente do Desfazer das 150: wantRows), e
+// 103. "Carregar mais" durante a recarga com keep: ele espera a recarga e então pede a página seguinte — o cursor é o
+//      dela (1.251), a página 1.301 é pedida uma vez e o rodapé conta a não entregue uma vez; com a recarga que recomeça
+//      (300 novas) e o "carregar mais" lento, nenhum buraco (antes as 500…301 sumiam).
+// 1.7, revisão do delta da W4 (w5-tela: delta-email-1 a 4; sondas RF1–RF4 do refutador):
+// 104. Lidas/estrela em lote × troca de caixa: com a troca no 1º pedaço (pedaços de 4) e com um pedaço só no motor, o
+//      aviso sai sem "Desfazer" (undo null) e nem o clique nem o ⌘Z mandam setFlags; o "Desfazer" que já estava na
+//      tela, acionado depois da troca (corrida), diz "Não dá mais para desfazer…" e não manda nada; sem troca, funciona.
+// 105. Editor de encaminhar/responder × troca de caixa: o chip "+ N anexos do original" sai, o aviso fixo aparece e o
+//      Enviar e o Enviar mais tarde não levam forward nem replyTo (os anexos postos à mão vão); o editor de um agendado
+//      (Editar) perde só o replyTo e manda os anexos dele; sem troca, forward e replyTo vão.
+// 106. Renomear/criar pasta com o pedido no motor × troca de caixa: o modal fica até a resposta, nunca "Nada foi feito
+//      na pasta." junto do resultado; o sucesso diz que a conta mudou no meio (sem piscar a pasta) e o erro vai no
+//      aviso; sem pedido em voo, fecha com o aviso de sempre; sem troca, "Pasta “X” renomeada".
+// 107. "Apagar de vez?" do lote × troca de caixa: a pergunta fecha com o aviso e nada é apagado; a caixa que muda
+//      entre o fechar e o confirmar (corrida) = "A conta mudou desde a confirmação."; a troca enquanto resolve as
+//      conversas = aviso, sem pergunta; nenhum deleteForever.
+// 1.7, revisão do delta da W5 (w5-rev-1 e w5-rev-3; sondas RX1 e RX3 do refutador):
+// 108. Encaminhar/Responder/Responder a todos com o "Descartar o rascunho atual?" aberto durante a troca de caixa: o
+//      editor novo já nasce sem o original (sem o chip, com o aviso fixo) e o envio não leva forward nem replyTo; sem
+//      troca, leva; Cancelar mantém o rascunho.
+// 109. "Mover para…" → "Nova pasta…" × troca de caixa durante a recarga das pastas (a pasta já criada): nenhum move sai e
+//      o aviso diz que a conta mudou; sem troca, cria e move.
+// Imprime PASS/FAIL por conferência; código de saída ≠ 0 se alguma falhar. Leva cerca de 14 min.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -181,6 +325,8 @@ const calls = [];
 let pending = 0;
 let lastCallAt = 0;
 
+// A caixa (1.7, revisão W2: boxKey do motor, 16 hex): vem no mail:info, nas páginas, no plano do esvaziar e no mover
+const TEST_BOX = '5a1e0c2b9d8f7a6e';
 const summary = (uid) => ({ uid, subject: `Mensagem ${uid}`, from: { name: 'Fulano', address: 'fulano@exemplo.test' }, to: [{ name: 'Eu', address: 'eu@exemplo.test' }], date: new Date(Date.UTC(2026, 0, 1) + uid * 60000).toISOString(), seen: true, flagged: false, answered: false, hasAttachments: false });
 
 // Como o listPage do motor: a página vai de upper (a seq da última abaixo do cursor) até lower; o cursor seguinte é a
@@ -191,7 +337,7 @@ function listPage(f, folder, cursor, limit) {
   let upper = total;
   if (cursor) {
     const [cv, cu] = String(cursor).split('.');
-    if (cv !== v) return { folder, total, unseen: 0, messages: [], nextCursor: null, skipped: 0, uidValidity: v };
+    if (cv !== v) return { folder, total, unseen: 0, messages: [], nextCursor: null, skipped: 0, uidValidity: v, box: f.box || TEST_BOX };
     upper = f.uids.filter((x) => x < Number(cu)).length;
   }
   const messages = [];
@@ -207,7 +353,7 @@ function listPage(f, folder, cursor, limit) {
     messages.sort((a, b) => b.uid - a.uid);
     if (lower > 1) nextCursor = `${v}.${f.uids[lower - 1]}`;
   }
-  const page = { folder, total, unseen: 0, messages, nextCursor, skipped, uidValidity: v };
+  const page = { folder, total, unseen: 0, messages, nextCursor, skipped, uidValidity: v, box: f.box || TEST_BOX };
   if (f.cursorLost && nextCursor) {
     page.nextCursor = null;
     page.cursorLost = true;
@@ -215,7 +361,11 @@ function listPage(f, folder, cursor, limit) {
   return page;
 }
 
-ipcMain.handle('mail:info', () => ({ platform: process.platform, email: 'eu@exemplo.test', name: 'Teste', color: '#00C9B1', displayName: 'Eu', signature: '', state: { state: 'online' }, tags: (model && model.tags) || [], contactsCount: (model && model.contactsCount) || 0, conversations: !(model && model.conversations === false), ...((model && model.identity) || {}) }));
+// 1.7: foldersCollapsed (painel recolhido) e model.info (ex.: { platform: 'darwin' }) por cima; model.infoDelay atrasa a resposta
+ipcMain.handle('mail:info', async () => {
+  if (model && model.infoDelay) await sleep(model.infoDelay);
+  return { platform: process.platform, email: 'eu@exemplo.test', name: 'Teste', color: '#00C9B1', displayName: 'Eu', signature: '', state: { state: 'online' }, tags: (model && model.tags) || [], contactsCount: (model && model.contactsCount) || 0, conversations: !(model && model.conversations === false), foldersCollapsed: !!(model && model.foldersCollapsed), box: TEST_BOX, ...((model && model.identity) || {}), ...((model && model.info) || {}) };
+});
 // "Agrupar conversas" (1.6.0): o main grava e devolve o valor
 ipcMain.handle('mail:set-conversations', async (_e, on) => {
   ipc.push({ channel: 'set-conversations', value: on });
@@ -286,6 +436,14 @@ ipcMain.handle('mail:call', async (_e, method, params) => {
       }
       const skipped = model.searchSkipped || 0;
       return { ok: true, value: { folder: params.folder, total: skipped, unseen: 0, messages: [], nextCursor: null, skipped } };
+    }
+    if (method === 'move') {
+      // 1.7: como o motor com UIDPLUS — o caminho do destino, a UIDVALIDITY dele e o mapa (UIDs novas lá, a partir de
+      // 1000); model.moveMap = false imita o servidor sem UIDPLUS (sem mapa: o aviso fica sem "Desfazer")
+      const to = typeof params.to === 'string' ? { archive: 'Archive', trash: 'Trash', junk: 'Junk', inbox: 'INBOX' }[params.to] || params.to : params.to && params.to.folder;
+      if (model.moveMap === false) return { ok: true, value: { to, uidValidity: null, map: null, box: TEST_BOX } };
+      model.nextMoveUid = model.nextMoveUid || 1000;
+      return { ok: true, value: { to, uidValidity: '5', map: (params.uids || []).slice().sort((a, b) => a - b).map((u) => [u, model.nextMoveUid++]), box: TEST_BOX } };
     }
     if (method === 'open') {
       if (!model.openable) return { ok: false, error: { code: 'unknown', message: 'Indisponível neste teste.' } };
@@ -818,7 +976,9 @@ function folderModel(extra = {}) {
       return { ok: true, value: { path: to, from: p.folder, moved } };
     },
     async deleteFolder(p) {
-      if (p.dryRun) return { ok: true, value: m.plan || { mode: 'trash', messages: 80, subfolders: 1 } };
+      // 1.7 (w4-caixa): o plano traz a caixa (a do motor); a execução com outra caixa = canceled, como o motor
+      if (p.dryRun) return { ok: true, value: { box: m.box || TEST_BOX, ...(m.plan || { mode: 'trash', messages: 80, subfolders: 1 }) } };
+      if (p.box !== (m.box || TEST_BOX)) return { ok: false, error: { code: 'canceled', message: 'A conta mudou desde a confirmação.' } };
       await sleep(m.deleteDelay || 0);
       const gone = m.folders.filter((f) => f.path === p.folder || f.path.startsWith(`${p.folder}/`)).map((f) => f.path).reverse();
       m.folders = m.folders.filter((f) => !gone.includes(f.path));
@@ -2118,9 +2278,11 @@ async function scenario35() {
     await menuPick('Trabalho');
     await settle();
     const tagCall = callsOf('setTags', mark).pop();
-    check('menu da linha da conversa: "Marcar como lida" e a etiqueta pegam 9, 11, 13 e 15; Trabalho (só na 15) vem desmarcado e põe', !!seenCall && sortedUids(seenCall.params.uids) === '9,11,13,15' && (items.find((i) => i.label === 'Trabalho') || {}).checked === 'false' && !!tagCall && sortedUids(tagCall.params.uids) === '9,11,13,15' && JSON.stringify(tagCall.params.add) === '["palette_trabalho"]' && tagCall.params.remove.length === 0, { seen: seenCall && seenCall.params.uids, items, tags: tagCall && tagCall.params });
+    // 1.7 (E8c): a etiqueta em só parte da conversa vem mista (aria-checked="mixed"; antes, desmarcada) e escolher põe
+    check('menu da linha da conversa: "Marcar como lida" e a etiqueta pegam 9, 11, 13 e 15; Trabalho (só na 15) vem mista e põe', !!seenCall && sortedUids(seenCall.params.uids) === '9,11,13,15' && (items.find((i) => i.label === 'Trabalho') || {}).checked === 'mixed' && !!tagCall && sortedUids(tagCall.params.uids) === '9,11,13,15' && JSON.stringify(tagCall.params.add) === '["palette_trabalho"]' && tagCall.params.remove.length === 0, { seen: seenCall && seenCall.params.uids, items, tags: tagCall && tagCall.params });
   }
-  // Conversa misturada pelo leitor (L): Trabalho só na 15 = desmarcado; clicar põe nas 4; depois, todas têm = marcado e tira
+  // Conversa misturada pelo leitor (L): Trabalho só na 15 = mista (1.7; antes, desmarcado); clicar põe nas 4; depois,
+  // todas têm = marcado e tira
   {
     const m = convModel();
     await fresh(m);
@@ -2138,7 +2300,7 @@ async function scenario35() {
     await settle();
     const take = callsOf('setTags', mark).pop();
     await key('Escape');
-    check('etiquetas da conversa pelo leitor: aria-checked segue "todas têm"; põe nas 4 e depois tira das 4', (first.find((i) => i.label === 'Trabalho') || {}).checked === 'false' && !!put && JSON.stringify(put.params.add) === '["palette_trabalho"]' && sortedUids(put.params.uids) === '9,11,13,15' && (second.find((i) => i.label === 'Trabalho') || {}).checked === 'true' && !!take && JSON.stringify(take.params.remove) === '["palette_trabalho"]' && sortedUids(take.params.uids) === '9,11,13,15', { first, put: put && put.params, second, take: take && take.params });
+    check('etiquetas da conversa pelo leitor: aria-checked segue "todas têm" (só algumas = mista); põe nas 4 e depois tira das 4', (first.find((i) => i.label === 'Trabalho') || {}).checked === 'mixed' && !!put && JSON.stringify(put.params.add) === '["palette_trabalho"]' && sortedUids(put.params.uids) === '9,11,13,15' && (second.find((i) => i.label === 'Trabalho') || {}).checked === 'true' && !!take && JSON.stringify(take.params.remove) === '["palette_trabalho"]' && sortedUids(take.params.uids) === '9,11,13,15', { first, put: put && put.params, second, take: take && take.params });
   }
   // Arrastar a linha da conversa para uma pasta: todas desta pasta
   {
@@ -4342,13 +4504,3896 @@ async function scenario62() {
   check('held version: chip "Atrasado — aguardando você", "Estava agendado para…" e o motivo (outra versão do Palette)', r.chip === 'Atrasado — aguardando você' && r.at.startsWith('Estava agendado para') && r.text.includes('outra versão do Palette'), { chip: r.chip, at: r.at });
 }
 
+// Renderers (processos de página) vivos: a tela + os do corpo da mensagem (iframe sandbox isolado em processo próprio)
+const tabProcesses = () => app.getAppMetrics().filter((m) => m.type === 'Tab').length;
+/** Subframes da tela com o processo de cada um, depois que todos saíram do processo da tela (o srcdoc já assentou). */
+async function subframePids(max = 3000) {
+  const end = Date.now() + max;
+  for (;;) {
+    const main = win.webContents.mainFrame;
+    const subs = main.framesInSubtree.filter((f) => f !== main);
+    const pids = subs.map((f) => f.osProcessId);
+    if ((subs.length && pids.every((p) => p > 0 && p !== main.osProcessId)) || Date.now() > end) return pids;
+    await sleep(25);
+  }
+}
+
+async function scenario63() {
+  console.log('== 63. guardião do corpo: mensagens abertas em sequência no mesmo processo; sai no closeReader');
+  // Os processos de corpo dos cenários anteriores morrem uns 10 s depois de o frame sair: a base é a tela sozinha
+  await fresh({ folders: FOLDERS, data: { INBOX: { uids: range(1, 20) } }, openable: true, delay: (method) => (method === 'open' ? 300 : 0) });
+  for (const end = Date.now() + 20000; Date.now() < end && tabProcesses() > 1; ) await sleep(250);
+  const base = tabProcesses();
+  let maxTabs = base;
+  const sampler = setInterval(() => {
+    maxTabs = Math.max(maxTabs, tabProcesses());
+  }, 50);
+  const pids = [];
+  const iframes = [];
+  let keeperNode = false;
+  const uids = [20, 19, 18, 17, 16, 15, 14, 13, 12, 11];
+  try {
+    for (const uid of uids) {
+      await click(`#list .msg[data-uid="${uid}"]`);
+      for (const end = Date.now() + 3000; Date.now() < end; await sleep(25)) if (await js(`(() => { const f = document.getElementById('body-frame'); return !!f && state.openUid === ${uid} && !state.messageLoading; })()`)) break;
+      pids.push(...(await subframePids()));
+      iframes.push(await js(`document.querySelectorAll('#reader iframe').length`));
+      if (uid === uids[0]) await js(`window.__keeper63 = document.querySelector('iframe.body-keeper'); true`);
+      await sleep(300);
+    }
+    maxTabs = Math.max(maxTabs, tabProcesses());
+    keeperNode = await js(`!!window.__keeper63 && document.querySelector('iframe.body-keeper') === window.__keeper63`);
+  } finally {
+    clearInterval(sampler);
+  }
+  const distinct = Array.from(new Set(pids));
+  check('10 mensagens em sequência: o corpo fica sempre no mesmo processo (um pid nos frames)', pids.length >= 10 && distinct.length === 1, { distinct: distinct.length, frames: pids.length });
+  check('... e os renderers não passam de base + 2 durante a sequência', maxTabs <= base + 2, { base, max: maxTabs });
+  check('... um iframe só no leitor em cada mensagem', iframes.length === 10 && iframes.every((n) => n === 1), iframes);
+  const k = await js(`(() => { const k = document.querySelector('iframe.body-keeper'); return k ? { parent: k.parentElement === document.body, inReader: !!k.closest('#reader'), sandbox: k.getAttribute('sandbox'), want: Safe.SANDBOX, csp: k.getAttribute('csp'), ref: k.getAttribute('referrerpolicy'), hidden: k.hidden, aria: k.getAttribute('aria-hidden'), tab: k.getAttribute('tabindex'), srcdoc: k.getAttribute('srcdoc'), display: getComputedStyle(k).display, count: document.querySelectorAll('iframe.body-keeper').length } : null; })()`);
+  check('guardião: iframe escondido no body, fora do #reader, com o sandbox do corpo, CSP default-src \'none\', sem Referer e sem conteúdo', !!k && k.parent && !k.inReader && k.sandbox === k.want && k.csp === "default-src 'none'" && k.ref === 'no-referrer' && k.hidden && k.aria === 'true' && k.tab === '-1' && k.srcdoc === '' && k.display === 'none' && k.count === 1, k);
+  check('... é o mesmo nó do começo ao fim da sequência', keeperNode === true, keeperNode);
+  let s = await smoke();
+  check('__mailSmoke: keeper presente, sandbox e CSP, fora do leitor', !!s.keeper && s.keeper.present === true && s.keeper.inReader === false && s.keeper.csp === "default-src 'none'" && s.keeper.sandbox === (k && k.want), s.keeper);
+  await js(`closeReader(); true`);
+  await sleep(100);
+  s = await smoke();
+  const gone = await js(`document.querySelectorAll('iframe').length`);
+  check('closeReader tira o guardião (nenhum iframe na tela)', !!s.keeper && s.keeper.present === false && gone === 0, { keeper: s.keeper, iframes: gone });
+  for (const end = Date.now() + 20000; Date.now() < end && tabProcesses() > base; ) await sleep(250);
+  check('... e o processo do corpo some (volta à base em até 20 s)', tabProcesses() <= base, { base, now: tabProcesses() });
+}
+
+// ---------- 64-66. (1.7) painel de pastas recolhível ----------
+/** O painel e o ≡ como a pessoa vê: modo, gaveta, visibilidade, fundo escuro, topo da gaveta, foco e a largura do leitor. */
+const pane = () => js(`(() => {
+  const s = (window.__mailSmoke.state() || {}).pane || {};
+  const p = document.getElementById('folders-pane');
+  const cs = getComputedStyle(p);
+  const b = document.getElementById('menu-btn');
+  const r = b.getBoundingClientRect();
+  const bd = document.getElementById('drawer-backdrop');
+  const head = document.querySelector('.pane-head');
+  const a = document.activeElement;
+  return Object.assign({}, s, {
+    visible: cs.visibility === 'visible' && p.getBoundingClientRect().right > 0,
+    position: cs.position,
+    menuShown: getComputedStyle(b).display !== 'none' && r.width > 0,
+    title: b.title,
+    label: b.getAttribute('aria-label'),
+    expanded: b.getAttribute('aria-expanded'),
+    controls: b.getAttribute('aria-controls'),
+    backdrop: !bd.hidden && getComputedStyle(bd).display !== 'none',
+    backdropAttr: !bd.hidden,
+    head: !!head && getComputedStyle(head).display !== 'none',
+    active: !a || a === document.body ? 'body' : a.id || (a.dataset && a.dataset.path) || a.className,
+    focusInPane: p.contains(a),
+    readerW: Math.round(document.getElementById('reader').getBoundingClientRect().width),
+    drawerClass: document.body.classList.contains('drawer-open'),
+    width: innerWidth,
+  });
+})()`);
+async function waitPane(pred, max = 2500) {
+  let p = await pane();
+  for (const end = Date.now() + max; Date.now() < end && !pred(p); ) {
+    await sleep(50);
+    p = await pane();
+  }
+  return p;
+}
+/** Como o fresh, mas com um MutationObserver nas classes do body desde o dom-ready (o mail:info atrasa: model.infoDelay). */
+async function freshObserved(m) {
+  model = m;
+  calls.length = 0;
+  ipc.length = 0;
+  lastCallAt = Date.now();
+  const hook = new Promise((resolve) => {
+    win.webContents.once('dom-ready', () => {
+      js(`window.__bodyClasses = [document.body.className]; new MutationObserver(() => window.__bodyClasses.push(document.body.className)).observe(document.body, { attributes: true, attributeFilter: ['class'] }); true`).then(resolve, resolve);
+    });
+  });
+  await win.loadFile(path.join(ROOT, 'src/renderer/mail/index.html'));
+  await hook;
+  const end = Date.now() + 5000;
+  while (Date.now() < end && !(calls.some((c) => c.method === 'folders') && calls.some((c) => c.method === 'list'))) await sleep(50);
+  await settle();
+}
+/** Modelo das pastas com o setFoldersCollapsed do main (responde o valor gravado) e os pedidos dele em m.paneCalls. */
+function paneModel(extra = {}) {
+  const m = folderModel(extra);
+  m.paneCalls = [];
+  m.handlers.setFoldersCollapsed = (p) => {
+    m.paneCalls.push(p);
+    return { ok: true, value: p.on };
+  };
+  return m;
+}
+
+async function scenario64() {
+  console.log('== 64. painel de pastas recolhível: o ≡ em qualquer largura, clique, prefs, ⌘B/Ctrl+B e o que não age');
+  const [w0, h0] = win.getSize();
+  win.setSize(1180, 760);
+  try {
+    const m = paneModel({ info: { platform: 'darwin' } });
+    await fresh(m);
+    let p = await pane();
+    check('1180 px: o ≡ está à vista, "Recolher pastas (⌘B)", aria-expanded=true, aria-controls=folders-pane; painel ao lado', p.menuShown && p.title === 'Recolher pastas (⌘B)' && p.label === 'Recolher pastas' && p.expanded === 'true' && p.controls === 'folders-pane' && p.mode === 'side' && p.visible && p.position !== 'absolute' && !p.head && !p.backdrop, p);
+    const w1 = p.readerW;
+    await click('#menu-btn');
+    const animated = (await pane()).animating;
+    p = await waitPane((x) => x.mode === 'collapsed' && !x.animating && !x.visible);
+    check('clique no ≡ recolhe (com animação): o painel sai, vira gaveta fechada, e o leitor ganha a largura dele', animated === true && p.mode === 'collapsed' && !p.visible && p.position === 'absolute' && p.readerW >= w1 + 200 && !p.drawer && !p.backdrop, { animated, p, w1 });
+    const focusable = await js(`(() => { const b = document.querySelector('#folders button.folder[data-path="Big"]'); b.focus(); return document.activeElement === b; })()`);
+    check('... as pastas escondidas não pegam o foco (fora do Tab)', focusable === false, focusable);
+    check('... grava pelo main só o booleano: setFoldersCollapsed { on: true }', m.paneCalls.length === 1 && JSON.stringify(m.paneCalls[0]) === '{"on":true}' && callsOf('setFoldersCollapsed').length === 1, m.paneCalls);
+    check('... o ≡ diz "Mostrar pastas (⌘B)", aria-expanded=false', p.title === 'Mostrar pastas (⌘B)' && p.label === 'Mostrar pastas' && p.expanded === 'false', { title: p.title, label: p.label, expanded: p.expanded });
+    // Outra tela (ou as Configurações) devolveu o painel ao lado: o 'prefs' vale aqui, sem animação e sem gravar de novo
+    send('prefs', { conversations: true, foldersCollapsed: false });
+    await sleep(80);
+    p = await pane();
+    check('evento prefs com foldersCollapsed false: o painel volta ao lado, sem animação e sem pedido ao main', p.mode === 'side' && !p.animating && p.visible && p.position !== 'absolute' && p.title === 'Recolher pastas (⌘B)' && m.paneCalls.length === 1, p);
+    // ⌘B (macOS) recolhe e mostra
+    await js('document.activeElement && document.activeElement.blur(); true');
+    await key('b', { metaKey: true, code: 'KeyB' }, 'body');
+    p = await waitPane((x) => !x.animating);
+    const afterB = p.mode;
+    await key('b', { metaKey: true, code: 'KeyB' }, 'body');
+    const animatedBack = (await pane()).animating;
+    p = await waitPane((x) => !x.animating);
+    check('⌘B (macOS) recolhe e mostra de novo (a volta também anima); cada troca grava pelo main', afterB === 'collapsed' && p.mode === 'side' && p.visible && animatedBack === true && JSON.stringify(m.paneCalls.slice(1).map((c) => c.on)) === '[true,false]', { afterB, mode: p.mode, animatedBack, calls: m.paneCalls });
+    // ⌘B com o foco numa pasta do painel: recolhe e o teclado vai para a lista
+    await js(`document.querySelector('#folders button.folder[data-path="Big"]').focus(); true`);
+    await key('b', { metaKey: true, code: 'KeyB' });
+    p = await waitPane((x) => !x.animating);
+    check('⌘B com o foco no painel: recolhe e o foco vai para a lista', p.mode === 'collapsed' && p.active === 'list', { mode: p.mode, active: p.active });
+    await key('b', { metaKey: true, code: 'KeyB' }, 'body');
+    p = await waitPane((x) => !x.animating);
+    // Não agem
+    const n0 = m.paneCalls.length;
+    await js(`document.getElementById('search').focus(); true`);
+    await key('b', { ctrlKey: true, code: 'KeyB' }, '#search'); // ⌃B no Mac: o cursor anda
+    await key('B', { metaKey: true, shiftKey: true, code: 'KeyB' }, 'body');
+    await key('b', { metaKey: true, altKey: true, code: 'KeyB' }, 'body');
+    await key('b', { metaKey: true, code: 'KeyB', repeat: true }, 'body');
+    await key('x', { metaKey: true, code: 'KeyB' }, 'body'); // Dvorak: a tecla física B é o X (⌘X)
+    await sleep(120);
+    const quiet = await pane();
+    await click('#folders .folder-add');
+    await sleep(150);
+    const modalKind = (await smoke()).modal;
+    await key('b', { metaKey: true, code: 'KeyB' });
+    await sleep(120);
+    const withModal = { modal: (await smoke()).modal, mode: (await pane()).mode };
+    await key('Escape');
+    await sleep(120);
+    await rowMore('Big');
+    await sleep(150);
+    const menuOpen = !!(await smoke()).menu;
+    await key('b', { metaKey: true, code: 'KeyB' }, 'body');
+    await sleep(120);
+    const withMenu = { menu: !!(await smoke()).menu, mode: (await pane()).mode };
+    await js(`closeMenu({ restore: false }); true`);
+    check('não agem: ⌃B na busca (macOS), ⌘⇧B, ⌘⌥B, tecla segurada, ⌘X no Dvorak, ⌘B com modal ou com menu aberto', quiet.mode === 'side' && modalKind === 'folder-create' && withModal.modal === 'folder-create' && withModal.mode === 'side' && menuOpen && withMenu.menu && withMenu.mode === 'side' && m.paneCalls.length === n0, { quiet: quiet.mode, modalKind, withModal, menuOpen, withMenu, calls: m.paneCalls.length - n0 });
+    // No editor: ⌘B recolhe (o texto e o foco ficam); ⌘⇧M, ⌘⇧Enter e ⌘Enter continuam com o editor
+    await js(`openCompose({ mode: 'new', to: 'ana@exemplo.test', subject: 'Oi', text: 'Olá' }); true`);
+    await js(`document.querySelector('#compose [name=body]').focus(); true`);
+    const textBefore = await js(`document.querySelector('#compose [name=body]').value`);
+    const c0 = calls.length;
+    await key('b', { metaKey: true, code: 'KeyB' });
+    p = await waitPane((x) => !x.animating);
+    const inEditor = await js(`({ same: document.querySelector('#compose [name=body]').value === ${JSON.stringify(textBefore)}, focus: document.activeElement === document.querySelector('#compose [name=body]'), open: !composeEl().hidden })`);
+    await key('M', { metaKey: true, shiftKey: true, code: 'KeyM' });
+    await settle(300);
+    const templatesAsked = callsOf('templates', c0).length;
+    await js(`closeMenu({ restore: false }); if (state.modal) closeModal(false); document.querySelector('#compose [name=body]').focus(); true`);
+    await key('Enter', { metaKey: true, shiftKey: true });
+    await settle(300);
+    const later = (await smoke()).modal;
+    await key('Escape');
+    await js(`document.querySelector('#compose [name=body]').focus(); true`);
+    await key('Enter', { metaKey: true });
+    await settle(300);
+    const sent = callsOf('send', c0).length;
+    check('no editor: ⌘B recolhe e o texto e o foco ficam; ⌘⇧M (modelos), ⌘⇧Enter (agendar) e ⌘Enter (enviar) continuam iguais', p.mode === 'collapsed' && inEditor.same && inEditor.focus && inEditor.open && templatesAsked >= 1 && later === 'schedule' && sent === 1, { mode: p.mode, inEditor, templatesAsked, later, sent });
+    await js(`state.compose = null; composeEl().hidden = true; true`);
+
+    // Ctrl+B fora do macOS (o título diz Ctrl+B; Super+B não age; vale com o foco na busca; teclado não latino)
+    const m2 = paneModel({ info: { platform: 'linux' } });
+    await fresh(m2);
+    const linuxTitle = (await pane()).title;
+    await js('document.activeElement && document.activeElement.blur(); true');
+    await key('b', { metaKey: true, code: 'KeyB' }, 'body');
+    await sleep(120);
+    const superB = (await pane()).mode;
+    await key('b', { ctrlKey: true, code: 'KeyB' }, 'body');
+    p = await waitPane((x) => !x.animating);
+    const ctrlB = { mode: p.mode, title: p.title };
+    await js(`document.getElementById('search').focus(); true`);
+    await key('и', { ctrlKey: true, code: 'KeyB' }, '#search'); // teclado russo: a tecla B
+    p = await waitPane((x) => !x.animating);
+    check('Ctrl+B (Windows/Linux) recolhe e mostra (também na busca e com teclado não latino); o título diz Ctrl+B; Super+B não age', linuxTitle === 'Recolher pastas (Ctrl+B)' && superB === 'side' && ctrlB.mode === 'collapsed' && ctrlB.title === 'Mostrar pastas (Ctrl+B)' && p.mode === 'side' && JSON.stringify(m2.paneCalls.map((c) => c.on)) === '[true,false]', { linuxTitle, superB, ctrlB, mode: p.mode, calls: m2.paneCalls });
+
+    // Já recolhido no mail:info: abre recolhido, sem a classe de animação em nenhum momento
+    const m3 = paneModel({ info: { platform: 'darwin' }, foldersCollapsed: true, infoDelay: 400 });
+    await freshObserved(m3);
+    p = await pane();
+    const seen = await js('window.__bodyClasses || null');
+    check('foldersCollapsed: true no mail:info abre já recolhido, sem a classe de animação e sem pedido ao main', p.mode === 'collapsed' && !p.visible && !p.animating && Array.isArray(seen) && seen.some((c) => /\bfolders-collapsed\b/.test(c)) && !seen.some((c) => /folders-(anim|collapsing)/.test(c)) && m3.paneCalls.length === 0 && p.title === 'Mostrar pastas (⌘B)', { mode: p.mode, seen, calls: m3.paneCalls });
+  } finally {
+    win.setSize(w0, h0);
+    await sleep(300);
+  }
+}
+
+async function scenario65() {
+  console.log('== 65. gaveta do painel recolhido: foco, Esc, Tab, "…" e modal, j, etiqueta, "Fixar ao lado" e o pontinho do ≡');
+  const [w0, h0] = win.getSize();
+  win.setSize(1180, 760);
+  try {
+    const m = paneModel({ info: { platform: 'darwin' }, foldersCollapsed: true, tags: TAGS5.slice() });
+    await fresh(m);
+    await click('#menu-btn');
+    let p = await waitPane((x) => x.drawer && x.visible);
+    check('o ≡ abre a gaveta por cima: fundo escuro, topo com "Fixar ao lado", foco na pasta aberta (Entrada), aria-expanded=true', p.drawer && p.visible && p.position === 'absolute' && p.backdrop && p.head && p.active === 'INBOX' && p.expanded === 'true' && p.mode === 'collapsed' && !!(await js(`(document.getElementById('pane-pin') || {}).textContent === 'Fixar ao lado' && document.getElementById('pane-pin').title === 'Fixar ao lado (⌘B)'`)), p);
+    await click('#folders button.folder[data-path="Big"]');
+    await settle();
+    p = await pane();
+    check('escolher uma pasta na gaveta: a pasta abre, a gaveta e o fundo somem e o foco vai para a lista', (await smoke()).folder === 'Big' && !p.drawer && !p.visible && !p.backdrop && p.active === 'list', p);
+    await click('#menu-btn');
+    p = await waitPane((x) => x.drawer);
+    const focusBig = p.active;
+    await key('Escape');
+    p = await pane();
+    check('reabrir foca a pasta aberta (Big); Esc fecha e devolve o foco ao ≡', focusBig === 'Big' && !p.drawer && p.active === 'menu-btn' && p.expanded === 'false', { focusBig, active: p.active, drawer: p.drawer });
+    // Tab de verdade saindo da gaveta (a janela escondida só dispara focusout com o webContents em foco): para a frente
+    // (a lista) e para trás (o topo); o foco que vai para a lista ou para o topo por clique fecha do mesmo jeito
+    win.webContents.focus();
+    await sleep(100);
+    const tab = async (shift) => {
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab', modifiers: shift ? ['shift'] : [] });
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Tab', modifiers: shift ? ['shift'] : [] });
+      await sleep(150);
+    };
+    await click('#menu-btn');
+    await waitPane((x) => x.drawer && x.visible);
+    await js(`(() => { const all = Array.from(document.querySelectorAll('#folders-pane button, #folders-pane [tabindex="0"]')).filter((n) => n.getClientRects().length && !n.disabled); all[all.length - 1].focus(); return true; })()`);
+    await tab(false);
+    p = await pane();
+    const tabOut = { drawer: p.drawer, active: p.active, inPane: p.focusInPane, hasFocus: await js('document.hasFocus()') };
+    await click('#menu-btn');
+    await waitPane((x) => x.drawer && x.visible);
+    await js(`document.getElementById('pane-pin').focus(); true`);
+    await tab(true);
+    p = await pane();
+    const shiftTab = { drawer: p.drawer, active: p.active, inPane: p.focusInPane };
+    await click('#menu-btn');
+    await waitPane((x) => x.drawer && x.visible);
+    await js(`document.getElementById('list').focus(); true`);
+    const toList = (await pane()).drawer;
+    await click('#menu-btn');
+    await waitPane((x) => x.drawer && x.visible);
+    await js(`document.getElementById('search').focus(); true`);
+    const toTop = (await pane()).drawer;
+    check('Tab saindo da gaveta (para a frente e para trás) e o foco indo para a lista ou para o topo fecham a gaveta', tabOut.hasFocus === true && !tabOut.drawer && !tabOut.inPane && tabOut.active !== 'body' && !shiftTab.drawer && !shiftTab.inPane && shiftTab.active !== 'body' && toList === false && toTop === false, { tabOut, shiftTab, toList, toTop });
+    // O "…" (popMenu) e um modal de pasta abertos a partir da gaveta não a fecham; o foco volta para ela
+    await click('#menu-btn');
+    await waitPane((x) => x.drawer);
+    await rowMore('Lost');
+    await sleep(150);
+    const withMenu = { drawer: (await pane()).drawer, menu: !!(await smoke()).menu, inMenu: await js(`!!document.activeElement.closest('.popmenu')`) };
+    await key('Escape');
+    await sleep(120);
+    const afterMenu = await pane();
+    await click('#folders .folder-add');
+    await sleep(150);
+    const withModal = { drawer: (await pane()).drawer, modal: (await smoke()).modal };
+    await key('Escape');
+    await sleep(150);
+    const afterModal = await pane();
+    check('o "…" e o modal de pasta abertos a partir da gaveta não a fecham, e o foco volta para ela', withMenu.drawer && withMenu.menu && withMenu.inMenu && afterMenu.drawer && afterMenu.focusInPane && withModal.drawer && withModal.modal === 'folder-create' && afterModal.drawer && afterModal.focusInPane, { withMenu, afterMenu: { drawer: afterMenu.drawer, focus: afterMenu.active }, withModal, afterModal: { drawer: afterModal.drawer, focus: afterModal.active } });
+    // j na gaveta: fecha e anda na lista
+    await js(`document.querySelector('#folders button.folder[data-path="Big"]').focus(); true`);
+    const sel0 = await js('state.selectedUid');
+    await key('j');
+    await sleep(300);
+    p = await pane();
+    const sel1 = await js('state.selectedUid');
+    check('j na gaveta: fecha, o foco vai para a lista e a seleção anda', !p.drawer && p.active === 'list' && sel1 != null && sel1 !== sel0, { drawer: p.drawer, active: p.active, sel0, sel1 });
+    // Etiqueta na gaveta: filtra e fecha
+    await click('#menu-btn');
+    await waitPane((x) => x.drawer);
+    await click('#tags-section .tag-link');
+    await settle();
+    p = await pane();
+    const filters = (await smoke()).filters;
+    check('etiqueta na gaveta: filtra a pasta, fecha a gaveta e o foco vai para a lista', !p.drawer && !!filters && filters.tag === 'palette_trabalho' && p.active === 'list', { drawer: p.drawer, filters, active: p.active });
+    await js('clearFilters(); true');
+    await settle();
+    // Pontinho do ≡: teal (Entrada não lida, outra pasta aberta), âmbar (agendado precisando de você), nada na Entrada
+    send('unread', { inbox: 5 });
+    await sleep(100);
+    p = await pane();
+    const teal = { dot: p.dot, label: p.label };
+    send('scheduled', { count: 1, failed: 1 });
+    await sleep(100);
+    p = await pane();
+    const amber = { dot: p.dot, label: p.label };
+    send('scheduled', { count: 0, failed: 0 });
+    await openFolder('INBOX');
+    send('unread', { inbox: 5 });
+    await sleep(100);
+    const inInbox = (await pane()).dot;
+    check('pontinho do ≡: teal com a Entrada não lida e outra pasta aberta ("· Entrada com 5 não lidas" no rótulo), âmbar com agendado precisando de você, nada com a Entrada aberta', teal.dot === 'teal' && teal.label === 'Mostrar pastas · Entrada com 5 não lidas' && amber.dot === 'amber' && amber.label === 'Mostrar pastas · 1 agendado precisa de você' && inInbox === null, { teal, amber, inInbox });
+    // "Fixar ao lado": o painel volta ao lugar na hora, grava false, o foco vai para a pasta aberta
+    await click('#menu-btn');
+    await waitPane((x) => x.drawer);
+    await js(`document.getElementById('pane-pin').focus(); true`);
+    const n0 = m.paneCalls.length;
+    await click('#pane-pin');
+    const instant = await pane();
+    p = await waitPane((x) => !x.animating && x.visible); // a gaveta ainda podia estar entrando (180 ms)
+    check('"Fixar ao lado": o painel volta ao lado na hora (sem animação), sem gaveta nem fundo; grava false; o foco vai para a pasta aberta', instant.mode === 'side' && !instant.animating && !p.drawer && !p.backdrop && p.visible && p.position !== 'absolute' && !p.head && JSON.stringify(m.paneCalls.slice(n0)) === '[{"on":false}]' && p.active === 'INBOX', { instant: { mode: instant.mode, animating: instant.animating }, p });
+    await openFolder('Big');
+    send('unread', { inbox: 7 });
+    await sleep(100);
+    p = await pane();
+    check('... e ao lado não há pontinho (as contagens estão à vista)', p.dot === null && p.label === 'Recolher pastas', { dot: p.dot, label: p.label });
+    // ⌘B com a gaveta aberta (recolhido): fixa ao lado na hora
+    await key('b', { metaKey: true, code: 'KeyB' }, 'body');
+    await waitPane((x) => !x.animating && x.mode === 'collapsed');
+    await click('#menu-btn');
+    await waitPane((x) => x.drawer);
+    await key('b', { metaKey: true, code: 'KeyB' });
+    const pinned = await pane();
+    check('⌘B com a gaveta aberta: fixa ao lado na hora, e o foco fica na pasta (agora ao lado)', pinned.mode === 'side' && !pinned.animating && !pinned.drawer && !pinned.backdrop && pinned.visible && pinned.active === 'Big', pinned);
+  } finally {
+    win.setSize(w0, h0);
+    await sleep(300);
+  }
+}
+
+async function scenario66() {
+  console.log('== 66. arrastar sobre o ≡ abre a gaveta (600 ms); 860 px e 640 px; alargar a janela com a gaveta aberta');
+  const [w0, h0] = win.getSize();
+  win.setSize(1180, 760);
+  try {
+    const m = paneModel({ info: { platform: 'darwin' }, foldersCollapsed: true });
+    await fresh(m);
+    /** Arrasta a linha uid (dragstart desta tela, ou um arrasto de fora) e segura sobre o ≡ por hold ms; solta em path. */
+    const dragHold = (uid, { hold = 800, type = 'own', start = true, path = null, leave = false } = {}) => js(`(async () => {
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      const row = document.querySelector('#list .msg[data-uid="${uid}"]');
+      let dt = new DataTransfer();
+      let started = null;
+      if (${JSON.stringify(start)}) {
+        const ev = new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt });
+        row.dispatchEvent(ev);
+        started = !ev.defaultPrevented;
+      }
+      if (${JSON.stringify(type)} === 'plain') { dt = new DataTransfer(); dt.setData('text/plain', 'x'); }
+      if (${JSON.stringify(type)} === 'alien') { dt = new DataTransfer(); dt.setData('application/x-palette-mail', JSON.stringify({ folder: 'INBOX', uids: [${uid}], token: 'x' })); }
+      const menu = document.getElementById('menu-btn');
+      const focusBefore = document.activeElement;
+      menu.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      for (const t0 = Date.now(); Date.now() - t0 < ${hold}; ) {
+        menu.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        await wait(100);
+      }
+      if (${JSON.stringify(leave)}) {
+        menu.dispatchEvent(new DragEvent('dragleave', { bubbles: true, dataTransfer: dt }));
+        await wait(700);
+      }
+      const opened = document.body.classList.contains('drawer-open');
+      const byDrag = window.__mailSmoke.state().pane ? window.__mailSmoke.state().pane.byDrag : null;
+      const focusKept = document.activeElement === focusBefore;
+      let accepted = null;
+      if (${JSON.stringify(path)} && opened) {
+        const target = document.querySelector('#folders .folder[data-path=' + JSON.stringify(${JSON.stringify(path)}) + ']');
+        const over = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt });
+        target.dispatchEvent(over);
+        accepted = over.defaultPrevented;
+        target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      }
+      const afterDrop = document.body.classList.contains('drawer-open');
+      if (row) row.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+      return { started, opened, byDrag, focusKept, accepted, afterDrop, afterEnd: document.body.classList.contains('drawer-open') };
+    })()`);
+    const moves = () => callsOf('move').map((c) => ({ uids: c.params.uids, to: c.params.to }));
+    await js(`document.getElementById('list').focus(); true`);
+    let d = await dragHold(10, { path: 'Lost' });
+    await settle();
+    check('arrastar uma mensagem e segurar sobre o ≡ (600 ms) abre a gaveta sem mexer no foco; soltar numa pasta move e a gaveta fecha', d.started && d.opened && d.byDrag === true && d.focusKept && d.accepted && !d.afterDrop && !d.afterEnd && JSON.stringify(moves()) === '[{"uids":[10],"to":{"folder":"Lost"}}]', { d, moves: moves() });
+    d = await dragHold(9, { hold: 300, leave: true });
+    check('passar pelo ≡ sem segurar (300 ms e sair) não abre', d.started && !d.opened, d);
+    d = await dragHold(9, { type: 'plain', start: false });
+    const plain = d.opened;
+    d = await dragHold(9, { type: 'alien', start: false });
+    check('arrasto que não é desta tela (só texto, ou o tipo próprio sem o dragstart daqui) não abre a gaveta', plain === false && d.opened === false, { plain, alien: d.opened });
+    d = await dragHold(9);
+    check('soltar fora (dragend sem drop) fecha a gaveta que o arrasto abriu', d.opened && d.byDrag === true && !d.afterEnd && moves().length === 1, d);
+    // 860 px: gaveta (a preferência não importa); o ≡ abre com o foco na pasta; o arrasto também abre (antes não havia onde soltar)
+    win.setSize(860, 760);
+    let p = await waitPane((x) => x.width <= 900 && x.mode === 'narrow' && x.title === 'Pastas (⌘B)'); // o change do matchMedia vem no quadro seguinte
+    const narrowTitle = p.title;
+    await click('#menu-btn');
+    p = await waitPane((x) => x.drawer);
+    const narrowFocus = p.active;
+    await key('Escape');
+    p = await pane();
+    const narrowEsc = { drawer: p.drawer, active: p.active };
+    await js(`document.getElementById('list').focus(); true`);
+    d = await dragHold(9, { path: 'Big' });
+    await settle();
+    check('860 px: "Pastas (⌘B)"; o ≡ abre a gaveta com o foco na pasta aberta e o Esc devolve ao ≡; segurar o arrasto sobre o ≡ abre e soltar numa pasta move', narrowTitle === 'Pastas (⌘B)' && narrowFocus === 'INBOX' && !narrowEsc.drawer && narrowEsc.active === 'menu-btn' && d.started && d.opened && !d.afterEnd && JSON.stringify(moves().pop()) === '{"uids":[9],"to":{"folder":"Big"}}', { narrowTitle, narrowFocus, narrowEsc, d, last: moves().pop() });
+    // 640 px (coluna única): o arrasto continua cancelado no dragstart
+    win.setSize(640, 760);
+    await waitPane((x) => x.width <= 720);
+    await sleep(200);
+    d = await dragHold(8, { hold: 700 });
+    check('640 px: o dragstart continua cancelado (e nada abre)', d.started === false && d.opened === false, d);
+    // Alargar com a gaveta aberta e o painel ao lado: a gaveta e o fundo escuro somem (o fundo cobria lista e leitor)
+    send('prefs', { conversations: true, foldersCollapsed: false });
+    win.setSize(860, 760);
+    await waitPane((x) => x.width > 720 && x.width <= 900);
+    await click('#menu-btn');
+    p = await waitPane((x) => x.drawer && x.backdrop);
+    const before = { drawer: p.drawer, backdrop: p.backdrop };
+    win.setSize(1180, 760);
+    p = await waitPane((x) => x.width > 900 && !x.drawerClass);
+    check('860 → 1180 px com a gaveta aberta e o painel ao lado: a gaveta e o fundo escuro somem, o painel fica no lugar', before.drawer && before.backdrop && p.width > 900 && !p.drawerClass && !p.backdropAttr && !p.backdrop && p.mode === 'side' && p.visible && p.position !== 'absolute' && p.expanded === 'true', { before, p });
+    // Recolhido: alargar com a gaveta aberta deixa a gaveta aberta (ela continua sendo gaveta)
+    send('prefs', { conversations: true, foldersCollapsed: true });
+    win.setSize(860, 760);
+    await waitPane((x) => x.width <= 900);
+    await click('#menu-btn');
+    await waitPane((x) => x.drawer);
+    win.setSize(1180, 760);
+    p = await waitPane((x) => x.width > 900);
+    await sleep(200);
+    p = await pane();
+    check('... recolhido, alargar com a gaveta aberta mantém a gaveta (por cima, com o fundo)', p.width > 900 && p.drawer && p.backdrop && p.visible && p.position === 'absolute' && p.mode === 'collapsed', p);
+  } finally {
+    win.setSize(w0, h0);
+    await sleep(300);
+  }
+}
+
+// ---------- esvaziar a Lixeira e o Spam (1.7) ----------
+
+const EMPTY_FOLDERS = [
+  { path: 'INBOX', name: 'Entrada', special: 'inbox', level: 0, unseen: 0, total: 10, noselect: false, delimiter: '/', parent: null },
+  { path: 'Trash', name: 'Lixeira', special: 'trash', level: 0, unseen: 3, total: 5000, noselect: false, delimiter: '/', parent: null },
+  { path: 'Trash/Velhas', name: 'Velhas', special: null, level: 1, unseen: 0, total: 0, noselect: false, delimiter: '/', parent: 'Trash' },
+  { path: 'Junk', name: 'Spam', special: 'junk', level: 0, unseen: 0, total: 3, noselect: false, delimiter: '/', parent: null },
+  { path: 'Big', name: 'Big', special: null, level: 0, unseen: 0, total: 20, noselect: false, delimiter: '/', parent: null },
+];
+/**
+ * Modelo com a Lixeira (5000) e o Spam (3): o emptyFolder responde como o motor — o plano conta o que há; cada fatia
+ * apaga até emptySlice das que estão no escopo (UID ≤ maxUid) depois de emptyDelay ms; arrive = quantas chegam na 1ª
+ * fatia (UIDs acima do maxUid); emptyFail(n) = o erro da n-ésima fatia; plan = o plano por cima.
+ */
+function emptyModel(extra = {}) {
+  const m = { folders: EMPTY_FOLDERS.map((f) => ({ ...f })), data: { INBOX: INBOX(), Trash: { uids: range(1, 5000) }, 'Trash/Velhas': { uids: [] }, Junk: { uids: [1, 2, 3] }, Big: { uids: range(1, 20) } }, openable: true, emptySlice: 2000, emptyDelay: 0, arrive: 0, slices: 0, ...extra };
+  m.handlers = {
+    async emptyFolder(p) {
+      const f = m.data[p.folder];
+      const kind = p.folder === 'Junk' ? 'junk' : 'trash';
+      if (p.dryRun) {
+        await sleep(m.planDelay || 0);
+        const uids = f ? f.uids : [];
+        return { ok: true, value: { kind, messages: uids.length, maxUid: uids.length ? Math.max(...uids) : 0, uidValidity: '1', uidplus: true, canDelete: true, subfolders: kind === 'trash' ? 1 : 0, box: TEST_BOX, ...((m.plan && m.plan[p.folder]) || {}) } };
+      }
+      m.slices++;
+      await sleep(m.emptyDelay);
+      const fail = m.emptyFail && m.emptyFail(m.slices, p);
+      if (fail) return { ok: false, error: fail };
+      if (m.slices === 1 && m.arrive) for (let i = 1; i <= m.arrive; i++) f.uids.push(p.maxUid + i);
+      const scope = f.uids.filter((u) => u <= p.maxUid);
+      const gone = new Set(scope.slice(0, m.emptySlice));
+      f.uids = f.uids.filter((u) => !gone.has(u));
+      const remaining = f.uids.filter((u) => u <= p.maxUid).length;
+      const folder = m.folders.find((x) => x.path === p.folder);
+      if (folder) folder.total = f.uids.length;
+      return { ok: true, value: { kind, deleted: gone.size, remaining, newer: f.uids.length - remaining, done: remaining === 0 } };
+    },
+  };
+  return m;
+}
+const emptyCalls = (from = 0) => callsOf('emptyFolder', from).map((c) => c.params);
+const EMPTY_LABEL = 'Esvaziar Lixeira — apaga tudo para sempre';
+const SPAM_LABEL = 'Esvaziar Spam — apaga tudo para sempre';
+const confirmState = () => js(`(() => ({ kind: window.__mailSmoke.state().modal, title: (document.getElementById('modal-title') || {}).textContent || null, text: (document.querySelector('#modal-root .modal-text') || {}).textContent || null, detail: (document.querySelector('#modal-root .modal-detail') || {}).textContent || null, ok: (document.getElementById('confirm-ok') || {}).textContent || null, okDanger: !!document.querySelector('#confirm-ok.danger'), focus: document.activeElement && document.activeElement.id }))()`);
+const emptyBtn = () => js(`(() => { const b = document.querySelector('#list-head .empty-folder'); return b ? { label: b.getAttribute('aria-label'), text: b.textContent.trim(), disabled: b.getAttribute('aria-disabled') === 'true', first: b === b.parentNode.firstElementChild, focused: document.activeElement === b } : null; })()`);
+const folderCount = (p) => js(`(document.querySelector('#folders .folder[data-path="${p}"] .count') || {}).textContent || ''`);
+async function waitSmoke(pred, max = 8000) {
+  let s = await smoke();
+  for (const end = Date.now() + max; Date.now() < end && !pred(s); ) {
+    await sleep(50);
+    s = await smoke();
+  }
+  return s;
+}
+
+// 67. Esvaziar: o botão e o item do menu, plano, confirmação, fatias com o progresso, o fim
+async function scenario67() {
+  console.log('== 67. esvaziar a Lixeira e o Spam: botão no cabeçalho, item no menu, plano, confirmação, progresso, fim');
+  const m = emptyModel({ emptyDelay: 450, arrive: 1 });
+  await fresh(m);
+  let s = await smoke();
+  check('Entrada: sem o botão Esvaziar no cabeçalho', !s.listTools.some((l) => /^Esvaziar/.test(l)), s.listTools);
+  await rowMore('INBOX');
+  const inboxMenu = (await smoke()).menu;
+  await key('Escape', {}, '.popmenu');
+  await rowMore('Trash');
+  const trashMenu = (await smoke()).menu;
+  await key('Escape', {}, '.popmenu');
+  await rowMore('Junk');
+  const junkMenu = (await smoke()).menu;
+  await key('Escape', {}, '.popmenu');
+  check('menu da pasta: "Esvaziar Lixeira…" na Lixeira e "Esvaziar Spam…" no Spam, depois do Marcar todas como lidas; a Entrada não tem', JSON.stringify(inboxMenu && inboxMenu.items) === '["Marcar todas como lidas"]' && JSON.stringify(trashMenu && trashMenu.items) === '["Marcar todas como lidas","Esvaziar Lixeira…"]' && JSON.stringify(junkMenu && junkMenu.items) === '["Marcar todas como lidas","Esvaziar Spam…"]', { inboxMenu, trashMenu, junkMenu });
+  await openFolder('Trash');
+  let b = await emptyBtn();
+  check('Lixeira: "Esvaziar" é o 1º botão do cabeçalho, com o rótulo que diz "para sempre"', !!b && b.label === EMPTY_LABEL && b.text === 'Esvaziar' && !b.disabled && b.first, b);
+  await click('#list .msg[data-uid="5000"]');
+  await settle();
+  const readerOpen = (await smoke()).openUid === 5000;
+  // Busca na Lixeira: sem o botão (o escopo é a pasta inteira, não o resultado)
+  await enterSearch('fulano');
+  await settle();
+  s = await smoke();
+  const inSearch = s.listTools.some((l) => /^Esvaziar/.test(l));
+  await key('Escape', {}, '#search');
+  await settle();
+  check('com a busca na Lixeira ("Resultados") o botão some; sem ela, volta', readerOpen && !inSearch && !!(await emptyBtn()), { readerOpen, inSearch });
+  // Plano e confirmação; Cancelar não manda nada
+  let mark = calls.length;
+  await js(`document.querySelector('#list-head .empty-folder').focus(); true`);
+  await click('#list-head .empty-folder');
+  await settle();
+  const plan = emptyCalls(mark);
+  let cs = await confirmState();
+  check('Esvaziar: primeiro o plano (só a pasta e dryRun); confirmação com a contagem do plano, a nota das subpastas, botão vermelho e o foco no Cancelar', JSON.stringify(plan) === '[{"folder":"Trash","dryRun":true}]' && cs.kind === 'confirm' && cs.title === 'Esvaziar a Lixeira?' && cs.text === 'As 5.000 mensagens da Lixeira serão apagadas do servidor para sempre. Não dá para desfazer.' && cs.detail === 'As subpastas da Lixeira ficam como estão.' && cs.ok === 'Esvaziar Lixeira' && cs.okDanger && cs.focus === 'confirm-cancel', { plan, cs });
+  await click('#confirm-cancel');
+  await settle();
+  b = await emptyBtn();
+  check('Cancelar: nenhuma fatia; a Lixeira continua com as mensagens e o foco volta ao Esvaziar', emptyCalls(mark).length === 1 && (await rowCount()) > 0 && !!b && b.focused, { calls: emptyCalls(mark).length, b });
+  // Confirmar: fatias de 2000 a cada 450 ms
+  mark = calls.length;
+  await click('#list-head .empty-folder');
+  await settle();
+  await click('#confirm-ok');
+  await sleep(150);
+  s = await smoke();
+  b = await emptyBtn();
+  const busy = { emptying: s.emptying, busy: s.busyFolders.includes('Trash'), count: await folderCount('Trash'), state: await listStateText(), head: await head(), rows: await rowCount(), open: s.openUid, b };
+  check('esvaziando: a lista vira "Esvaziando a Lixeira… 0 de 5.000 apagadas" (sem linhas), o leitor fecha, a pasta diz "Esvaziando…" e o Esvaziar fica ocupado com o foco', !!busy.emptying && busy.emptying.path === 'Trash' && busy.emptying.done === 0 && busy.emptying.expect === 5000 && busy.busy && busy.count === 'Esvaziando…' && /Esvaziando a Lixeira…/.test(busy.state) && /0 de 5\.000 apagadas/.test(busy.state) && busy.head.sub === 'Esvaziando… 0 de 5.000' && busy.rows === 0 && busy.open == null && !!b && b.disabled && b.focused, busy);
+  const role = await js(`(() => { const n = document.querySelector('#list .list-state'); return n ? [n.getAttribute('role'), n.getAttribute('aria-live')] : null; })()`);
+  const listBefore = listCalls('Trash').length;
+  await scrollEnd();
+  send('changed', { folder: 'Trash' });
+  await sleep(600);
+  check('durante: o progresso é role=status/aria-live; rolar e o changed da Lixeira não pedem página nem trazem linhas de volta', JSON.stringify(role) === '["status","polite"]' && listCalls('Trash').length === listBefore && (await rowCount()) === 0, { role, lists: listCalls('Trash').length - listBefore });
+  s = await waitSmoke((x) => x.emptying && x.emptying.done >= 2000);
+  const mid = await listStateText();
+  check('entre as fatias o progresso anda (2.000 de 5.000)', /2\.000 de 5\.000 apagadas/.test(mid) || /4\.000 de 5\.000 apagadas/.test(mid), mid);
+  s = await waitSmoke((x) => !x.emptying, 10000);
+  await settle();
+  s = await smoke();
+  const runs = emptyCalls(mark).filter((p) => !p.dryRun);
+  b = await emptyBtn();
+  check('as fatias vão com o escopo do plano (expect, maxUid, uidValidity) até não sobrar nada: 3 de 2000', runs.length === 3 && runs.every((p) => JSON.stringify(p) === `{"folder":"Trash","expect":5000,"maxUid":5000,"uidValidity":"1","box":"${TEST_BOX}"}`), runs);
+  check('fim: "Lixeira esvaziada · 5.000 mensagens apagadas para sempre · 1 que chegou depois ficou"; a lista recarrega com a que chegou; o foco continua no Esvaziar', s.toasts.includes('Lixeira esvaziada · 5.000 mensagens apagadas para sempre · 1 que chegou depois ficou') && listCalls('Trash').length > listBefore && JSON.stringify(s.messages.map((x) => x.uid)) === '[5001]' && !s.busyFolders.length && (await folderCount('Trash')) !== 'Esvaziando…' && !!b && !b.disabled && b.focused, { toasts: s.toasts, uids: s.messages.map((x) => x.uid), b });
+  // Spam: os textos dele; sem subpastas, sem a nota; vazio no fim, o botão some
+  await openFolder('Junk');
+  b = await emptyBtn();
+  mark = calls.length;
+  m.slices = 0;
+  m.arrive = 0;
+  m.emptyDelay = 0;
+  await js(`document.querySelector('#list-head .empty-folder').focus(); true`);
+  await click('#list-head .empty-folder');
+  await settle();
+  cs = await confirmState();
+  check('Spam: "Esvaziar Spam"; confirmação "Esvaziar o Spam?" com "As 3 mensagens do Spam…" e sem a nota das subpastas', !!b && b.label === SPAM_LABEL && cs.title === 'Esvaziar o Spam?' && cs.text === 'As 3 mensagens do Spam serão apagadas do servidor para sempre. Não dá para desfazer.' && cs.detail === null && cs.ok === 'Esvaziar Spam', { b, cs });
+  await click('#confirm-ok');
+  await waitSmoke((x) => !x.emptying);
+  await settle();
+  s = await smoke();
+  const focusEnd = await js(`document.activeElement && document.activeElement.id`);
+  check('Spam esvaziado: "Spam esvaziado · 3 mensagens apagadas para sempre"; a lista vazia e sem o botão (o foco que estava nele vai para a lista)', s.toasts.includes('Spam esvaziado · 3 mensagens apagadas para sempre') && (await rowCount()) === 0 && !s.listTools.some((l) => /^Esvaziar/.test(l)) && focusEnd === 'list', { toasts: s.toasts, tools: s.listTools, focusEnd });
+  await rowMore('Junk');
+  const junkAfter = (await smoke()).menu;
+  await key('Escape', {}, '.popmenu');
+  check('... e o menu do Spam vazio não oferece esvaziar', JSON.stringify(junkAfter && junkAfter.items) === '["Marcar todas como lidas"]', junkAfter);
+}
+
+// 68. Esvaziar: plano vazio, servidor que não apaga, erro no meio + Continuar, canceled, editor que encaminha, modal
+// aberto quando o plano chega, trocar de pasta durante
+async function scenario68() {
+  console.log('== 68. esvaziar: já vazia, sem permissão, erro no meio com Continuar, canceled, encaminhar, modal aberto, trocar de pasta');
+  const m = emptyModel();
+  // O Spam com a contagem desconhecida: o menu oferece; o plano diz 0
+  m.folders.find((f) => f.path === 'Junk').total = null;
+  m.data.Junk.uids = [];
+  await fresh(m);
+  let mark = calls.length;
+  await rowMore('Junk');
+  const offered = ((await smoke()).menu || { items: [] }).items.includes('Esvaziar Spam…');
+  await menuPick('Esvaziar Spam…');
+  await settle();
+  let s = await smoke();
+  check('plano com 0: "O Spam já está vazio.", sem confirmação nem fatia', s.toasts.includes('O Spam já está vazio.') && s.modal === null && emptyCalls(mark).length === 1 && emptyCalls(mark)[0].dryRun === true, { offered, toasts: s.toasts, modal: s.modal, calls: emptyCalls(mark) });
+  // Servidor que não deixa apagar (READ-ONLY ou sem \Deleted)
+  m.plan = { Trash: { canDelete: false } };
+  await openFolder('Trash');
+  mark = calls.length;
+  await click('#list-head .empty-folder');
+  await settle();
+  s = await smoke();
+  check('canDelete false: aviso "Este servidor não deixa apagar mensagens nesta pasta.", sem confirmação nem fatia', s.toasts.includes('Este servidor não deixa apagar mensagens nesta pasta.') && s.modal === null && emptyCalls(mark).length === 1, { toasts: s.toasts, modal: s.modal });
+  m.plan = null;
+  // Erro na 2ª fatia (a conexão caiu): aviso fixo com o progresso e "Continuar", que segue sem perguntar
+  m.slices = 0;
+  m.emptyFail = (n) => (n === 2 ? { code: 'offline', message: 'A conexão com o servidor caiu. Tente de novo.' } : null);
+  mark = calls.length;
+  await click('#list-head .empty-folder');
+  await settle();
+  await click('#confirm-ok');
+  s = await waitSmoke((x) => !x.emptying && x.toasts.some((t) => /^Não foi possível/.test(t)));
+  await settle();
+  s = await smoke();
+  const failText = 'Não foi possível terminar de esvaziar a Lixeira: A conexão com o servidor caiu. Tente de novo. · 2.000 de 5.000 já saíram';
+  const action = await js(`(() => { const t = Array.from(document.querySelectorAll('#toasts .toast')).find((n) => /terminar de esvaziar/.test(n.textContent)); return t ? { action: (t.querySelector('.toast-action') || {}).textContent || null, sticky: t.classList.contains('sticky') } : null; })()`);
+  check('erro no meio: aviso fixo "… · 2.000 de 5.000 já saíram" com "Continuar"; a lista recarrega (as que ficaram)', s.toasts.includes(failText) && !!action && action.action === 'Continuar' && action.sticky && !s.emptying && !s.busyFolders.length && s.messages.length > 0, { toasts: s.toasts, action, n: s.messages.length });
+  m.emptyFail = null;
+  mark = calls.length;
+  await js(`Array.from(document.querySelectorAll('#toasts .toast')).find((n) => /terminar de esvaziar/.test(n.textContent)).querySelector('.toast-action').click(); true`);
+  await sleep(100);
+  const resumedModal = (await smoke()).modal;
+  s = await waitSmoke((x) => !x.emptying);
+  await settle();
+  s = await smoke();
+  const resumed = emptyCalls(mark);
+  check('Continuar: sem confirmar de novo, o mesmo escopo (sem plano novo) e o progresso continua do que já saiu (5.000 no fim)', resumedModal === null && resumed.length >= 1 && resumed.every((p) => JSON.stringify(p) === `{"folder":"Trash","expect":5000,"maxUid":5000,"uidValidity":"1","box":"${TEST_BOX}"}`) && s.toasts.includes('Lixeira esvaziada · 5.000 mensagens apagadas para sempre') && s.messages.length === 0, { resumedModal, resumed, toasts: s.toasts });
+  // canceled (a pasta mudou desde a confirmação): só o aviso, sem Continuar
+  m.data.Trash.uids = range(1, 10);
+  m.folders.find((f) => f.path === 'Trash').total = 10;
+  await changed('Trash');
+  m.slices = 0;
+  m.emptyFail = () => ({ code: 'canceled', message: 'A Lixeira mudou no servidor desde a confirmação. Confira e tente de novo.' });
+  await click('#list-head .empty-folder');
+  await settle();
+  await click('#confirm-ok');
+  s = await waitSmoke((x) => !x.emptying && x.toasts.includes('A Lixeira mudou no servidor desde a confirmação. Confira e tente de novo.'));
+  const canceledAction = await js(`(() => { const t = Array.from(document.querySelectorAll('#toasts .toast')).find((n) => /A Lixeira mudou/.test(n.textContent)); return t ? !!t.querySelector('.toast-action') : null; })()`);
+  check('canceled: o aviso do motor como veio e sem "Continuar"', s.toasts.includes('A Lixeira mudou no servidor desde a confirmação. Confira e tente de novo.') && canceledAction === false, { toasts: s.toasts, canceledAction });
+  m.emptyFail = null;
+  await settle();
+  // Editor que encaminha uma mensagem da Lixeira (os anexos do original são lidos no envio): aviso e nenhum pedido
+  await js(`openCompose({ mode: 'forward', subject: 'Enc: x', text: '', forward: { folder: 'Trash', uid: 5, count: 1 } }); true`);
+  mark = calls.length;
+  await click('#list-head .empty-folder');
+  await settle();
+  s = await smoke();
+  check('editor encaminhando da Lixeira: "Envie ou descarte o e-mail que encaminha uma mensagem da Lixeira antes de esvaziá-la." e nenhum pedido', s.toasts.includes('Envie ou descarte o e-mail que encaminha uma mensagem da Lixeira antes de esvaziá-la.') && emptyCalls(mark).length === 0 && s.modal === null, { toasts: s.toasts, calls: emptyCalls(mark) });
+  await js(`state.compose = null; composeEl().hidden = true; true`);
+  // Um modal aberto enquanto o plano vinha: fica aberto, o esvaziar avisa
+  m.planDelay = 600;
+  mark = calls.length;
+  await click('#list-head .empty-folder');
+  await sleep(100);
+  await click('#folders .folder-add');
+  await settle();
+  s = await smoke();
+  check('modal aberto quando o plano chega: o modal fica e o aviso diz para fechar', s.modal === 'folder-create' && s.toasts.includes('Para esvaziar a Lixeira, feche a janela aberta e tente de novo.') && emptyCalls(mark).filter((p) => !p.dryRun).length === 0, { modal: s.modal, toasts: s.toasts });
+  await key('Escape');
+  m.planDelay = 0;
+  // Trocar de pasta durante: o esvaziamento continua; a pasta diz "Esvaziando…"; outro esvaziar espera (as fatias ficam
+  // pendentes o tempo todo: aqui o settle não serve, espera pelo estado da tela)
+  m.slices = 0;
+  m.emptySlice = 1;
+  m.emptyDelay = 500;
+  m.data.Junk.uids = [1, 2, 3];
+  await click('#list-head .empty-folder');
+  await settle();
+  await click('#confirm-ok');
+  await sleep(100);
+  await click('button.folder[data-path="INBOX"]');
+  s = await waitSmoke((x) => x.folder === 'INBOX' && !x.loading && x.messages.length > 0);
+  const away = { folder: s.folder, emptying: s.emptying, rows: await rowCount(), count: await folderCount('Trash'), tools: s.listTools };
+  await click('button.folder[data-path="Junk"]');
+  s = await waitSmoke((x) => x.folder === 'Junk' && !x.loading && x.messages.length > 0);
+  await sleep(100);
+  await click('#list-head .empty-folder');
+  await sleep(150);
+  s = await smoke();
+  const waitToast = s.toasts.includes('Espere terminar de esvaziar a Lixeira.');
+  const junkBtn = await emptyBtn();
+  check('trocar de pasta durante: a Entrada abre com as linhas, a Lixeira segue "Esvaziando…"; no Spam o Esvaziar está ocupado e avisa "Espere terminar de esvaziar a Lixeira."', away.folder === 'INBOX' && !!away.emptying && away.rows > 0 && away.count === 'Esvaziando…' && !away.tools.some((l) => /^Esvaziar/.test(l)) && waitToast && !!junkBtn && junkBtn.disabled && s.modal === null, { away, waitToast, junkBtn, modal: s.modal });
+  await click('button.folder[data-path="Trash"]');
+  await sleep(300);
+  const back = { state: await listStateText(), folder: (await smoke()).folder, emptying: !!(await smoke()).emptying };
+  s = await waitSmoke((x) => !x.emptying, 10000);
+  await settle();
+  s = await smoke();
+  check('a Lixeira que está esvaziando abre (mostra o progresso) e o fim chega nela: toast e lista vazia', back.folder === 'Trash' && back.emptying && /Esvaziando a Lixeira…/.test(back.state) && s.toasts.includes('Lixeira esvaziada · 10 mensagens apagadas para sempre') && (await rowCount()) === 0, { back, toasts: s.toasts });
+  // A contagem do painel velha (0: o servidor ainda não contou as 3 que chegaram ao Spam): a página aberta corrige a
+  // contagem e o menu da pasta volta a oferecer
+  m.folders.find((f) => f.path === 'Junk').total = 0;
+  await click('#list-head .refresh');
+  await sleep(1500); // a recarga das pastas tem 1,2 s de espera
+  await settle();
+  const stale = await js(`state.folders.find((f) => f.path === 'Junk').total`);
+  await click('button.folder[data-path="Junk"]');
+  await waitSmoke((x) => x.folder === 'Junk' && !x.loading && x.messages.length === 3);
+  await rowMore('Junk');
+  const junkMenu = (await smoke()).menu;
+  await key('Escape', {}, '.popmenu');
+  check('contagem do painel velha (0) e o Spam com 3 na página: o menu oferece "Esvaziar Spam…"', stale === 0 && !!junkMenu && junkMenu.items.includes('Esvaziar Spam…'), { stale, junkMenu });
+}
+
+// 69. "Desfazer" em todo mover (1.7)
+const undoState = () => js(`(() => ({ undo: window.__mailSmoke.state().undo, toasts: Array.from(document.querySelectorAll('#toasts .toast:not(.leaving)'), (t) => ({ text: t.querySelector('.toast-text').textContent, undo: !!t.querySelector('.toast-action'), error: t.classList.contains('error') })) }))()`);
+const clickUndo = (text) => js(`(() => { const t = Array.from(document.querySelectorAll('#toasts .toast:not(.leaving)')).reverse().find((n) => n.querySelector('.toast-text').textContent === ${JSON.stringify(text)} && n.querySelector('.toast-action')); if (!t) return false; t.querySelector('.toast-action').click(); return true; })()`);
+async function archiveRow(uid) {
+  await click(`#list .msg[data-uid="${uid}"]`);
+  await settle(300);
+  await key('e', {}, 'body');
+  await settle(300);
+}
+async function scenario69() {
+  console.log('== 69. "Desfazer" em todo mover: o aviso com o botão, o move de volta pelo mapa, ⌘Z/Ctrl+Z e o aviso que sai');
+  const MAC = process.platform === 'darwin';
+  const UNDO = MAC ? { metaKey: true } : { ctrlKey: true };
+  const m = { folders: FOLDERS, data: { INBOX: INBOX(), Big: { uids: range(1, 120) } }, openable: true };
+  await fresh(m);
+  let mark = calls.length;
+  await archiveRow(10);
+  let mv = callsOf('move', mark).pop();
+  let u = await undoState();
+  check('E numa mensagem: move { INBOX, [10], archive } e o aviso "Arquivada" (o texto da 1.6.0) com "Desfazer"; o ⌘Z aciona esse', !!mv && mv.params.folder === 'INBOX' && JSON.stringify(mv.params.uids) === '[10]' && mv.params.to === 'archive' && !('uidValidity' in mv.params) && u.toasts.some((t) => t.text === 'Arquivada' && t.undo) && u.undo === 'Arquivada', { mv: mv && mv.params, u });
+  mark = calls.length;
+  const inboxLists = listCalls('INBOX').length;
+  await key('z', UNDO, 'body');
+  await settle();
+  mv = callsOf('move', mark);
+  u = await undoState();
+  check(`${MAC ? '⌘Z' : 'Ctrl+Z'}: um move de volta — { folder: Archive, uids: [1000] (as do mapa), to: { folder: INBOX }, uidValidity: "5", box (a do mover) }`, mv.length === 1 && JSON.stringify(mv[0].params) === JSON.stringify({ folder: 'Archive', uids: [1000], to: { folder: 'INBOX' }, uidValidity: '5', box: TEST_BOX }), mv.map((c) => c.params));
+  check('... "Mensagem de volta a “Entrada”", o "Arquivada" sai, nada mais para o ⌘Z e a Entrada recarrega', u.toasts.some((t) => t.text === 'Mensagem de volta a “Entrada”' && !t.undo && !t.error) && !u.toasts.some((t) => t.text === 'Arquivada') && u.undo === null && listCalls('INBOX').length > inboxLists, { u, lists: listCalls('INBOX').length - inboxLists });
+  mark = calls.length;
+  await key('z', UNDO, 'body');
+  await settle(300);
+  check('⌘Z de novo, sem "Desfazer" à vista: nada vai ao motor', callsOf('move', mark).length === 0, callsOf('move', mark).map((c) => c.params));
+
+  // O botão (clique) e o ⌘Z depois de o aviso sair sozinho (8 s)
+  await archiveRow(9);
+  const dest9 = m.nextMoveUid - 1; // a UID que o modelo deu à 9 no Arquivo (cada move do modelo, a volta também, gasta uma)
+  mark = calls.length;
+  const clicked = await clickUndo('Arquivada');
+  await settle();
+  mv = callsOf('move', mark);
+  check(`clique no "Desfazer": o mesmo move de volta (uids [${dest9}], as do mapa da 9)`, clicked && mv.length === 1 && mv[0].params.folder === 'Archive' && JSON.stringify(mv[0].params.uids) === JSON.stringify([dest9]) && JSON.stringify(mv[0].params.to) === '{"folder":"INBOX"}', mv.map((c) => c.params));
+  await archiveRow(8);
+  u = await undoState();
+  const before8 = u.undo;
+  await sleep(8400);
+  u = await undoState();
+  mark = calls.length;
+  await key('z', UNDO, 'body');
+  await settle(300);
+  check('o aviso sai sozinho em 8 s (não em 3,5 s) e o ⌘Z depois disso não faz nada', before8 === 'Arquivada' && u.undo === null && !u.toasts.some((t) => t.text === 'Arquivada') && callsOf('move', mark).length === 0, { before8, u, moves: callsOf('move', mark).map((c) => c.params) });
+
+  // Quatro arquivar seguidos: o 4º aviso empurra o 1º (até 3 à vista); o ⌘Z desfaz o 4º e depois o 3º
+  mark = calls.length;
+  const dests = [];
+  for (const uid of [7, 6, 5, 4]) {
+    await archiveRow(uid);
+    dests.push(m.nextMoveUid - 1);
+  }
+  const moved4 = callsOf('move', mark).map((c) => c.params.uids[0]);
+  u = await undoState();
+  const withUndo = u.toasts.filter((t) => t.text === 'Arquivada' && t.undo).length;
+  mark = calls.length;
+  await key('z', UNDO, 'body');
+  await settle(300);
+  const first = callsOf('move', mark).map((c) => c.params);
+  const after1 = await undoState();
+  mark = calls.length;
+  await key('z', UNDO, 'body');
+  await settle(300);
+  const second = callsOf('move', mark).map((c) => c.params);
+  check('quatro arquivar: só 3 avisos "Arquivada" com "Desfazer" (o 1º saiu); o ⌘Z desfaz o 4º, o seguinte vale para o 3º', moved4.join() === '7,6,5,4' && withUndo === 3 && first.length === 1 && JSON.stringify(first[0].uids) === JSON.stringify([dests[3]]) && after1.undo === 'Arquivada' && second.length === 1 && JSON.stringify(second[0].uids) === JSON.stringify([dests[2]]), { moved4, dests, withUndo, first, after1: after1.undo, second });
+
+  // Teclas que não são o ⌘Z: num campo de texto, com Shift (refazer), com o menu aberto, ⌃Z no Mac
+  await archiveRow(3);
+  mark = calls.length;
+  await js(`document.getElementById('search').focus()`);
+  await key('z', UNDO);
+  await js(`document.getElementById('search').blur()`);
+  await key('z', { ...UNDO, shiftKey: true }, 'body');
+  await key('z', { ...UNDO, altKey: true }, 'body');
+  if (MAC) await key('z', { ctrlKey: true }, 'body');
+  await key('z', { ...UNDO, repeat: true }, 'body');
+  await click('#list .msg[data-uid="2"]');
+  await settle(300);
+  await js(`document.querySelector('#list .msg[data-uid="2"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 60, clientY: 60 }))`);
+  await sleep(150);
+  const menuOpen = !!(await smoke()).menu;
+  await key('z', UNDO, 'body');
+  await key('Escape', {}, '.popmenu');
+  await settle(300);
+  u = await undoState();
+  check(`${MAC ? '⌘Z' : 'Ctrl+Z'} na busca, com Shift, com Alt, ${MAC ? '⌃Z, ' : ''}segurado ou com o menu aberto: nada vai ao motor e o "Desfazer" continua`, callsOf('move', mark).length === 0 && menuOpen && u.undo === 'Arquivada', { moves: callsOf('move', mark).map((c) => c.params), menuOpen, undo: u.undo });
+
+  // Mover para uma pasta (V) também tem "Desfazer"; o texto da volta diz a pasta de origem
+  await openFolder('Big');
+  mark = calls.length;
+  await click('#list .msg[data-uid="120"]');
+  await settle(300);
+  await js(`document.body.focus()`);
+  await key('v', {}, '#list');
+  await sleep(200);
+  const picked = await js(`(() => { const i = Array.from(document.querySelectorAll('#folder-pick-list .fpick-opt')).find((n) => n.dataset.path === 'INBOX'); if (i) i.click(); return !!i; })()`);
+  await settle();
+  mv = callsOf('move', mark).pop();
+  u = await undoState();
+  const movedText = u.toasts.find((t) => /^Movida para/.test(t.text));
+  mark = calls.length;
+  const bigLists = listCalls('Big').length;
+  await clickUndo(movedText ? movedText.text : '');
+  await settle();
+  const back = callsOf('move', mark).pop();
+  u = await undoState();
+  check('V para a Entrada: "Movida para “Entrada”" com "Desfazer"; o clique volta para Big ("Mensagem de volta a “Big”") e a lista de Big recarrega', picked && !!mv && JSON.stringify(mv.params.to) === '{"folder":"INBOX"}' && !!movedText && movedText.undo && !!back && back.params.folder === 'INBOX' && JSON.stringify(back.params.to) === '{"folder":"Big"}' && u.toasts.some((t) => t.text === 'Mensagem de volta a “Big”') && listCalls('Big').length > bigLists, { mv: mv && mv.params, movedText, back: back && back.params, toasts: u.toasts });
+
+  // Conversa: "Conversa arquivada" com "Desfazer"; a volta leva as 4 e diz "Conversa de volta a “Entrada”"
+  await fresh(convModel());
+  await openConvRow();
+  mark = calls.length;
+  await key('e', {}, 'body');
+  await settle();
+  mv = callsOf('move', mark).pop();
+  u = await undoState();
+  mark = calls.length;
+  await key('z', UNDO, 'body');
+  await settle();
+  const convBack = callsOf('move', mark).pop();
+  const u2 = await undoState();
+  check('conversa: "Conversa arquivada" com "Desfazer"; o ⌘Z manda as 4 do mapa de volta e "Conversa de volta a “Entrada”"', !!mv && mv.params.uids.length === 4 && u.toasts.some((t) => t.text === 'Conversa arquivada' && t.undo) && !!convBack && convBack.params.folder === 'Archive' && JSON.stringify(convBack.params.uids) === '[1000,1001,1002,1003]' && convBack.params.uidValidity === '5' && u2.toasts.some((t) => t.text === 'Conversa de volta a “Entrada”'), { mv: mv && mv.params, back: convBack && convBack.params, u: u.toasts, u2: u2.toasts });
+
+  // Sem mapa (servidor sem UIDPLUS): o aviso sem botão e o ⌘Z não faz nada
+  await fresh({ ...m, moveMap: false });
+  await archiveRow(10);
+  u = await undoState();
+  mark = calls.length;
+  await key('z', UNDO, 'body');
+  await settle(300);
+  check('sem mapa: "Arquivada" sem "Desfazer", undo null e o ⌘Z não manda nada', u.toasts.some((t) => t.text === 'Arquivada' && !t.undo) && u.undo === null && callsOf('move', mark).length === 0, { u, moves: callsOf('move', mark).map((c) => c.params) });
+
+  // Erros da volta: stale (o texto do motor), mapa vazio, outro erro
+  const answers = [];
+  await fresh({
+    ...m,
+    handlers: {
+      move: async (p) => {
+        if (!p.uidValidity) return { ok: true, value: { to: 'Archive', uidValidity: '5', map: p.uids.map((x) => [x, x + 500]), box: TEST_BOX } };
+        return answers.shift();
+      },
+    },
+  });
+  const tries = [
+    [{ ok: false, error: { code: 'stale', message: 'Não dá mais para desfazer: a pasta mudou no servidor.' } }, 'Não dá mais para desfazer: a pasta mudou no servidor.'],
+    [{ ok: true, value: { to: 'INBOX', uidValidity: null, map: [] } }, 'Nada para desfazer: as mensagens já não estão lá.'],
+    [{ ok: false, error: { code: 'offline', message: 'Sem conexão com o servidor de e-mail no momento.' } }, 'Não foi possível desfazer: Sem conexão com o servidor de e-mail no momento.'],
+  ];
+  const seen = [];
+  for (const [uid, [answer, text]] of [10, 9, 8].map((x, i) => [x, tries[i]])) {
+    await archiveRow(uid);
+    answers.push(answer);
+    await key('z', UNDO, 'body');
+    await settle(300);
+    u = await undoState();
+    seen.push({ want: text, ok: u.toasts.some((t) => t.text === text && t.error) });
+  }
+  check('volta recusada: stale com o texto do motor, mapa vazio "Nada para desfazer: as mensagens já não estão lá." e outro erro "Não foi possível desfazer: …" (avisos de erro)', seen.every((x) => x.ok), seen);
+
+  // Linux/Windows: Ctrl+Z (o ⌘ não conta)
+  await fresh({ ...m, info: { platform: 'linux' } });
+  await archiveRow(10);
+  mark = calls.length;
+  await key('z', { metaKey: true }, 'body');
+  await settle(300);
+  const metaMoves = callsOf('move', mark).length;
+  await key('z', { ctrlKey: true }, 'body');
+  await settle(300);
+  mv = callsOf('move', mark);
+  check('linux: ⌘(Super)+Z não age; Ctrl+Z desfaz', metaMoves === 0 && mv.length === 1 && mv[0].params.folder === 'Archive' && mv[0].params.uidValidity === '5', { metaMoves, mv: mv.map((c) => c.params) });
+}
+
+// ---------- seleção múltipla (1.7) ----------
+const SEL_MODEL = (extra = {}) => ({ folders: FOLDERS, data: { INBOX: INBOX(), Big: { uids: range(1, 120) } }, openable: true, conversations: false, ...extra });
+const rowPoint = (uid, part = '.msg-main') => js(`(() => { const r = document.querySelector('#list .msg[data-uid="${uid}"]'); if (!r) return null; const n = r.querySelector(${JSON.stringify(part)}) || r; const q = n.getBoundingClientRect(); return { x: Math.round(q.left + q.width / 2), y: Math.round(q.top + q.height / 2) }; })()`);
+/** Clique de verdade (sendInputEvent, com os modificadores) no meio de uma parte da linha. */
+async function realClick(uid, modifiers = [], part = '.msg-main') {
+  const p = await rowPoint(uid, part);
+  if (!p) return false;
+  win.webContents.sendInputEvent({ type: 'mouseDown', x: p.x, y: p.y, button: 'left', clickCount: 1, modifiers });
+  win.webContents.sendInputEvent({ type: 'mouseUp', x: p.x, y: p.y, button: 'left', clickCount: 1, modifiers });
+  await sleep(200);
+  return true;
+}
+/** O click que o JavaScript (e os leitores de tela) mandam, com os modificadores pedidos. */
+const synthClick = (uid, opts = {}, part = '.msg-main') => js(`(() => { const r = document.querySelector('#list .msg[data-uid="${uid}"]'); if (!r) return false; const n = r.querySelector(${JSON.stringify(part)}) || r; n.dispatchEvent(new MouseEvent('click', Object.assign({ bubbles: true, cancelable: true, view: window }, ${JSON.stringify(opts)}))); return true; })()`);
+/**
+ * ⌘-clique (Mac) / Ctrl-clique (Win/Linux) de verdade. No Mac o Blink faz do Ctrl+botão esquerdo um botão direito
+ * (mousedown, contextmenu, mouseup, sem click — medido com sendInputEvent): o Ctrl-clique do Win/Linux só sai de verdade
+ * fora do Mac; no Mac ele vai sintético.
+ */
+async function modClick(uid, mac, part = '.msg-main') {
+  if (mac) return realClick(uid, ['meta'], part);
+  if (process.platform !== 'darwin') return realClick(uid, ['control'], part);
+  await synthClick(uid, { ctrlKey: true }, part);
+  await sleep(100);
+  return true;
+}
+/** keydown sintético → se a tela fez preventDefault (o menu Editar não age). */
+const keyPrevented = (k, opts = {}, selector = null) => js(`(() => { const t = ${selector ? `document.querySelector(${JSON.stringify(selector)})` : 'document.activeElement || document.body'}; const e = new KeyboardEvent('keydown', Object.assign({ key: ${JSON.stringify(k)}, bubbles: true, cancelable: true }, ${JSON.stringify(opts)})); t.dispatchEvent(e); return e.defaultPrevented; })()`);
+const opensSince = (mark) => callsOf('open', mark).map((c) => c.params.uid);
+const selView = () => js(`(() => {
+  const s = window.__mailSmoke.state();
+  const list = document.getElementById('list');
+  const rows = Array.from(list.querySelectorAll('.msg[data-uid]'));
+  const st = document.getElementById('sel-status');
+  const box = document.querySelector('#list-head .sel-all');
+  return {
+    sel: s.selection || { mode: false, count: 0, uids: [], cursor: null, anchor: null },
+    panel: s.selPanel || null,
+    open: s.openUid,
+    reading: document.body.classList.contains('reading'),
+    selecting: list.classList.contains('selecting'),
+    multi: list.getAttribute('aria-multiselectable'),
+    active: list.getAttribute('aria-activedescendant'),
+    ariaSel: rows.filter((r) => r.getAttribute('aria-selected') === 'true').map((r) => Number(r.dataset.uid)).sort((a, b) => a - b),
+    cursorRows: rows.filter((r) => r.classList.contains('cursor')).map((r) => Number(r.dataset.uid)),
+    head: { title: (document.querySelector('#list-head h2') || {}).textContent || '', sub: (document.querySelector('#list-head .list-sub') || {}).textContent || '' },
+    tools: s.listTools,
+    allBox: box ? box.getAttribute('aria-checked') : null,
+    toolbar: (document.querySelector('#reader #reader-actions') || { getAttribute: () => null }).getAttribute('aria-label'),
+    empty: (document.querySelector('#reader .reader-empty') || {}).textContent || '',
+    status: st ? { text: st.textContent, role: st.getAttribute('role'), live: st.getAttribute('aria-live') } : null,
+  };
+})()`);
+/** A caixa da linha à vista e clicável (no modo) ou escondida e sem clique (fora dele). */
+const checkShown = (uid) => js(`(() => { const c = document.querySelector('#list .msg[data-uid="${uid}"] .msg-check'); if (!c) return null; const s = getComputedStyle(c); return s.opacity === '1' && s.pointerEvents !== 'none' ? 'on' : s.opacity === '0' && s.pointerEvents === 'none' ? 'off' : 'other'; })()`);
+const arr = (a) => JSON.stringify(a);
+
+async function scenario70() {
+  console.log('== 70. seleção: Shift/⌘/Ctrl-clique de verdade e sintéticos, caixa, x, Espaço, Shift+setas, ⌘A/Ctrl+A e Esc — nada abre; aria e #sel-status');
+  for (const platform of ['darwin', 'linux']) {
+    const mac = platform === 'darwin';
+    const tag = mac ? 'Mac' : 'Win/Linux';
+    const MODKEY = mac ? { metaKey: true } : { ctrlKey: true };
+    await fresh(SEL_MODEL({ info: { platform } }));
+    // Clique simples abre (1.6.0): a 9
+    await realClick(9);
+    await settle(300);
+    let v = await selView();
+    const opened = v.open === 9 && v.reading;
+    const mark = calls.length;
+    await realClick(7, ['shift']);
+    await settle(300);
+    v = await selView();
+    check(`${tag}: Shift-clique de verdade na 7 com a 9 aberta marca 9, 8 e 7 sem abrir; a 9 fecha (o leitor vira o painel) e o modo liga`, opened && v.sel.mode && arr(v.sel.uids) === '[7,8,9]' && v.open === null && !v.reading && v.selecting && !opensSince(mark).length && v.sel.anchor === 9 && v.sel.cursor === 7, v);
+    check(`${tag}: aria — a lista é multiselectable, aria-selected = as marcadas, aria-activedescendant = o cursor (msg-u-7, a única com .cursor)`, v.multi === 'true' && arr(v.ariaSel) === '[7,8,9]' && v.active === 'msg-u-7' && arr(v.cursorRows) === '[7]', { multi: v.multi, ariaSel: v.ariaSel, active: v.active, cursorRows: v.cursorRows });
+    check(`${tag}: cabeçalho "3 mensagens selecionadas" / "em Entrada" e o painel com o mesmo título`, v.head.title === '3 mensagens selecionadas' && v.head.sub === 'em Entrada' && !!v.panel && v.panel.title === '3 mensagens selecionadas', { head: v.head, panel: v.panel });
+    await sleep(450);
+    v = await selView();
+    check(`${tag}: #sel-status (role=status, aria-live=polite) diz "3 selecionadas" depois de 300 ms; nenhum aviso visual`, !!v.status && v.status.text === '3 selecionadas' && v.status.role === 'status' && v.status.live === 'polite' && !(await smoke()).toasts.length, v.status);
+    // ⌘/Ctrl-clique alterna
+    await modClick(10, mac);
+    await modClick(8, mac);
+    await settle(300);
+    v = await selView();
+    check(`${tag}: ${mac ? '⌘' : 'Ctrl'}-clique marca a 10 e desmarca a 8, sem abrir (cursor e âncora na 8)`, arr(v.sel.uids) === '[7,9,10]' && v.sel.cursor === 8 && v.sel.anchor === 8 && v.open === null && !opensSince(mark).length, v.sel);
+    // Shift-clique estende da âncora sem desfazer o que já estava marcado
+    await realClick(6, ['shift']);
+    await settle(300);
+    v = await selView();
+    check(`${tag}: Shift-clique na 6 estende da âncora (8) sem desfazer a 10: 6 a 10`, arr(v.sel.uids) === '[6,7,8,9,10]' && v.sel.cursor === 6 && v.sel.anchor === 8 && !opensSince(mark).length, v.sel);
+    // A caixa (no modo, por cima do avatar) alterna
+    const boxOn = await checkShown(6);
+    await realClick(6, [], '.msg-check');
+    await settle(300);
+    v = await selView();
+    check(`${tag}: no modo a caixa aparece sobre o avatar e o clique de verdade nela desmarca a 6 (sem abrir)`, boxOn === 'on' && arr(v.sel.uids) === '[7,8,9,10]' && v.open === null && !opensSince(mark).length, { boxOn, sel: v.sel });
+    // Teclado: x e Espaço alternam o cursor; j só anda
+    await js(`document.getElementById('list').focus(); true`);
+    const xPrev = await keyPrevented('x');
+    const afterX = (await selView()).sel.uids;
+    const spPrev = await keyPrevented(' ');
+    const afterSp = (await selView()).sel.uids;
+    check(`${tag}: x e Espaço alternam a linha do cursor (6) no modo; o Espaço não rola a lista (preventDefault)`, arr(afterX) === '[6,7,8,9,10]' && arr(afterSp) === '[7,8,9,10]' && xPrev && spPrev, { afterX, afterSp, xPrev, spPrev });
+    await key('j');
+    await sleep(400);
+    await settle(300);
+    v = await selView();
+    check(`${tag}: j no modo só anda o cursor (6 → 5): não abre nem muda a seleção`, v.sel.cursor === 5 && arr(v.sel.uids) === '[7,8,9,10]' && arr(v.cursorRows) === '[5]' && v.active === 'msg-u-5' && !opensSince(mark).length, v.sel);
+    await key('ArrowUp', { shiftKey: true });
+    v = await selView();
+    check(`${tag}: Shift+↑ estende até a vizinha (a 6) sem desfazer`, arr(v.sel.uids) === '[6,7,8,9,10]' && v.sel.cursor === 6 && !opensSince(mark).length, v.sel);
+    // ⌘A/Ctrl+A: as carregadas
+    const aPrev = await keyPrevented('a', MODKEY);
+    await sleep(450);
+    v = await selView();
+    check(`${tag}: ${mac ? '⌘A' : 'Ctrl+A'} marca as 10 carregadas (preventDefault: o menu Editar não age), a caixa do cabeçalho fica marcada e o leitor de tela ouve "Todas as 10 carregadas selecionadas"`, aPrev && v.sel.count === 10 && v.allBox === 'true' && !!v.status && v.status.text === 'Todas as 10 carregadas selecionadas' && !opensSince(mark).length, { aPrev, count: v.sel.count, allBox: v.allBox, status: v.status });
+    // Esc limpa: o cursor fica escolhido, nada abre
+    const escPrev = await keyPrevented('Escape');
+    await sleep(450);
+    v = await selView();
+    check(`${tag}: Esc limpa a seleção (o cursor 6 fica escolhido), nada abre, o leitor diz "Nenhuma mensagem aberta" e o leitor de tela "Seleção limpa"`, escPrev && !v.sel.mode && !v.selecting && v.sel.uids.length === 0 && v.sel.cursor === 6 && arr(v.ariaSel) === '[6]' && /Nenhuma mensagem aberta/.test(v.empty) && v.status.text === 'Seleção limpa' && v.open === null && !opensSince(mark).length && v.multi === 'true', v);
+    // Fora do modo: Espaço não marca (nem segura a rolagem); x entra com a escolhida; Shift+↓ entra com a vizinha
+    const sp0 = await keyPrevented(' ');
+    const off = (await selView()).sel;
+    await key('x');
+    const withX = (await selView()).sel;
+    await key('Escape');
+    await key('ArrowDown', { shiftKey: true });
+    const withShift = (await selView()).sel;
+    await key('Escape');
+    check(`${tag}: fora do modo o Espaço não marca nem segura a rolagem; x entra com a escolhida (6); Shift+↓ entra com a 6 e a 5`, !sp0 && !off.mode && withX.mode && arr(withX.uids) === '[6]' && withShift.mode && arr(withShift.uids) === '[5,6]' && withShift.cursor === 5 && !opensSince(mark).length, { sp0, off, withX, withShift });
+    // j e logo Shift+J (antes dos 160 ms em que a linha abriria): entrar no modo cancela a abertura
+    await key('j');
+    await key('J', { shiftKey: true });
+    await sleep(500);
+    await settle(300);
+    v = await selView();
+    check(`${tag}: j e logo Shift+J: a 4 não abre (a abertura que vinha é cancelada) e 4 e 3 ficam marcadas`, arr(v.sel.uids) === '[3,4]' && v.open === null && !opensSince(mark).length, { sel: v.sel, opens: opensSince(mark) });
+    await key('Escape');
+    // Sintéticos: os mesmos gestos
+    await synthClick(9, { shiftKey: true });
+    const s1 = (await selView()).sel.uids;
+    await synthClick(10, MODKEY);
+    const s2 = (await selView()).sel.uids;
+    await key('Escape', {}, '#list');
+    check(`${tag}: cliques sintéticos com Shift (faixa da escolhida, a 3, até a 9) e ${mac ? '⌘' : 'Ctrl'} (alterna a 10) fazem o mesmo, sem abrir`, arr(s1) === '[3,4,5,6,7,8,9]' && arr(s2) === '[3,4,5,6,7,8,9,10]' && !opensSince(mark).length, { s1, s2 });
+    // U1: fora do modo a caixa não aparece e o clique no avatar abre, como na 1.6.0
+    const boxOff = await checkShown(8);
+    const before = calls.length;
+    await realClick(8, [], '.msg-av');
+    await settle(300);
+    v = await selView();
+    check(`${tag}: fora do modo a caixa fica escondida (sem clique) e o clique de verdade no avatar abre a mensagem`, boxOff === 'off' && v.open === 8 && !v.sel.mode && opensSince(before).join() === '8', { boxOff, open: v.open, opens: opensSince(before) });
+  }
+}
+
+async function scenario71() {
+  console.log('== 71. seleção: Mac × Win/Linux — Ctrl-clique no Mac é o menu da linha (não marca, não abre); no Win/Linux marca sem menu; ⌃A/Super+A não agem; ⌘A fica com campo, editor e menu');
+  // Mac
+  await fresh(SEL_MODEL({ info: { platform: 'darwin' } }));
+  let mark = calls.length;
+  await synthClick(9, { ctrlKey: true });
+  await settle(300);
+  let s = await smoke();
+  const synth = { mode: s.selection && s.selection.mode, open: s.openUid };
+  await realClick(8, ['control']);
+  await sleep(200);
+  s = await smoke();
+  check('Mac: o click sintético com Ctrl não marca nem abre; o Ctrl-clique de verdade (o Blink faz dele o botão direito) abre o menu da linha, sem marcar nem abrir', !synth.mode && synth.open === null && !!s.menu && s.menu.label === 'Ações da mensagem' && !(s.selection && s.selection.mode) && s.openUid === null && !opensSince(mark).length, { synth, menu: s.menu && s.menu.label, sel: s.selection, open: s.openUid });
+  // ⌘A com o menu aberto fica com o menu
+  const inMenu = await keyPrevented('a', { metaKey: true }, 'body');
+  await js(`if (state.menu) state.menu.close(); true`);
+  await sleep(100);
+  // ⌘-clique marca; ⌃A não é o "selecionar tudo"; ⌘A é
+  await realClick(9, ['meta']);
+  const ctrlA = await keyPrevented('a', { ctrlKey: true }, '#list');
+  const c1 = (await selView()).sel.count;
+  const cmdA = await keyPrevented('a', { metaKey: true }, '#list');
+  let v = await selView();
+  check('Mac: ⌘-clique na 9 entra com a escolhida pelo menu (8) e a 9; ⌃A não age (fica para o cursor); ⌘A marca as 10; ⌘A com o menu da linha aberto ficou com o menu', c1 === 2 && !ctrlA && cmdA && v.sel.count === 10 && !inMenu, { c1, ctrlA, cmdA, count: v.sel.count, inMenu });
+  check('Mac: a linha de teclas do painel é "Shift+clique estende · ⌘+clique marca · Esc limpa"', !!v.panel && v.panel.keys === 'Shift+clique estende · ⌘+clique marca · Esc limpa', v.panel);
+  await key('Escape', {}, '#list');
+  v = await selView();
+  check('Mac: o leitor vazio ensina "Shift ou ⌘+clique selecionam várias"', /Shift ou ⌘\+clique selecionam várias/.test(v.empty), v.empty);
+  // ⌘A no campo de busca e no editor é deles
+  const inSearch = await keyPrevented('a', { metaKey: true }, '#search');
+  await js(`openCompose({ mode: 'new' }); true`);
+  await sleep(200);
+  const inCompose = await keyPrevented('a', { metaKey: true }, '#c-body');
+  await js(`state.compose = null; composeEl().hidden = true; true`);
+  v = await selView();
+  check('Mac: ⌘A no campo de busca e no texto do editor fica com eles (sem preventDefault, nada marcado)', !inSearch && !inCompose && !v.sel.mode, { inSearch, inCompose, sel: v.sel });
+
+  // Win/Linux
+  await fresh(SEL_MODEL({ info: { platform: 'linux' } }));
+  mark = calls.length;
+  await modClick(9, false);
+  await synthClick(7, { ctrlKey: true });
+  await settle(300);
+  s = await smoke();
+  check('Win/Linux: Ctrl-clique marca a 9 e a 7, sem abrir e sem o menu da linha', !!s.selection && arr(s.selection.uids) === '[7,9]' && s.openUid === null && !s.menu && !opensSince(mark).length, { sel: s.selection, menu: s.menu, open: s.openUid });
+  const metaA = await keyPrevented('a', { metaKey: true }, '#list');
+  const n1 = (await selView()).sel.count;
+  const ctrlA2 = await keyPrevented('a', { ctrlKey: true }, '#list');
+  v = await selView();
+  check('Win/Linux: Super+A (metaKey) não age; Ctrl+A marca as 10', !metaA && n1 === 2 && ctrlA2 && v.sel.count === 10, { metaA, n1, ctrlA2, count: v.sel.count });
+  check('Win/Linux: a linha de teclas do painel é "Shift+clique estende · Ctrl+clique marca · Esc limpa"', !!v.panel && v.panel.keys === 'Shift+clique estende · Ctrl+clique marca · Esc limpa', v.panel);
+  await key('Escape', {}, '#list');
+  v = await selView();
+  check('Win/Linux: o leitor vazio ensina "Shift ou Ctrl+clique selecionam várias"', /Shift ou Ctrl\+clique selecionam várias/.test(v.empty), v.empty);
+  // clique com Super (metaKey) não é gesto no Win/Linux: abre, como na 1.6.0
+  const before = calls.length;
+  await synthClick(6, { metaKey: true });
+  await settle(300);
+  s = await smoke();
+  check('Win/Linux: clique com Super (metaKey) abre a linha, como na 1.6.0', s.openUid === 6 && !s.selection.mode && opensSince(before).join() === '6', { open: s.openUid, opens: opensSince(before) });
+}
+
+async function scenario72() {
+  console.log('== 72. painel da seleção: título, resumo, notas e "Limpar seleção"; caixa do cabeçalho; Esc; Enter abre o cursor; recarga; coluna única; Agendados sem seleção');
+  await fresh(convModel({ info: { platform: 'darwin' } }));
+  // Linhas: 17, 16, 15 (conversa 15/13/11), 14, 12
+  await realClick(14);
+  await settle(300);
+  await sleep(400);
+  await settle();
+  let mark = calls.length;
+  await realClick(15, ['meta']);
+  await settle(300);
+  let v = await selView();
+  check('⌘-clique na conversa com a 14 aberta: as duas linhas (a conversa com as carregadas 15, 13 e 11) marcadas, a 14 fecha e nada abre', arr(v.sel.uids) === '[11,13,14,15]' && v.sel.count === 2 && arr(v.sel.rows) === '["u:15","u:14"]' && v.open === null && !v.reading && !opensSince(mark).length, v.sel);
+  // 1.7 E8b: a barra ganhou as ações em lote (na E8a era só "Limpar seleção")
+  check('painel: "2 conversas selecionadas", "4 mensagens · 2 não lidas · 1 com estrela", a nota das conversas inteiras, a linha de teclas e a barra "Ações das selecionadas" (Limpar seleção, Arquivar, Mover, Spam, Apagar, Lidas, Não lidas, Estrela, Etiquetas)', !!v.panel && v.panel.title === '2 conversas selecionadas' && v.panel.sub === '4 mensagens · 2 não lidas · 1 com estrela' && arr(v.panel.notes) === arr(['As ações valem para as conversas inteiras nesta pasta.']) && v.panel.keys === 'Shift+clique estende · ⌘+clique marca · Esc limpa' && arr(v.panel.actions) === arr(['sel-clear', 'sel-archive', 'sel-move', 'sel-junk', 'sel-delete', 'sel-read', 'sel-unread', 'sel-flag', 'sel-tags']) && v.toolbar === 'Ações das selecionadas', { panel: v.panel, toolbar: v.toolbar });
+  check('cabeçalho: "2 conversas selecionadas", "em Entrada · 4 mensagens", a caixa "Selecionar todas as carregadas" (mista) e "Limpar seleção"', v.head.title === '2 conversas selecionadas' && v.head.sub === 'em Entrada · 4 mensagens' && v.allBox === 'mixed' && arr(v.tools) === arr(['Selecionar todas as carregadas', 'Limpar seleção']), { head: v.head, allBox: v.allBox, tools: v.tools });
+  // O painel é atualizado no lugar
+  await js(`(() => { const p = document.querySelector('#reader .sel-panel'); if (p) p.dataset.probe = '1'; return true; })()`);
+  await realClick(17, ['meta']);
+  v = await selView();
+  const same = await js(`(() => { const p = document.querySelector('#reader .sel-panel'); return !!p && p.dataset.probe === '1'; })()`);
+  check('mais uma linha: "3 conversas selecionadas" no mesmo painel (atualizado no lugar, não refeito)', same && !!v.panel && v.panel.title === '3 conversas selecionadas', { same, panel: v.panel });
+  // A caixa do cabeçalho: marca todas; de novo, limpa
+  await click('#list-head .sel-all');
+  v = await selView();
+  const all = { count: v.sel.count, box: v.allBox, title: v.panel && v.panel.title, notes: v.panel && v.panel.notes };
+  await click('#list-head .sel-all');
+  v = await selView();
+  check('a caixa do cabeçalho marca as 5 carregadas ("5 conversas selecionadas", marcada; sem "Só as carregadas": não há mais páginas) e, de novo, limpa', all.count === 5 && all.box === 'true' && all.title === '5 conversas selecionadas' && !!all.notes && !all.notes.some((n) => n.startsWith('Só as carregadas')) && !v.sel.mode && /Nenhuma mensagem aberta/.test(v.empty), { all, after: v.sel });
+  // "Limpar seleção" do painel: o foco volta à lista
+  await realClick(16, ['meta']);
+  await click('#reader [data-action="sel-clear"]');
+  await sleep(100);
+  v = await selView();
+  const focus = await js('document.activeElement && document.activeElement.id');
+  check('"Limpar seleção" no painel: o modo desliga, o leitor diz "Nenhuma mensagem aberta" (e "Shift ou ⌘+clique selecionam várias") e o foco vai para a lista', !v.sel.mode && /Nenhuma mensagem aberta/.test(v.empty) && /Shift ou ⌘\+clique selecionam várias/.test(v.empty) && focus === 'list' && !opensSince(mark).length, { sel: v.sel, empty: v.empty, focus });
+  // Esc no modo: nada abre
+  await key('x', {}, '#list');
+  const inMode = (await selView()).sel.mode;
+  await key('Escape', {}, '#list');
+  await sleep(300);
+  await settle(300);
+  v = await selView();
+  check('x e Esc: o modo liga e desliga; nada abre e o leitor fica em "Nenhuma mensagem aberta"', inMode && !v.sel.mode && v.open === null && /Nenhuma mensagem aberta/.test(v.empty) && !opensSince(mark).length, { inMode, sel: v.sel, open: v.open });
+  // Enter no modo abre o cursor (e sai do modo)
+  await realClick(17, ['meta']);
+  await key('j', {}, '#list');
+  await sleep(300);
+  const quiet = !opensSince(mark).length;
+  const before = calls.length;
+  await key('Enter', {}, '#list');
+  await settle(300);
+  v = await selView();
+  check('no modo, j só anda e Enter abre a linha do cursor (16) e sai do modo', quiet && opensSince(before).join() === '16' && v.open === 16 && !v.sel.mode && !v.selecting, { quiet, opens: opensSince(before), open: v.open, sel: v.sel });
+
+  // "Só as carregadas": todas as carregadas com mais páginas no servidor
+  await fresh(SEL_MODEL({ info: { platform: 'darwin' } }));
+  await openFolder('Big');
+  await key('a', { metaKey: true }, '#list');
+  v = await selView();
+  const loaded = (await smoke()).messages.length;
+  check(`Big (${loaded} de 120 carregadas): ⌘A = "${loaded} mensagens selecionadas", "em Big" e a nota "Só as carregadas. Role a lista para carregar mais."`, loaded < 120 && v.sel.count === loaded && !!v.panel && v.panel.title === `${loaded} mensagens selecionadas` && v.panel.notes.includes('Só as carregadas. Role a lista para carregar mais.') && v.head.sub === 'em Big', { loaded, count: v.sel.count, panel: v.panel, head: v.head });
+  // Recarga: a que sumiu do servidor sai da seleção (e o leitor de tela ouve); UIDVALIDITY nova limpa
+  await openFolder('INBOX');
+  await key('a', { metaKey: true }, '#list');
+  model.data.INBOX.uids = range(1, 9);
+  await changed('INBOX');
+  await sleep(400);
+  v = await selView();
+  const gone = { count: v.sel.count, uids: v.sel.uids, status: v.status && v.status.text, title: v.panel && v.panel.title };
+  model.data.INBOX.v = '2';
+  await changed('INBOX');
+  await sleep(400);
+  v = await selView();
+  check('recarga: a 10 sumiu do servidor e sai da seleção ("1 saiu da seleção", 9 marcadas); com a UIDVALIDITY nova a seleção some ("Seleção limpa") e nada abre', gone.count === 9 && arr(gone.uids) === '[1,2,3,4,5,6,7,8,9]' && gone.status === '1 saiu da seleção' && gone.title === '9 mensagens selecionadas' && !v.sel.mode && v.status.text === 'Seleção limpa' && v.open === null, { gone, after: v.sel, status: v.status });
+
+  // Coluna única (≤ 720 px): entrar no modo tira o leitor (body.reading) e a lista fica à vista
+  const [w, h] = win.getSize();
+  win.setSize(640, 700);
+  await sleep(400);
+  await js(`openMessage(8); true`);
+  await settle(300);
+  const wasReading = await js(`document.body.classList.contains('reading') && document.body.classList.contains('single')`);
+  await key('ArrowDown', { shiftKey: true }, 'body');
+  v = await selView();
+  const listShown = await js(`getComputedStyle(document.getElementById('list-pane')).display !== 'none'`);
+  win.setSize(w, h);
+  await sleep(400);
+  check('coluna única: com a 8 aberta, Shift+↓ entra no modo (8 e 7), tira body.reading (a lista volta à vista) e o cabeçalho mostra a seleção', wasReading && !v.reading && listShown && arr(v.sel.uids) === '[7,8]' && v.head.title === '2 mensagens selecionadas', { wasReading, reading: v.reading, listShown, sel: v.sel, head: v.head });
+
+  // Agendados: sem seleção múltipla
+  const store = schedFake([{ id: 'a' }, { id: 'b', sendAt: Date.now() + 7200 * 1000 }]);
+  await fresh(schedModel(store, { info: { platform: 'darwin' } }));
+  await click('#folders .sched-row .folder');
+  await settle();
+  await js(`(() => { const n = document.querySelector('#list .msg[data-job="b"] .msg-main'); if (n) n.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true, metaKey: true })); return true; })()`);
+  await settle(300);
+  const aPrev = await keyPrevented('a', { metaKey: true }, '#list');
+  const xPrev = await keyPrevented('x', {}, '#list');
+  const s = await smoke();
+  const sch = await js(`({ multi: document.getElementById('list').getAttribute('aria-multiselectable'), checks: Array.from(document.querySelectorAll('#list .msg[data-job] .msg-check')).filter((c) => getComputedStyle(c).display !== 'none').length, rows: document.querySelectorAll('#list .msg[data-job]').length, selecting: document.getElementById('list').classList.contains('selecting') })`);
+  check('Agendados: aria-multiselectable="false", sem caixa, Shift/⌘-clique abre o agendado (como antes); ⌘A e x não fazem nada', sch.multi === 'false' && sch.rows === 2 && sch.checks === 0 && !sch.selecting && !!s.schedOpen && s.schedOpen.id === 'b' && !aPrev && !xPrev && !(s.selection && s.selection.mode), { sch, open: s.schedOpen && s.schedOpen.id, aPrev, xPrev });
+}
+
+// ---------- 72 (resto) – 83. seleção: ações em lote (1.7) ----------
+// Servidor de mentira dos lotes: pastas com UIDs (listPage), flags e campos por pasta:UID (threadId agrupa), e um move
+// que move de verdade (UIDs novas no destino a partir do UIDNEXT dele, a UIDVALIDITY dele; stale com outra), para o
+// Desfazer e a recarga mostrarem o que voltou. wait[método] atrasa (conta em voo), fail[método](p, n) recusa o n-ésimo.
+const BATCH_FOLDERS = [
+  { path: 'INBOX', name: 'Entrada', special: 'inbox', level: 0, unseen: 0, total: 0, noselect: false },
+  { path: 'Archive', name: 'Arquivo', special: 'archive', level: 0, unseen: 0, total: 0, noselect: false },
+  { path: 'Trash', name: 'Lixeira', special: 'trash', level: 0, unseen: 0, total: 0, noselect: false },
+  { path: 'Spam', name: 'Spam', special: 'junk', level: 0, unseen: 0, total: 0, noselect: false },
+  { path: 'Big', name: 'Big', special: null, level: 0, unseen: 0, total: 0, noselect: false },
+];
+const SPECIAL_PATH = { archive: 'Archive', trash: 'Trash', junk: 'Spam', inbox: 'INBOX' };
+const BATCH_OFFLINE = { code: 'offline', message: 'O servidor de e-mail demorou demais para responder. Tente de novo.' };
+function batchModel(extra = {}) {
+  const m = {
+    folders: BATCH_FOLDERS,
+    data: { INBOX: { uids: range(1, 10) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } },
+    openable: true,
+    conversations: false,
+    flags: {},
+    fields: {},
+    info: { platform: 'darwin' },
+    wait: {},
+    fail: {},
+    count: {},
+    inflight: {},
+    maxInflight: {},
+    canTagHere: true,
+    ...extra,
+  };
+  for (const f of Object.values(m.data)) f.next = f.next || (f.uids.length ? f.uids[f.uids.length - 1] : 0) + 1;
+  const k = (folder, uid) => `${folder}:${uid}`;
+  const view = (folder, uid) => ({ ...summary(uid), keywords: [], references: [], inReplyTo: null, reply: false, draft: false, ...(m.fields[k(folder, uid)] || {}), ...(m.flags[k(folder, uid)] || {}) });
+  const relocate = (from, u, to, nu) => {
+    for (const bag of [m.flags, m.fields]) {
+      if (!bag[k(from, u)]) continue;
+      bag[k(to, nu)] = bag[k(from, u)];
+      delete bag[k(from, u)];
+    }
+  };
+  const run = (method, fn) => async (p) => {
+    m.count[method] = (m.count[method] || 0) + 1;
+    const n = m.count[method];
+    m.inflight[method] = (m.inflight[method] || 0) + 1;
+    m.maxInflight[method] = Math.max(m.maxInflight[method] || 0, m.inflight[method]);
+    try {
+      const w = typeof m.wait[method] === 'function' ? m.wait[method](p, n) : m.wait[method];
+      if (w) await sleep(w);
+      const f = m.fail[method] && m.fail[method](p, n);
+      if (f) return { ok: false, error: f === true ? BATCH_OFFLINE : f };
+      return await fn(p, n);
+    } finally {
+      m.inflight[method]--;
+    }
+  };
+  m.handlers = {
+    list: run('list', async (p) => {
+      const f = m.data[p.folder];
+      if (!f) return { ok: false, error: { code: 'not-found', message: 'A pasta não existe mais no servidor.' } };
+      const page = listPage(f, p.folder, p.cursor, m.pageSize || p.limit);
+      page.messages = page.messages.map((x) => view(p.folder, x.uid));
+      page.unseen = f.uids.filter((u) => (m.flags[k(p.folder, u)] || {}).seen === false).length;
+      page.canTag = m.canTagHere;
+      return { ok: true, value: page };
+    }),
+    move: run('move', async (p) => {
+      const src = m.data[p.folder];
+      const destPath = typeof p.to === 'string' ? SPECIAL_PATH[p.to] : p.to && p.to.folder;
+      const dst = m.data[destPath];
+      if (!src || !dst) return { ok: false, error: { code: 'not-found', message: 'A pasta não existe mais no servidor.' } };
+      if (p.box && p.box !== (m.box || TEST_BOX)) return { ok: false, error: { code: 'stale', message: 'Não dá mais para desfazer: a conta mudou de servidor ou de usuário.' } };
+      if (p.uidValidity && p.uidValidity !== (src.v || '1')) return { ok: false, error: { code: 'stale', message: 'Não dá mais para desfazer: a pasta mudou no servidor.' } };
+      const map = [];
+      for (const u of p.uids.slice().sort((a, b) => a - b)) {
+        const i = src.uids.indexOf(u);
+        if (i < 0) continue;
+        src.uids.splice(i, 1);
+        const nu = dst.next++;
+        dst.uids.push(nu);
+        relocate(p.folder, u, destPath, nu);
+        map.push([u, nu]);
+      }
+      return { ok: true, value: { to: destPath, uidValidity: dst.v || '1', map, box: m.box || TEST_BOX } };
+    }),
+    setFlags: run('setFlags', async (p) => {
+      for (const u of p.uids) {
+        const f = (m.flags[k(p.folder, u)] = m.flags[k(p.folder, u)] || {});
+        for (const fl of p.add || []) {
+          if (fl === '\\Seen') f.seen = true;
+          if (fl === '\\Flagged') f.flagged = true;
+        }
+        for (const fl of p.remove || []) {
+          if (fl === '\\Seen') f.seen = false;
+          if (fl === '\\Flagged') f.flagged = false;
+        }
+      }
+      return { ok: true, value: null };
+    }),
+    setTags: run('setTags', async (p) => {
+      for (const u of p.uids) {
+        const f = (m.fields[k(p.folder, u)] = m.fields[k(p.folder, u)] || {});
+        const s = new Set(f.keywords || []);
+        for (const kw of p.add || []) s.add(kw);
+        for (const kw of p.remove || []) s.delete(kw);
+        f.keywords = [...s];
+      }
+      return { ok: true, value: null };
+    }),
+    deleteForever: run('deleteForever', async (p) => {
+      const src = m.data[p.folder];
+      // Como o motor (1.7, seg-2): a caixa ou a UIDVALIDITY da lista que não são as de agora = stale, nada apagado
+      if (p.box && p.box !== (m.box || TEST_BOX)) return { ok: false, error: { code: 'stale', message: 'A conta mudou de servidor ou de usuário desde que a lista foi carregada.' } };
+      if (p.uidValidity && p.uidValidity !== (src.v || '1')) return { ok: false, error: { code: 'stale', message: 'A pasta mudou no servidor desde que a lista foi carregada.' } };
+      for (const u of p.uids) {
+        const i = src.uids.indexOf(u);
+        if (i >= 0) src.uids.splice(i, 1);
+      }
+      return { ok: true, value: null };
+    }),
+    thread: run('thread', async (p) => {
+      const f = m.data[p.folder];
+      const tid = (u) => (m.fields[k(p.folder, u)] || {}).threadId;
+      const ids = new Set(p.uids.map(tid).filter(Boolean));
+      const uids = f.uids.filter((u) => p.uids.includes(u) || ids.has(tid(u)));
+      const capped = !!m.threadCap && uids.length > m.threadCap;
+      const list = (capped ? uids.slice(-m.threadCap) : uids).map((u) => ({ ...view(p.folder, u), folder: p.folder, snippet: '' })).sort((a, b) => b.uid - a.uid);
+      return { ok: true, value: { folder: p.folder, messages: list, total: uids.length, capped, method: 'threadid', partial: null } };
+    }),
+    emptyFolder: run('emptyFolder', async (p) => ({ ok: true, value: { messages: m.data[p.folder].uids.length, maxUid: 9999, uidValidity: '1', canDelete: true, subfolders: 0, box: m.box || TEST_BOX } })),
+  };
+  m.k = k;
+  return m;
+}
+/** Conversa pelo id do servidor (threadId) nestas UIDs da pasta. */
+const threadOn = (m, folder, uids, id) => {
+  for (const u of uids) m.fields[`${folder}:${u}`] = { ...(m.fields[`${folder}:${u}`] || {}), threadId: id, subjectKey: `assunto ${id}`, subject: `Assunto ${id}` };
+};
+const sortNum = (a) => (Array.isArray(a) ? a.slice().sort((x, y) => x - y) : a);
+const tools = async () => {
+  const s = await smoke();
+  return Object.fromEntries(((s.selPanel && s.selPanel.tools) || []).map((t) => [t.action, t]));
+};
+/** Espera a condição (assíncrona) valer, até max ms. */
+async function waitUntil(fn, max = 8000) {
+  const end = Date.now() + max;
+  while (Date.now() < end) {
+    if (await fn()) return true;
+    await sleep(40);
+  }
+  return false;
+}
+/** Rola a lista até carregar n mensagens (páginas de 50). */
+async function loadAll(n) {
+  for (let i = 0; i < 40; i++) {
+    if ((await smoke()).messages.length >= n) return true;
+    await scrollEnd();
+    await settle(300);
+  }
+  return (await smoke()).messages.length >= n;
+}
+/**
+ * Depois de uma ação: o pedido sai da tela numa promessa e chega ao main uns 50 ms depois (o settle sozinho voltaria
+ * antes dele); espera um pouco e então o silêncio.
+ */
+async function after() {
+  await sleep(250);
+  await settle();
+}
+const selAll = () => key('a', { metaKey: true }, '#list');
+const toastsOf = async () => (await undoState()).toasts;
+
+// 72 (resto). Os botões do painel: títulos, desligados, estrela e as variantes da pasta
+async function scenario72rest() {
+  console.log('== 72b. painel da seleção: os botões (Arquivar (E), Mover (V), Spam, Apagar, Lidas, Não lidas, Estrela, Etiquetas (L)), desligados e as variantes do Arquivo, do Spam e da Lixeira');
+  const m = batchModel({ data: { INBOX: { uids: range(1, 6) }, Archive: { uids: range(1, 3) }, Trash: { uids: range(1, 3) }, Spam: { uids: range(1, 3) }, Big: { uids: [] } }, flags: { 'INBOX:6': { flagged: true }, 'INBOX:5': { seen: false } }, tags: CONV_TAGS });
+  await fresh(m);
+  await realClick(6, ['meta']);
+  let t = await tools();
+  check('6 (lida, com estrela) sozinha: "Arquivar (E)", "Mover (V)", "Spam", "Apagar", "Marcar como lidas" desligado, "Marcar como não lidas", "Tirar a estrela" apertado ("Com estrela"), "Etiquetas (L)"',
+    !!t['sel-archive'] && t['sel-archive'].title === 'Arquivar (E)' && t['sel-archive'].label === 'Arquivar' && !t['sel-archive'].off
+    && t['sel-move'].title === 'Mover (V)' && t['sel-junk'].label === 'Spam' && t['sel-junk'].title === 'Spam' && t['sel-delete'].label === 'Apagar' && t['sel-delete'].title === 'Apagar'
+    && t['sel-read'].title === 'Marcar como lidas' && t['sel-read'].off && t['sel-unread'].title === 'Marcar como não lidas' && !t['sel-unread'].off
+    && t['sel-flag'].pressed === 'true' && t['sel-flag'].title === 'Tirar a estrela' && t['sel-flag'].label === 'Com estrela' && t['sel-tags'].title === 'Etiquetas (L)' && !t['sel-tags'].off, t);
+  await js(`(() => { const p = document.querySelector('#reader .sel-panel'); if (p) p.dataset.probe = '1'; return true; })()`);
+  await realClick(5, ['meta']);
+  t = await tools();
+  const same = await js(`(() => { const p = document.querySelector('#reader .sel-panel'); return !!p && p.dataset.probe === '1'; })()`);
+  check('+ 5 (não lida, sem estrela): as duas de lida ligadas, a estrela solta ("Marcar com estrela"), no mesmo painel', same && !t['sel-read'].off && !t['sel-unread'].off && t['sel-flag'].pressed === 'false' && t['sel-flag'].title === 'Marcar com estrela' && t['sel-flag'].label === 'Estrela', { same, read: t['sel-read'], unread: t['sel-unread'], flag: t['sel-flag'] });
+  await key('Escape', {}, '#list');
+  // ⌘-clique fora do modo leva junto a linha do cursor (a 5): outro ⌘-clique nela a tira
+  await realClick(4, ['meta']);
+  await realClick(5, ['meta']);
+  t = await tools();
+  check('só a 4 (lida, sem estrela): "Marcar como não lidas" ligado e "Marcar como lidas" desligado', t['sel-read'].off && !t['sel-unread'].off, { read: t['sel-read'], unread: t['sel-unread'], sel: (await smoke()).selection });
+
+  // Arquivo: Arquivar desligado ("Já está no arquivo"); E e o botão não mandam nada
+  await openFolder('Archive');
+  await selAll();
+  t = await tools();
+  let mark = calls.length;
+  await key('e', {}, '#list');
+  await click('#reader [data-action="sel-archive"]');
+  await after();
+  check('Arquivo: "Arquivar" desligado com "Já está no arquivo"; E e o botão não mandam move', t['sel-archive'].off && t['sel-archive'].title === 'Já está no arquivo' && callsOf('move', mark).length === 0 && (await smoke()).selection.count === 3, { archive: t['sel-archive'], moves: callsOf('move', mark).length });
+  // Spam: "Não é spam" leva à Entrada
+  await openFolder('Spam');
+  await selAll();
+  t = await tools();
+  mark = calls.length;
+  await click('#reader [data-action="sel-junk"]');
+  await after();
+  let mv = callsOf('move', mark);
+  check('Spam: "Não é spam" → um move { Spam, [1,2,3], inbox } e "3 mensagens movidas para a Entrada"', t['sel-junk'].label === 'Não é spam' && mv.length === 1 && mv[0].params.folder === 'Spam' && mv[0].params.to === 'inbox' && arr(sortNum(mv[0].params.uids)) === '[1,2,3]' && (await toastsOf()).some((x) => x.text === '3 mensagens movidas para a Entrada' && x.undo), { junk: t['sel-junk'], mv: mv.map((c) => c.params) });
+  // Lixeira: "Apagar de vez" (perigo)
+  await openFolder('Trash');
+  await selAll();
+  t = await tools();
+  const danger = await js(`!!document.querySelector('#reader .tool.danger[data-action="sel-delete"]')`);
+  check('Lixeira: "Apagar de vez", com o estilo de perigo', t['sel-delete'].label === 'Apagar de vez' && t['sel-delete'].title === 'Apagar de vez' && danger, { del: t['sel-delete'], danger });
+
+  // Etiquetas desligadas: a pasta não guarda palavras (canTag false) e nada para tirar; L avisa
+  const m2 = batchModel({ tags: CONV_TAGS, canTagHere: false });
+  await fresh(m2);
+  await selAll();
+  t = await tools();
+  mark = calls.length;
+  await key('l', {}, '#list');
+  await sleep(100);
+  const s = await smoke();
+  check('canTag false sem etiqueta nas marcadas: "Etiquetas" desligado com "Este servidor não guarda etiquetas nesta pasta." e L só avisa', t['sel-tags'].off && t['sel-tags'].title === 'Este servidor não guarda etiquetas nesta pasta.' && !s.menu && s.toasts.includes('Este servidor não guarda etiquetas nesta pasta.') && callsOf('setTags', mark).length === 0, { tags: t['sel-tags'], menu: s.menu, toasts: s.toasts });
+}
+
+// 73. Teclas no modo
+async function scenario73() {
+  console.log('== 73. teclas no modo: Delete/E/V/U/S/L agem nas marcadas; r/a/f/[/] só avisam; foco nas pastas: nada (j leva à lista); Shift+U limpa');
+  const m = batchModel({ data: { INBOX: { uids: range(1, 12) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } }, tags: CONV_TAGS });
+  await fresh(m);
+  let mark = calls.length;
+  await realClick(12, ['meta']);
+  await realClick(11, ['meta']);
+  const delPrev = await keyPrevented('Delete', {}, '#list');
+  await after();
+  let mv = callsOf('move', mark);
+  let s = await smoke();
+  const empty = await js(`(document.querySelector('#reader .reader-empty') || {}).textContent || ''`);
+  check('Delete: um move { INBOX, [11,12], trash }, "2 mensagens movidas para a Lixeira" com Desfazer; a seleção acaba, o cursor vai para a 10 e nada abre', delPrev && mv.length === 1 && mv[0].params.folder === 'INBOX' && arr(sortNum(mv[0].params.uids)) === '[11,12]' && mv[0].params.to === 'trash' && (await toastsOf()).some((x) => x.text === '2 mensagens movidas para a Lixeira' && x.undo) && !s.selection.mode && s.selection.cursor === 10 && s.openUid === null && /Nenhuma mensagem aberta/.test(empty) && !opensSince(mark).length, { mv: mv.map((c) => c.params), sel: s.selection, open: s.openUid, empty });
+  mark = calls.length;
+  await realClick(10, ['meta']);
+  await realClick(9, ['meta']);
+  await key('Backspace', {}, '#list');
+  await after();
+  mv = callsOf('move', mark);
+  const back = mv.length === 1 && mv[0].params.to === 'trash';
+  mark = calls.length;
+  await realClick(8, ['meta']);
+  await realClick(7, ['meta']);
+  await key('e', {}, '#list');
+  await after();
+  mv = callsOf('move', mark);
+  check('Backspace também; E: move { INBOX, [7,8], archive } e "2 mensagens arquivadas"', back && mv.length === 1 && mv[0].params.to === 'archive' && arr(sortNum(mv[0].params.uids)) === '[7,8]' && (await toastsOf()).some((x) => x.text === '2 mensagens arquivadas'), { back, mv: mv.map((c) => c.params) });
+  // V: o seletor "Mover 2 mensagens para…" e o move para a pasta
+  mark = calls.length;
+  await realClick(6, ['meta']);
+  await realClick(5, ['meta']);
+  await key('v', {}, '#list');
+  await sleep(200);
+  s = await smoke();
+  const title = await js(`(document.getElementById('modal-title') || {}).textContent || ''`);
+  await js(`(() => { const i = Array.from(document.querySelectorAll('#folder-pick-list .fpick-opt')).find((n) => n.dataset.path === 'Big'); if (i) i.click(); return !!i; })()`);
+  await after();
+  mv = callsOf('move', mark);
+  check('V: "Mover 2 mensagens para…" sem a Entrada; Big → move { to: { folder: "Big" } } e "2 mensagens movidas para “Big”"', s.modal === 'folder-picker' && title === 'Mover 2 mensagens para…' && mv.length === 1 && JSON.stringify(mv[0].params.to) === '{"folder":"Big"}' && arr(sortNum(mv[0].params.uids)) === '[5,6]' && (await toastsOf()).some((x) => x.text === '2 mensagens movidas para “Big”'), { modal: s.modal, title, mv: mv.map((c) => c.params) });
+  // U: alguma não lida → todas lidas; senão, todas não lidas (a seleção fica)
+  mark = calls.length;
+  await realClick(4, ['meta']);
+  await realClick(3, ['meta']);
+  await key('u', {}, '#list');
+  await after();
+  let sf = callsOf('setFlags', mark);
+  s = await smoke();
+  const unread = s.messages.filter((x) => !x.seen).map((x) => x.uid);
+  check('U com as duas lidas: setFlags { INBOX, [3,4], remove \\Seen }, "2 mensagens marcadas como não lidas" com Desfazer e a seleção fica', sf.length === 1 && arr(sortNum(sf[0].params.uids)) === '[3,4]' && arr(sf[0].params.remove) === '["\\\\Seen"]' && arr(sf[0].params.add) === '[]' && (await toastsOf()).some((x) => x.text === '2 mensagens marcadas como não lidas' && x.undo) && s.selection.mode && s.selection.count === 2 && arr(sortNum(unread)) === '[3,4]', { sf: sf.map((c) => c.params), sel: s.selection, unread });
+  mark = calls.length;
+  await key('u', {}, '#list');
+  await after();
+  sf = callsOf('setFlags', mark);
+  check('U de novo (há não lidas): add \\Seen e "2 mensagens marcadas como lidas"', sf.length === 1 && arr(sf[0].params.add) === '["\\\\Seen"]' && (await toastsOf()).some((x) => x.text === '2 mensagens marcadas como lidas'), sf.map((c) => c.params));
+  mark = calls.length;
+  await key('s', {}, '#list');
+  await after();
+  sf = callsOf('setFlags', mark);
+  const t1 = await tools();
+  check('S sem estrela: add \\Flagged nas duas, "Estrela em 2 mensagens" e o botão apertado', sf.length === 1 && arr(sf[0].params.add) === '["\\\\Flagged"]' && arr(sortNum(sf[0].params.uids)) === '[3,4]' && (await toastsOf()).some((x) => x.text === 'Estrela em 2 mensagens' && x.undo) && t1['sel-flag'].pressed === 'true', { sf: sf.map((c) => c.params), flag: t1['sel-flag'] });
+  mark = calls.length;
+  await key('s', {}, '#list');
+  await after();
+  sf = callsOf('setFlags', mark);
+  check('S com todas com estrela: remove \\Flagged e "Estrela tirada de 2 mensagens"', sf.length === 1 && arr(sf[0].params.remove) === '["\\\\Flagged"]' && (await toastsOf()).some((x) => x.text === 'Estrela tirada de 2 mensagens'), sf.map((c) => c.params));
+  // L: o menu de etiquetas das marcadas, preso ao botão do painel; escolher põe nas duas e o menu fica
+  mark = calls.length;
+  await key('l', {}, '#list');
+  await sleep(150);
+  const menu = (await smoke()).menu;
+  const anchored = await js(`(() => { const b = document.querySelector('#reader [data-action="sel-tags"]'); const p = document.querySelector('.popmenu'); if (!b || !p) return false; const r = b.getBoundingClientRect(); const q = p.getBoundingClientRect(); return Math.abs(q.top - r.bottom) < 24 || Math.abs(q.bottom - r.top) < 24; })()`);
+  await menuPick('Trabalho');
+  await after();
+  const st = callsOf('setTags', mark);
+  s = await smoke();
+  check('L: menu "Etiquetas" preso ao botão do painel; "Trabalho" → setTags { [3,4], add palette_trabalho } e o menu continua aberto', !!menu && menu.label === 'Etiquetas' && anchored && st.length === 1 && arr(sortNum(st[0].params.uids)) === '[3,4]' && arr(st[0].params.add) === '["palette_trabalho"]' && !!s.menu && s.messages.filter((x) => x.keywords.includes('palette_trabalho')).length === 2, { menu, anchored, st: st.map((c) => c.params), open: !!s.menu });
+  await key('Escape', {}, '.popmenu');
+  await sleep(150);
+  // r/a/f/[/]: nada além de um aviso (um só, mesmo repetindo)
+  mark = calls.length;
+  for (const k of ['r', 'a', 'f', '[', ']', 'r']) await key(k, {}, '#list');
+  await sleep(100);
+  s = await smoke();
+  const hints = s.toasts.filter((x) => x === 'Para responder, abra uma mensagem (Esc limpa a seleção).').length;
+  check('r/a/f/[/] no modo: nenhum editor, um aviso "Para responder, abra uma mensagem (Esc limpa a seleção)." e a seleção fica', hints === 1 && !s.composeOpen && s.selection.mode && s.selection.count === 2 && calls.length === mark, { hints, compose: s.composeOpen, sel: s.selection });
+  // R7: com o foco nas pastas, Delete/E/V/U/S não agem; j leva o foco à lista e só anda o cursor
+  await js(`document.querySelector('button.folder[data-path="Big"]').focus()`);
+  mark = calls.length;
+  for (const k of ['Delete', 'e', 'v', 'u', 's']) await key(k, {}, 'button.folder[data-path="Big"]');
+  await sleep(200);
+  s = await smoke();
+  const quiet = calls.length === mark && !s.modal && s.selection.count === 2;
+  const cursor0 = s.selection.cursor;
+  await key('j', {}, 'button.folder[data-path="Big"]');
+  await sleep(200);
+  s = await smoke();
+  const focus = await js('document.activeElement && document.activeElement.id');
+  check('foco no painel de pastas: Delete/E/V/U/S não fazem nada; j leva o foco à lista e só anda o cursor (sem abrir, a seleção fica)', quiet && focus === 'list' && s.selection.cursor !== cursor0 && s.selection.count === 2 && !opensSince(mark).length, { quiet, focus, cursor0, cursor: s.selection.cursor, sel: s.selection });
+  // Shift+U: o filtro (lista nova) limpa a seleção
+  await key('U', { shiftKey: true }, '#list');
+  await after();
+  s = await smoke();
+  check('Shift+U no modo: liga o filtro Não lidas e a seleção some ("Seleção limpa")', !s.selection.mode && (s.selection.status || '') === 'Seleção limpa', s.selection);
+}
+
+// 74. Conversas: resolvidas uma de cada vez
+async function scenario74() {
+  console.log('== 74. lote com conversas: thread só das linhas de 2+, no máximo 1 em voo, progresso "Preparando…", capped, falha = as carregadas + aviso; a que chega no meio vai junto e o Desfazer a traz');
+  const conv = () => {
+    const m = batchModel({ conversations: true, data: { INBOX: { uids: range(1, 60) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } } });
+    threadOn(m, 'INBOX', [60, 58, 5], 'ta');
+    threadOn(m, 'INBOX', [59, 57, 3], 'tb');
+    return m;
+  };
+  let m = conv();
+  m.wait.thread = 400;
+  await fresh(m);
+  await realClick(60, ['meta']);
+  await realClick(59, ['meta']);
+  await realClick(56, ['meta']);
+  let s = await smoke();
+  const head = { title: s.selPanel && s.selPanel.title, sub: s.selPanel && s.selPanel.sub };
+  let mark = calls.length;
+  await key('e', {}, '#list');
+  await sleep(50);
+  s = await smoke();
+  const gone = [60, 58, 59, 57, 56].every((u) => !s.messages.some((x) => x.uid === u));
+  let progress = null;
+  await waitUntil(async () => {
+    const p = (await smoke()).progress;
+    if (p && /^Preparando 2 conversas… [01] de 2$/.test(p)) progress = p;
+    return !!progress;
+  }, 3000);
+  await after();
+  const th = callsOf('thread', mark);
+  let mv = callsOf('move', mark);
+  check('3 conversas (2 de 2+ e uma sozinha): as linhas saem já; thread só das duas de 2+ (escopo folder), nunca duas em voo', head.title === '3 conversas selecionadas' && head.sub === '5 mensagens' && gone && th.length === 2 && th.every((c) => c.params.scope === 'folder' && c.params.folder === 'INBOX') && arr(sortNum(th[0].params.uids)) === '[58,60]' && arr(sortNum(th[1].params.uids)) === '[57,59]' && m.maxInflight.thread === 1, { head, gone, th: th.map((c) => c.params), max: m.maxInflight.thread });
+  check('progresso "Preparando 2 conversas… N de 2" depois de 600 ms; um move com as resolvidas (5 e 3 que a lista não tinha) e "3 conversas arquivadas" com Desfazer', !!progress && mv.length === 1 && arr(sortNum(mv[0].params.uids)) === '[3,5,56,57,58,59,60]' && (await toastsOf()).some((x) => x.text === '3 conversas arquivadas' && x.undo) && !(await smoke()).progress, { progress, mv: mv.map((c) => c.params) });
+  // S com conversas: estrela só na mais nova de cada linha sem estrela
+  m = conv();
+  m.flags['INBOX:56'] = { flagged: true };
+  await fresh(m);
+  await realClick(60, ['meta']);
+  await realClick(56, ['meta']);
+  mark = calls.length;
+  await key('s', {}, '#list');
+  await after();
+  const sf = callsOf('setFlags', mark);
+  check('S: a linha 56 já tem estrela; a conversa (60, 58) sem estrela ganha só na mais nova (60), sem thread', sf.length === 1 && arr(sf[0].params.uids) === '[60]' && arr(sf[0].params.add) === '["\\\\Flagged"]' && callsOf('thread', mark).length === 0, sf.map((c) => c.params));
+  // Falha do thread numa conversa: aquela vale com as carregadas; um aviso só
+  m = conv();
+  m.fail.thread = (p) => p.uids.includes(59);
+  await fresh(m);
+  await realClick(60, ['meta']);
+  await realClick(59, ['meta']);
+  mark = calls.length;
+  await key('e', {}, '#list');
+  await after();
+  mv = callsOf('move', mark);
+  let ts = await toastsOf();
+  check('thread que falha: a conversa vale com as carregadas (59, 57), a outra inteira; o aviso "Não foi possível carregar algumas conversas inteiras…" uma vez', mv.length === 1 && arr(sortNum(mv[0].params.uids)) === '[5,57,58,59,60]' && ts.filter((x) => x.text === 'Não foi possível carregar algumas conversas inteiras: a ação vale para as mensagens que aparecem.' && x.error).length === 1 && ts.some((x) => x.text === '2 conversas arquivadas'), { mv: mv.map((c) => c.params), ts });
+  // capped: uma conversa de 150 carregadas → thread com as 100 mais novas; o que voltou + as carregadas
+  m = batchModel({ conversations: true, pageSize: 1000, threadCap: 100, data: { INBOX: { uids: range(1, 150) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } } });
+  threadOn(m, 'INBOX', range(1, 150), 'tc');
+  await fresh(m);
+  await realClick(150, ['meta']);
+  mark = calls.length;
+  await key('e', {}, '#list');
+  await after();
+  const th2 = callsOf('thread', mark);
+  mv = callsOf('move', mark);
+  check('conversa de 150 (capped): o thread leva as 100 mais novas (51–150); o move leva as 150 carregadas; "Conversa arquivada"', th2.length === 1 && th2[0].params.uids.length === 100 && Math.min(...th2[0].params.uids) === 51 && mv.length === 1 && mv[0].params.uids.length === 150 && (await toastsOf()).some((x) => x.text === 'Conversa arquivada' && x.undo), { th: th2.map((c) => c.params.uids.length), mv: mv.map((c) => c.params.uids.length) });
+  // A que chega no meio do lote (a conversa ganha a 61 antes de o thread responder) vai junto; o Desfazer a traz
+  m = conv();
+  m.wait.thread = 700;
+  await fresh(m);
+  await realClick(60, ['meta']);
+  mark = calls.length;
+  await key('e', {}, '#list');
+  await sleep(100);
+  m.data.INBOX.uids.push(61);
+  m.data.INBOX.next = 62;
+  threadOn(m, 'INBOX', [61], 'ta');
+  send('changed', { folder: 'INBOX' });
+  await sleep(450);
+  const listsDuring = callsOf('list', mark).filter((c) => c.params.folder === 'INBOX').length;
+  await after();
+  mv = callsOf('move', mark);
+  const moved = mv.length === 1 ? sortNum(mv[0].params.uids) : null;
+  const archived = m.data.Archive.uids.slice();
+  mark = calls.length;
+  await clickUndo('Conversa arquivada');
+  await after();
+  const undo = callsOf('move', mark);
+  s = await smoke();
+  ts = await toastsOf();
+  const restored = s.messages.filter((x) => x.uid > 61).map((x) => x.uid);
+  check('a 61 chega na conversa durante o lote: vai no move (60, 58, 5, 61) e a recarga espera o fim (nenhum list durante)', arr(moved) === '[5,58,60,61]' && listsDuring === 0, { moved, listsDuring });
+  check('Desfazer: move de volta das 4 (o mapa) e "Conversa de volta a “Entrada”"; elas voltam à lista com UIDs novas e marcadas', undo.length === 1 && undo[0].params.folder === 'Archive' && arr(sortNum(undo[0].params.uids)) === arr(archived) && JSON.stringify(undo[0].params.to) === '{"folder":"INBOX"}' && ts.some((x) => x.text === 'Conversa de volta a “Entrada”') && restored.length === 4 && s.selection.mode && arr(sortNum(s.selection.uids)) === arr(sortNum(restored)), { undo: undo.map((c) => c.params), restored, sel: s.selection, ts });
+}
+
+// 75. Pedaços de 200
+async function scenario75() {
+  console.log('== 75. lote grande: 450 → 3 move de ≤ 200 em sequência, progresso, "450 mensagens arquivadas"; nenhum list da pasta durante o lote e um depois');
+  const m = batchModel({ data: { INBOX: { uids: range(1, 450) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } } });
+  m.wait.move = 500;
+  await fresh(m);
+  const all = await loadAll(450);
+  await selAll();
+  let s = await smoke();
+  const title = s.selPanel && s.selPanel.title;
+  const mark = calls.length;
+  await key('e', {}, '#list');
+  const seen = new Set();
+  let changedSent = false;
+  await waitUntil(async () => {
+    const st = await smoke();
+    if (st.progress) seen.add(st.progress);
+    if (!changedSent && callsOf('move', mark).length >= 2) {
+      send('changed', { folder: 'INBOX' });
+      changedSent = true;
+    }
+    return callsOf('move', mark).length === 3 && !st.batching.length;
+  }, 10000);
+  await after();
+  const seq = calls.slice(mark).filter((c) => c.method === 'move' || (c.method === 'list' && c.params.folder === 'INBOX')).map((c) => (c.method === 'move' ? `m${c.params.uids.length}` : 'l'));
+  s = await smoke();
+  check(`450 carregadas (${all}), ⌘A = "${title}"; E → 3 move de 200, 200 e 50, um de cada vez`, all && title === '450 mensagens selecionadas' && arr(seq.filter((x) => x !== 'l')) === '["m200","m200","m50"]' && m.maxInflight.move === 1, { seq, max: m.maxInflight.move });
+  check('progresso "Arquivando 450 mensagens… N de 450" à vista durante e fora no fim', [...seen].some((p) => /^Arquivando 450 mensagens… (0|200|400) de 450$/.test(p)) && !s.progress, { seen: [...seen], progress: s.progress });
+  check('nenhum list da Entrada durante o lote (mesmo com o "changed" no meio) e um só depois', changedSent && arr(seq) === '["m200","m200","m50","l"]', seq);
+  check('"450 mensagens arquivadas" com Desfazer; a lista vazia, sem seleção', (await toastsOf()).some((x) => x.text === '450 mensagens arquivadas' && x.undo) && s.messages.length === 0 && !s.selection.mode && m.data.Archive.uids.length === 450, { rows: s.messages.length, sel: s.selection });
+}
+
+// 76. Falha no meio
+async function scenario76() {
+  console.log('== 76. falha no 2º pedaço: "Arquivadas 200 de 450…" com Desfazer das 200, o 3º não vai, as 250 voltam marcadas (sem gesto novo); marcar com falha: só o que não foi volta');
+  const model450 = () => batchModel({ data: { INBOX: { uids: range(1, 450) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } } });
+  let m = model450();
+  m.fail.move = (p, n) => n === 2;
+  await fresh(m);
+  await loadAll(450);
+  await selAll();
+  let mark = calls.length;
+  await key('e', {}, '#list');
+  await after();
+  let s = await smoke();
+  let ts = await toastsOf();
+  const fail = ts.find((x) => /^Arquivadas 200 de 450 mensagens\. As outras ficaram na pasta: /.test(x.text));
+  check('2º pedaço falha: 2 move (o 3º não vai); "Arquivadas 200 de 450 mensagens. As outras ficaram na pasta: O servidor…" (erro, com Desfazer)', callsOf('move', mark).length === 2 && !!fail && fail.error && fail.undo && /O servidor de e-mail demorou demais/.test(fail.text), { moves: callsOf('move', mark).length, ts });
+  check('as 250 que ficaram voltam à lista e marcadas: "250 mensagens selecionadas"', s.messages.length === 250 && s.selection.mode && s.selection.count === 250 && !!s.selPanel && s.selPanel.title === '250 mensagens selecionadas', { rows: s.messages.length, sel: s.selection.count, panel: s.selPanel && s.selPanel.title });
+  mark = calls.length;
+  await clickUndo(fail ? fail.text : '');
+  await after();
+  const undo = callsOf('move', mark);
+  check('o Desfazer do erro devolve as 200 (move do Arquivo para a Entrada com o mapa)', undo.length === 1 && undo[0].params.folder === 'Archive' && undo[0].params.uids.length === 200 && JSON.stringify(undo[0].params.to) === '{"folder":"INBOX"}' && m.data.INBOX.uids.length === 450, { undo: undo.map((c) => [c.params.folder, c.params.uids.length]) });
+  // Com um clique noutra linha durante o lote, as que ficaram voltam sem marcar
+  m = model450();
+  m.fail.move = (p, n) => n === 2;
+  m.wait.move = 400;
+  await fresh(m);
+  await loadAll(450);
+  await selAll();
+  await js(`(() => { const l = document.getElementById('list'); l.scrollTop = 0; l.dispatchEvent(new Event('scroll')); return true; })()`);
+  await sleep(100);
+  await realClick(450, ['meta']);
+  await key('e', {}, '#list');
+  await sleep(150);
+  const left = (await smoke()).messages.map((x) => x.uid);
+  await realClick(450);
+  await after();
+  s = await smoke();
+  check('449 marcadas (a 450 de fora) e E; durante o lote um clique abre a 450: as 249 que ficaram voltam à lista sem marcar', arr(left) === '[450]' && s.messages.length === 250 && !s.selection.mode && s.openUid === 450, { left, rows: s.messages.length, sel: s.selection.count, open: s.openUid });
+  // Marcar com falha no 2º pedaço: os 200 feitos ficam, os outros 250 voltam como estavam; a seleção fica
+  m = model450();
+  for (const u of range(1, 450)) m.flags[`INBOX:${u}`] = { seen: false };
+  m.fail.setFlags = (p, n) => n === 2;
+  await fresh(m);
+  await loadAll(450);
+  await selAll();
+  mark = calls.length;
+  await key('u', {}, '#list');
+  await after();
+  s = await smoke();
+  ts = await toastsOf();
+  const seenNow = s.messages.filter((x) => x.seen).map((x) => x.uid);
+  const markFail = ts.find((x) => /^Marcadas como lidas 200 de 450 mensagens\. As outras ficaram como estavam: /.test(x.text));
+  check('U com falha no 2º pedaço: 2 setFlags; as 200 do 1º (as mais novas) ficam lidas e as 250 voltam a não lidas; aviso de erro com Desfazer; a seleção fica', callsOf('setFlags', mark).length === 2 && seenNow.length === 200 && Math.min(...seenNow) === 251 && !!markFail && markFail.error && markFail.undo && s.selection.count === 450, { calls: callsOf('setFlags', mark).length, seen: seenNow.length, min: Math.min(...seenNow), ts, sel: s.selection.count });
+}
+
+// 77. Desfazer do lote
+async function scenario77() {
+  console.log('== 77. Desfazer do lote: em pedaços, as que voltam ficam marcadas, ⌘Z, stale; lidas e estrela só nas que mudaram (também as que o thread achou)');
+  let m = batchModel({ info: { platform: 'darwin', batchChunk: 10 }, data: { INBOX: { uids: range(1, 30) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } } });
+  await fresh(m);
+  await selAll();
+  let mark = calls.length;
+  await key('e', {}, '#list');
+  await after();
+  let mv = callsOf('move', mark);
+  const archived = m.data.Archive.uids.slice();
+  mark = calls.length;
+  await clickUndo('30 mensagens arquivadas');
+  await after();
+  const undo = callsOf('move', mark);
+  let s = await smoke();
+  let ts = await toastsOf();
+  check('pedaço de 10 (batchChunk do mail:info): 3 move de 10 e "30 mensagens arquivadas"', arr(mv.map((c) => c.params.uids.length)) === '[10,10,10]', mv.map((c) => c.params.uids.length));
+  check('Desfazer: 3 move do Arquivo para { folder: INBOX } com as UIDs do mapa e a uidValidity; "30 mensagens de volta a “Entrada”"; as 30 voltam marcadas (UIDs novas 31–60)', arr(undo.map((c) => c.params.uids.length)) === '[10,10,10]' && undo.every((c) => c.params.folder === 'Archive' && c.params.uidValidity === '1' && JSON.stringify(c.params.to) === '{"folder":"INBOX"}') && arr(sortNum(undo.flatMap((c) => c.params.uids))) === arr(archived) && ts.some((x) => x.text === '30 mensagens de volta a “Entrada”') && s.messages.length === 30 && s.selection.count === 30 && Math.min(...s.selection.uids) === 31, { undo: undo.map((c) => c.params.uids.length), sel: s.selection.count, min: Math.min(...s.selection.uids), ts });
+  // ⌘Z desfaz o lote; stale
+  await key('e', {}, '#list');
+  await after();
+  mark = calls.length;
+  await key('z', { metaKey: true }, 'body');
+  await after();
+  check('⌘Z desfaz o lote (3 move de volta)', callsOf('move', mark).length === 3 && m.data.INBOX.uids.length === 30, callsOf('move', mark).length);
+  await selAll();
+  await key('e', {}, '#list');
+  await after();
+  m.data.Archive.v = '2';
+  mark = calls.length;
+  await clickUndo('30 mensagens arquivadas');
+  await after();
+  ts = await toastsOf();
+  s = await smoke();
+  check('stale: "Não dá mais para desfazer: a pasta mudou no servidor." e nada volta marcado', callsOf('move', mark).length === 1 && ts.some((x) => x.text === 'Não dá mais para desfazer: a pasta mudou no servidor.' && x.error) && !s.selection.mode, { ts, sel: s.selection });
+  // Lidas: o Desfazer só nas que mudaram
+  m = batchModel({ flags: { 'INBOX:3': { seen: false }, 'INBOX:5': { seen: false }, 'INBOX:7': { seen: false } } });
+  await fresh(m);
+  await selAll();
+  mark = calls.length;
+  await key('u', {}, '#list');
+  await after();
+  let sf = callsOf('setFlags', mark);
+  mark = calls.length;
+  await clickUndo('10 mensagens marcadas como lidas');
+  await after();
+  let back = callsOf('setFlags', mark);
+  s = await smoke();
+  check('U: setFlags add \\Seen nas 10; Desfazer: remove \\Seen só nas 3, 5 e 7 (as que mudaram), não lidas de novo', sf.length === 1 && sf[0].params.uids.length === 10 && back.length === 1 && arr(sortNum(back[0].params.uids)) === '[3,5,7]' && arr(back[0].params.remove) === '["\\\\Seen"]' && arr(sortNum(s.messages.filter((x) => !x.seen).map((x) => x.uid))) === '[3,5,7]', { sf: sf.map((c) => c.params.uids.length), back: back.map((c) => c.params) });
+  // Estrela: o Desfazer tira de quem ganhou
+  m.flags['INBOX:9'] = { flagged: true };
+  await fresh(m);
+  await selAll();
+  mark = calls.length;
+  await key('s', {}, '#list');
+  await after();
+  sf = callsOf('setFlags', mark);
+  mark = calls.length;
+  await clickUndo('Estrela em 10 mensagens');
+  await after();
+  back = callsOf('setFlags', mark);
+  check('S com a 9 já com estrela: estrela nas outras 9; Desfazer tira só delas', sf.length === 1 && sf[0].params.uids.length === 9 && !sf[0].params.uids.includes(9) && back.length === 1 && back[0].params.uids.length === 9 && !back[0].params.uids.includes(9) && arr(back[0].params.remove) === '["\\\\Flagged"]', { sf: sf.map((c) => c.params), back: back.map((c) => c.params) });
+  // Conversa: o estado de antes das que o thread achou (a 5, não carregada e não lida) entra no Desfazer
+  m = batchModel({ conversations: true, data: { INBOX: { uids: range(1, 60) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } }, flags: { 'INBOX:58': { seen: false }, 'INBOX:5': { seen: false } } });
+  threadOn(m, 'INBOX', [60, 58, 5], 'ta');
+  await fresh(m);
+  await realClick(60, ['meta']);
+  mark = calls.length;
+  await key('u', {}, '#list');
+  await after();
+  sf = callsOf('setFlags', mark);
+  mark = calls.length;
+  await clickUndo('1 conversa marcada como lida');
+  await after();
+  back = callsOf('setFlags', mark);
+  check('conversa (60, 58 e a 5 que a lista não tem): U marca as 3 como lidas; Desfazer volta só a 58 e a 5 (a 5 pelo resumo do thread)', sf.length === 1 && arr(sortNum(sf[0].params.uids)) === '[5,58,60]' && back.length === 1 && arr(sortNum(back[0].params.uids)) === '[5,58]', { sf: sf.map((c) => c.params), back: back.map((c) => c.params) });
+  // O pedaço do mail:info só vale inteiro de 1 a 500 (o main só o manda no smoke); fora disso, 200
+  const odd = [];
+  for (const bad of ['10', 0, 501, 2.5]) {
+    const mb = batchModel({ info: { platform: 'darwin', batchChunk: bad }, data: { INBOX: { uids: range(1, 30) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } } });
+    await fresh(mb);
+    await selAll();
+    const k0 = calls.length;
+    await key('e', {}, '#list');
+    await after();
+    odd.push(callsOf('move', k0).map((c) => c.params.uids.length));
+  }
+  check("batchChunk '10', 0, 501 e 2,5 no mail:info são ignorados: um move de 30", arr(odd) === '[[30],[30],[30],[30]]', odd);
+}
+
+// 78. Recarga com a seleção e um lote
+async function scenario78() {
+  console.log('== 78. recarga: a seleção fica pelas UIDs (u:15 → u:17 continua marcada), a recarga espera o lote, UIDVALIDITY nova limpa, carregar mais não marca');
+  const m = batchModel({ conversations: true, data: { INBOX: { uids: range(1, 15) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: range(1, 120) } } });
+  threadOn(m, 'INBOX', [11, 13, 15], 'ta');
+  m.wait.setFlags = 900;
+  await fresh(m);
+  await realClick(15, ['meta']);
+  await realClick(14, ['meta']);
+  let mark = calls.length;
+  await key('u', {}, '#list');
+  await sleep(200);
+  // Chega a 17, da conversa, no meio do lote
+  m.data.INBOX.uids.push(17);
+  m.data.INBOX.next = 18;
+  threadOn(m, 'INBOX', [17], 'ta');
+  send('changed', { folder: 'INBOX' });
+  await sleep(450);
+  const inboxLists = () => callsOf('list', mark).filter((c) => c.params.folder === 'INBOX').length;
+  const during = inboxLists();
+  const busy = (await smoke()).batching.slice();
+  await after();
+  let s = await smoke();
+  const later = inboxLists();
+  check('"changed" durante o lote (setFlags lento): nenhum list da Entrada enquanto ele roda; um depois', during === 0 && arr(busy) === '["INBOX"]' && later === 1 && !s.batching.length, { during, busy, later });
+  check('a conversa marcada ganhou a 17: a linha vira u:17 e continua marcada (com a 17 junto), a 14 também', s.selection.mode && arr(s.selection.rows) === '["u:17","u:14"]' && s.selection.uids.includes(17) && s.selection.count === 2, s.selection);
+  // UIDVALIDITY nova limpa
+  m.data.INBOX.v = '2';
+  await changed('INBOX');
+  s = await smoke();
+  check('UIDVALIDITY nova: a seleção some', !s.selection.mode, s.selection);
+  // Carregar mais não marca as novas; ⌘A de novo marca
+  await openFolder('Big');
+  await selAll();
+  const first = (await smoke()).selection.count;
+  await scrollEnd();
+  await after();
+  s = await smoke();
+  const more = { rows: s.messages.length, count: s.selection.count };
+  await selAll();
+  s = await smoke();
+  check('Big: ⌘A marca 50; carregar mais traz 50 sem marcar; ⌘A de novo marca 100', first === 50 && more.rows === 100 && more.count === 50 && s.selection.count === 100, { first, more, again: s.selection.count });
+}
+
+// 81. Apagar de vez em lote (Lixeira)
+async function scenario81() {
+  console.log('== 81. apagar de vez em lote: resolve antes, confirma com a contagem real (Cancelar não manda nada), pedaços sem Desfazer, Esvaziar recusa durante, falha no meio');
+  let m = batchModel({ info: { platform: 'darwin', batchChunk: 4 }, data: { INBOX: { uids: [] }, Archive: { uids: [] }, Trash: { uids: range(1, 10) }, Spam: { uids: [] }, Big: { uids: [] } } });
+  m.wait.deleteForever = 400;
+  await fresh(m);
+  await openFolder('Trash');
+  await selAll();
+  let mark = calls.length;
+  await key('Delete', {}, '#list');
+  await sleep(200);
+  let s = await smoke();
+  const ask = { modal: s.modal, title: await js(`(document.getElementById('modal-title') || {}).textContent || ''`), text: await js(`(document.querySelector('.modal .modal-text') || {}).textContent || ''`), focus: await js('document.activeElement && document.activeElement.id'), ok: await js(`(document.getElementById('confirm-ok') || {}).textContent || ''`) };
+  await click('#confirm-cancel');
+  await after();
+  s = await smoke();
+  check('Lixeira, ⌘A + Delete: "Apagar de vez?" com "As 10 mensagens serão apagadas do servidor para sempre. Não dá para desfazer.", começando no Cancelar; Cancelar não manda nada e a seleção fica', ask.modal === 'confirm' && ask.title === 'Apagar de vez?' && ask.text === 'As 10 mensagens serão apagadas do servidor para sempre. Não dá para desfazer.' && ask.focus === 'confirm-cancel' && ask.ok === 'Apagar de vez' && callsOf('deleteForever', mark).length === 0 && s.selection.count === 10, { ask, sel: s.selection.count });
+  mark = calls.length;
+  await key('Delete', {}, '#list');
+  await sleep(200);
+  await click('#confirm-ok');
+  await sleep(250);
+  const wait = await js(`emptyFolderFlow('Trash'); true`);
+  await sleep(100);
+  const during = (await smoke()).toasts.slice();
+  await after();
+  const del = callsOf('deleteForever', mark);
+  const ts = await toastsOf();
+  s = await smoke();
+  check('OK: 3 deleteForever (4, 4 e 2) e "10 mensagens apagadas de vez", sem Desfazer; a lista esvazia', arr(del.map((c) => c.params.uids.length)) === '[4,4,2]' && del.every((c) => c.params.folder === 'Trash') && ts.some((x) => x.text === '10 mensagens apagadas de vez' && !x.undo) && !(s.undo) && s.messages.length === 0, { del: del.map((c) => c.params.uids.length), ts, undo: s.undo });
+  check('Esvaziar a Lixeira durante o lote: "Espere a ação nas selecionadas terminar." e nenhum emptyFolder', wait && during.includes('Espere a ação nas selecionadas terminar.') && callsOf('emptyFolder', mark).length === 0, { during });
+  // Com conversas: resolve antes de perguntar, e a frase com as conversas e as mensagens
+  m = batchModel({ conversations: true, data: { INBOX: { uids: [] }, Archive: { uids: [] }, Trash: { uids: range(1, 60) }, Spam: { uids: [] }, Big: { uids: [] } } });
+  threadOn(m, 'Trash', [60, 58, 5], 'ta');
+  threadOn(m, 'Trash', [59, 57, 3], 'tb');
+  await fresh(m);
+  await openFolder('Trash');
+  await realClick(60, ['meta']);
+  await realClick(59, ['meta']);
+  await realClick(56, ['meta']);
+  mark = calls.length;
+  await key('Delete', {}, '#list');
+  await waitUntil(async () => (await smoke()).modal === 'confirm', 4000);
+  const threads = callsOf('thread', mark).length;
+  const text = await js(`(document.querySelector('.modal .modal-text') || {}).textContent || ''`);
+  await click('#confirm-ok');
+  await after();
+  const del2 = callsOf('deleteForever', mark);
+  check('3 conversas: os 2 thread antes da pergunta; "Das 3 conversas selecionadas, as 7 mensagens nesta pasta serão apagadas do servidor para sempre. Não dá para desfazer."; o deleteForever leva as 7', threads === 2 && text === 'Das 3 conversas selecionadas, as 7 mensagens nesta pasta serão apagadas do servidor para sempre. Não dá para desfazer.' && del2.length === 1 && arr(sortNum(del2[0].params.uids)) === '[3,5,56,57,58,59,60]', { threads, text, del: del2.map((c) => c.params) });
+  // Falha no 2º pedaço: as 6 voltam marcadas
+  m = batchModel({ info: { platform: 'darwin', batchChunk: 4 }, data: { INBOX: { uids: [] }, Archive: { uids: [] }, Trash: { uids: range(1, 10) }, Spam: { uids: [] }, Big: { uids: [] } } });
+  m.fail.deleteForever = (p, n) => n === 2;
+  await fresh(m);
+  await openFolder('Trash');
+  await selAll();
+  await key('Delete', {}, '#list');
+  await sleep(200);
+  await click('#confirm-ok');
+  await after();
+  s = await smoke();
+  const t2 = await toastsOf();
+  check('falha no 2º pedaço: "Apagadas de vez 4 de 10 mensagens. As outras ficaram na pasta: …" (sem Desfazer) e as 6 voltam marcadas', t2.some((x) => /^Apagadas de vez 4 de 10 mensagens\. As outras ficaram na pasta: O servidor/.test(x.text) && x.error && !x.undo) && s.messages.length === 6 && s.selection.count === 6, { t2, rows: s.messages.length, sel: s.selection.count });
+}
+
+
+// 83. Desempenho da seleção com 5000 carregadas
+async function scenario83() {
+  console.log('== 83. desempenho: 5000 carregadas → alternar, faixa de 5000, ⌘A, Esc e markSelection abaixo de 50 ms (estilo e layout contados)');
+  const m = batchModel({ pageSize: 5000, data: { INBOX: { uids: range(1, 5000) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } } });
+  await fresh(m);
+  const rows = await rowCount();
+  await js(`(() => { const l = document.getElementById('list'); l.scrollTop = 0; document.querySelector('#list .msg[data-uid="5000"] .msg-main').click(); return true; })()`);
+  await after();
+  // As de cima desenhadas e as de baixo puladas (content-visibility): sem isso a medida não diria nada
+  const drawn = await js(`(() => { const a = document.querySelector('#list .msg[data-uid="4999"] .msg-main'); const z = document.querySelector('#list .msg[data-uid="1"] .msg-main'); return { top: !!a && a.checkVisibility({ contentVisibilityAuto: true }), bottom: !!z && z.checkVisibility({ contentVisibilityAuto: true }) }; })()`);
+  // O tempo do gesto: o evento e o estilo/layout forçado logo depois (a régua do perf da 1.6.0)
+  const timed = (code) => js(`(() => { void document.body.offsetHeight; const t0 = performance.now(); ${code}; void document.body.offsetHeight; return performance.now() - t0; })()`);
+  const clickRow = (uid, opts) => timed(`document.querySelector('#list .msg[data-uid="${uid}"] .msg-main').dispatchEvent(new MouseEvent('click', Object.assign({ bubbles: true, cancelable: true, view: window }, ${JSON.stringify(opts)})))`);
+  const keyOn = (k, opts = {}) => timed(`document.getElementById('list').dispatchEvent(new KeyboardEvent('keydown', Object.assign({ key: ${JSON.stringify(k)}, bubbles: true, cancelable: true }, ${JSON.stringify(opts)})))`);
+  const med = (a) => a.slice().sort((x, y) => x - y)[Math.floor(a.length / 2)];
+  const toggles = [];
+  for (let u = 4999; u > 4987; u--) {
+    toggles.push(await clickRow(u, { metaKey: true }));
+    await sleep(40);
+  }
+  const ranges = [];
+  for (let i = 0; i < 4; i++) {
+    ranges.push(await clickRow(i % 2 ? 4990 : 1, { shiftKey: true }));
+    await sleep(60);
+  }
+  await clickRow(1, { shiftKey: true });
+  const full = (await smoke()).selection.uids.length;
+  // markSelection sozinho, com o conjunto trocado por fora entre as 5000 e as 10 mais novas (o modo continua)
+  const marks = [];
+  for (let i = 0; i < 4; i++) {
+    await js(`(() => { const s = state.list.sel; const all = state.list.messages.map((x) => x.uid); s.uids.clear(); for (const u of ${i % 2 ? 'all' : 'all.slice(0, 10)'}) s.uids.add(u); return s.uids.size; })()`);
+    marks.push(await timed('markSelection()'));
+    await sleep(40);
+  }
+  const alls = [];
+  const escs = [];
+  for (let i = 0; i < 3; i++) {
+    escs.push(await keyOn('Escape'));
+    await sleep(60);
+    alls.push(await keyOn('a', { metaKey: true }));
+    await sleep(60);
+  }
+  const fmt = (a) => `mediana ${med(a).toFixed(1)} máx ${Math.max(...a).toFixed(1)}`;
+  console.log(`   alternar ${fmt(toggles)} · faixa ${fmt(ranges)} · markSelection ${fmt(marks)} · ⌘A ${fmt(alls)} · Esc ${fmt(escs)}`);
+  check('5000 linhas; as de cima desenhadas e a última pulada (content-visibility); a faixa até a última marca as 5000', rows === 5000 && drawn.top && !drawn.bottom && full === 5000, { rows, drawn, full });
+  check('alternar (⌘-clique, o 1º entra no modo) abaixo de 50 ms', med(toggles) < 50 && Math.max(...toggles) < 50, toggles.map((x) => Math.round(x)));
+  check('faixa de 5000 (Shift-clique até a última e de volta) abaixo de 50 ms', med(ranges) < 50 && Math.max(...ranges) < 50, ranges.map((x) => Math.round(x)));
+  check('markSelection (5000 ↔ 10 marcadas) abaixo de 50 ms', Math.max(...marks) < 50, marks.map((x) => Math.round(x)));
+  check('⌘A e Esc com 5000 abaixo de 50 ms', med(alls) < 50 && med(escs) < 50, { alls: alls.map((x) => Math.round(x)), escs: escs.map((x) => Math.round(x)) });
+}
+
+// ---------- 79, 80, 82. seleção: arrastar, menus, coluna única e Agendados (1.7, E8c) ----------
+const DRAG_T = 'application/x-palette-mail';
+/** dragstart sintético na linha (DataTransfer novo, guardado em window.__dt): tipos, o que vai nele e a pílula. */
+const dragFrom = (uid) => js(`(() => {
+  const row = document.querySelector('#list .msg[data-uid="${uid}"]');
+  if (!row) return null;
+  const dt = new DataTransfer();
+  window.__dt = dt;
+  const start = new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt });
+  row.dispatchEvent(start);
+  let payload = null;
+  try { payload = JSON.parse(dt.getData(${JSON.stringify(DRAG_T)})); } catch { payload = null; }
+  const pill = document.querySelector('.drag-pill');
+  return { prevented: start.defaultPrevented, types: Array.from(dt.types), payload, pill: pill ? { text: pill.textContent, hidden: pill.getAttribute('aria-hidden') } : null };
+})()`);
+/** dragover + drop numa pasta do painel com o DataTransfer do dragstart (ou um forjado: payload), e o dragend. */
+const dropOn = (path, { payload = null, end = true } = {}) => js(`(() => {
+  let dt = window.__dt;
+  if (${JSON.stringify(payload)} !== null) { dt = new DataTransfer(); dt.setData(${JSON.stringify(DRAG_T)}, JSON.stringify(${JSON.stringify(payload)})); }
+  const target = document.querySelector('#folders .folder[data-path="${path}"]');
+  const over = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt });
+  target.dispatchEvent(over);
+  const lit = target.classList.contains('drop-target');
+  target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  if (${end}) document.getElementById('list').dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+  return { lit, effect: dt.dropEffect };
+})()`);
+const dragEnd = () => js(`(() => { document.getElementById('list').dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: window.__dt })); return true; })()`);
+const pillsLeft = () => js(`document.querySelectorAll('.drag-pill').length`);
+
+async function scenario79() {
+  console.log('== 79. arrastar a seleção: o dataTransfer leva só { token, kind }, a pílula "3 mensagens"/"2 conversas" sai sozinha, o drop move todas em lote; linha fora da seleção vai sozinha; marca velha, kind forjado e coluna única não movem');
+  const m = batchModel();
+  await fresh(m);
+  await realClick(10, ['meta']);
+  await realClick(9, ['meta']);
+  await realClick(8, ['meta']);
+  let mark = calls.length;
+  const d1 = await dragFrom(9);
+  await sleep(80);
+  const left = await pillsLeft();
+  const keys = d1 && d1.payload ? Object.keys(d1.payload).sort().join(',') : null;
+  check('linha marcada: o dataTransfer leva só o tipo próprio com { kind: "selection", token } (sem pasta nem UIDs) e a pílula "3 mensagens" (aria-hidden) sai no tique seguinte', !!d1 && !d1.prevented && JSON.stringify(d1.types) === `["${DRAG_T}"]` && keys === 'kind,token' && d1.payload.kind === 'selection' && /^[0-9a-f]{32}$/.test(d1.payload.token) && !!d1.pill && d1.pill.text === '3 mensagens' && d1.pill.hidden === 'true' && left === 0, { d1, left });
+  const token = d1 && d1.payload && d1.payload.token;
+  const drop1 = await dropOn('Big');
+  await after();
+  let mv = callsOf('move', mark);
+  let s = await smoke();
+  check('solta na pasta Big: um move { INBOX, [8,9,10], { folder: Big } } (o lote), "3 mensagens movidas para “Big”" com Desfazer; a seleção acaba e nada abre', drop1.lit && mv.length === 1 && mv[0].params.folder === 'INBOX' && JSON.stringify(mv[0].params.to) === '{"folder":"Big"}' && arr(sortNum(mv[0].params.uids)) === '[8,9,10]' && (await toastsOf()).some((x) => x.text === '3 mensagens movidas para “Big”' && x.undo) && !s.selection.mode && !opensSince(mark).length, { drop1, mv: mv.map((c) => c.params), toasts: await toastsOf(), sel: s.selection });
+  // A marca do arrasto que acabou não vale mais (mesmo com o kind certo)
+  mark = calls.length;
+  await realClick(7, ['meta']);
+  await realClick(6, ['meta']);
+  await dropOn('Big', { payload: { token, kind: 'selection' } });
+  await after();
+  check('a marca de um arrasto que já acabou não move nada (a seleção 6 e 7 fica)', callsOf('move', mark).length === 0 && arr((await smoke()).selection.uids) === '[6,7]', { moves: callsOf('move', mark).map((c) => c.params), sel: (await smoke()).selection });
+  // Linha fora da seleção, no modo: vai só ela (o caminho da 1.6.0) e a seleção fica
+  mark = calls.length;
+  const d2 = await dragFrom(3);
+  const plain = d2 && d2.payload;
+  await dropOn('Big');
+  await after();
+  mv = callsOf('move', mark);
+  s = await smoke();
+  check('no modo, a linha 3 (fora da seleção) vai sozinha com o dataTransfer da 1.6.0 ({ folder, uids, token }), sem pílula; a seleção 6 e 7 fica', !!plain && plain.folder === 'INBOX' && JSON.stringify(plain.uids) === '[3]' && !plain.kind && !d2.pill && mv.length === 1 && JSON.stringify(mv[0].params.uids) === '[3]' && JSON.stringify(mv[0].params.to) === '{"folder":"Big"}' && arr(s.selection.uids) === '[6,7]', { plain, mv: mv.map((c) => c.params), sel: s.selection });
+  // kind forjado: arrasto de uma linha fora da seleção (sem instantâneo) com o kind trocado
+  mark = calls.length;
+  const d3 = await dragFrom(2);
+  await dropOn('Big', { payload: { token: d3.payload.token, kind: 'selection' } });
+  await after();
+  check('kind "selection" forjado num arrasto de linha fora da seleção (sem instantâneo): nada se move', callsOf('move', mark).length === 0 && arr((await smoke()).selection.uids) === '[6,7]', callsOf('move', mark).map((c) => c.params));
+  // Token de outro arrasto: começa da marcada, solta com outra marca
+  mark = calls.length;
+  await dragFrom(7);
+  await dropOn('Big', { payload: { token: 'f'.repeat(32), kind: 'selection' } });
+  await after();
+  check('token que não é o do arrasto em curso: nada se move (e o arrasto em curso perde a marca)', callsOf('move', mark).length === 0, callsOf('move', mark).map((c) => c.params));
+  // UIDs no dataTransfer não contam: o lote é o instantâneo do dragstart
+  mark = calls.length;
+  const d4 = await dragFrom(6);
+  await dropOn('Big', { payload: { token: d4.payload.token, kind: 'selection', folder: 'INBOX', uids: [1, 2, 3, 4, 5] } });
+  await after();
+  mv = callsOf('move', mark);
+  check('UIDs postas no dataTransfer são ignoradas: o move leva só as do instantâneo (6 e 7)', mv.length === 1 && arr(sortNum(mv[0].params.uids)) === '[6,7]', mv.map((c) => c.params));
+  // Coluna única: sem arrastar (as pastas são uma gaveta)
+  await realClick(5, ['meta']);
+  const [w, h] = win.getSize();
+  win.setSize(640, 700);
+  await sleep(400);
+  const single = await dragFrom(5);
+  win.setSize(w, h);
+  await sleep(400);
+  await dragEnd();
+  check('coluna única: o dragstart da linha marcada é cancelado e nada vai no dataTransfer', !!single && single.prevented && single.types.length === 0, single);
+  await key('Escape', {}, '#list');
+
+  // Conversas: a pílula conta linhas ("2 conversas") e o drop resolve as conversas e move tudo
+  const mc = batchModel({ conversations: true });
+  threadOn(mc, 'INBOX', [10, 8, 2], 'ta');
+  await fresh(mc);
+  await realClick(10, ['meta']);
+  await realClick(9, ['meta']);
+  mark = calls.length;
+  const dc = await dragFrom(9);
+  await dropOn('Big');
+  await after();
+  mv = callsOf('move', mark);
+  const th = callsOf('thread', mark);
+  check('com Agrupar: conversa (10, 8, 2) + a 9 → pílula "2 conversas", um thread só da conversa e um move de [2,8,9,10] para Big', !!dc && !!dc.pill && dc.pill.text === '2 conversas' && th.length === 1 && mv.length === 1 && arr(sortNum(mv[0].params.uids)) === '[2,8,9,10]' && JSON.stringify(mv[0].params.to) === '{"folder":"Big"}', { pill: dc && dc.pill, th: th.map((c) => c.params), mv: mv.map((c) => c.params) });
+}
+
+/** O menu aberto: rótulo e itens com título (o menuItems não traz o título). */
+const menuNow = () => js(`(() => { const s = window.__mailSmoke.state(); return { label: s.menu && s.menu.label, items: Array.from(document.querySelectorAll('.popmenu-item'), (n) => ({ label: n.querySelector('.lbl').textContent, role: n.getAttribute('role'), checked: n.getAttribute('aria-checked'), disabled: n.getAttribute('aria-disabled') === 'true', title: n.getAttribute('title') })) }; })()`);
+/** Botão direito sintético no meio da linha. */
+const rowMenuAt = (uid) => js(`(() => { const r = document.querySelector('#list .msg[data-uid="${uid}"]'); if (!r) return false; const q = r.getBoundingClientRect(); r.querySelector('.msg-main').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: q.left + 40, clientY: q.top + 10 })); return true; })()`);
+const menuTargets = () => js(`Array.from(document.querySelectorAll('#list .msg.menu-target'), (r) => Number(r.dataset.uid))`);
+const MENU_TAGS = [{ id: 't1', keyword: 'palette_trabalho', name: 'Trabalho', tone: 1 }, { id: 't2', keyword: 'palette_casa', name: 'Casa', tone: 3 }];
+
+async function scenario80() {
+  console.log('== 80. menus da seleção: "Selecionar" no fim do menu da linha (com a escolhida), botão direito fora da seleção age só na linha (.menu-target, o cursor fica), "Ações das selecionadas" com etiqueta mista, Shift+F10, coluna única com as ações no cabeçalho e "Mais ações"');
+  const m = batchModel({ tags: MENU_TAGS, flags: { 'INBOX:6': { seen: false } }, fields: { 'INBOX:8': { keywords: ['palette_trabalho'] }, 'INBOX:6': { keywords: ['palette_trabalho', 'palette_casa'] }, 'INBOX:2': { keywords: ['palette_casa'] } } });
+  await fresh(m);
+  // Fora do modo: o menu da 1.6.0 igual no começo e "Selecionar" por último (título ⌘+clique)
+  await rowMenuAt(9);
+  await sleep(150);
+  let mn = await menuNow();
+  const last = mn.items[mn.items.length - 1] || {};
+  check('fora do modo: "Ações da mensagem", 1º item "Marcar como não lida" (como na 1.6.0) e "Selecionar" por último, com o título "⌘+clique"', mn.label === 'Ações da mensagem' && mn.items[0].label === 'Marcar como não lida' && last.label === 'Selecionar' && last.title === '⌘+clique' && mn.items.filter((i) => i.label === 'Selecionar').length === 1, mn);
+  await key('Escape', {}, '.popmenu');
+  // "Selecionar" pelo menu com a 8 aberta: entra com a 8 e a 4, sem abrir a 4
+  await realClick(8);
+  await settle(300);
+  let mark = calls.length;
+  await rowMenuAt(4);
+  await sleep(150);
+  await menuPick('Selecionar');
+  await sleep(150);
+  let s = await smoke();
+  check('"Selecionar" pelo menu (com a 8 aberta) entra no modo com a 8 e a 4, sem abrir a 4; a 8 fecha', s.selection.mode && arr(s.selection.uids) === '[4,8]' && s.openUid === null && !opensSince(mark).length, { sel: s.selection, open: s.openUid });
+  // No modo, botão direito numa linha de fora: age só nela, o cursor e a seleção ficam, o contorno some ao fechar
+  const cursor = s.selection.cursor;
+  await rowMenuAt(3);
+  await sleep(150);
+  mn = await menuNow();
+  const lit = await menuTargets();
+  s = await smoke();
+  const during = { cursor: s.selection.cursor, uids: s.selection.uids };
+  await key('Escape', {}, '.popmenu');
+  const litAfter = await menuTargets();
+  check('no modo, botão direito na 3 (fora da seleção): "Ações da mensagem" com "Selecionar", a 3 com o contorno .menu-target, o cursor (4) e a seleção não mudam; Esc tira o contorno', mn.label === 'Ações da mensagem' && (mn.items[mn.items.length - 1] || {}).label === 'Selecionar' && arr(lit) === '[3]' && during.cursor === cursor && arr(during.uids) === '[4,8]' && litAfter.length === 0, { mn, lit, during, cursor, litAfter });
+  mark = calls.length;
+  await rowMenuAt(3);
+  await sleep(150);
+  await menuPick('Marcar com estrela');
+  await after();
+  let fl = callsOf('setFlags', mark);
+  s = await smoke();
+  check('"Marcar com estrela" desse menu vale só para a 3 (setFlags [3]); a seleção 4 e 8 e o cursor ficam; o contorno sai', fl.length === 1 && JSON.stringify(fl[0].params.uids) === '[3]' && arr(s.selection.uids) === '[4,8]' && s.selection.cursor === cursor && (await menuTargets()).length === 0, { fl: fl.map((c) => c.params), sel: s.selection });
+  // "Selecionar" no modo, numa linha de fora: soma
+  await rowMenuAt(6);
+  await sleep(150);
+  await menuPick('Selecionar');
+  await sleep(150);
+  s = await smoke();
+  check('"Selecionar" no modo, na 6: soma às marcadas (4, 6, 8), sem abrir', arr(s.selection.uids) === '[4,6,8]' && s.openUid === null, s.selection);
+  // Botão direito numa marcada: o menu das selecionadas, com a etiqueta mista
+  await rowMenuAt(8);
+  await sleep(150);
+  mn = await menuNow();
+  const labels = mn.items.map((i) => i.label);
+  const work = mn.items.find((i) => i.label === 'Trabalho') || {};
+  const home = mn.items.find((i) => i.label === 'Casa') || {};
+  check('botão direito na 8 (marcada): "Ações das selecionadas" — lidas, não lidas, estrela, as etiquetas, Gerenciar, Arquivar, Mover, Spam, Apagar, Tirar da seleção, Limpar seleção', mn.label === 'Ações das selecionadas' && labels.join('|') === 'Marcar como lidas|Marcar como não lidas|Marcar com estrela|Trabalho|Casa|Gerenciar etiquetas…|Arquivar|Mover para…|Spam|Apagar|Tirar da seleção|Limpar seleção', labels);
+  check('etiquetas das selecionadas: Trabalho (na 8 e na 6) e Casa (só na 6) vêm mistas (aria-checked="mixed", menuitemcheckbox)', work.checked === 'mixed' && home.checked === 'mixed' && work.role === 'menuitemcheckbox', { work, home });
+  const dash = await js(`(() => { const b = Array.from(document.querySelectorAll('.popmenu-item')).find((n) => n.querySelector('.lbl').textContent === 'Trabalho'); const c = b && b.querySelector('.popmenu-check'); if (!c) return null; const svg = c.querySelector('svg'); return { visible: getComputedStyle(c).visibility, svg: svg ? getComputedStyle(svg).display : null, dash: getComputedStyle(c, '::after').content }; })()`);
+  check('a mista mostra um traço no lugar do ✓', !!dash && dash.visible === 'visible' && dash.svg === 'none' && dash.dash !== 'none', dash);
+  mark = calls.length;
+  await menuPick('Trabalho');
+  await after();
+  const put = callsOf('setTags', mark);
+  mn = await menuNow();
+  const workNow = (mn.items.find((i) => i.label === 'Trabalho') || {}).checked;
+  mark = calls.length;
+  await menuPick('Trabalho');
+  await after();
+  const take = callsOf('setTags', mark);
+  const open = !!(await smoke()).menu;
+  check('escolher a mista põe em todas (setTags add [palette_trabalho] em 4, 6 e 8), o menu fica aberto e marcada; de novo tira de todas', put.length === 1 && arr(sortNum(put[0].params.uids)) === '[4,6,8]' && JSON.stringify(put[0].params.add) === '["palette_trabalho"]' && put[0].params.remove.length === 0 && workNow === 'true' && take.length === 1 && JSON.stringify(take[0].params.remove) === '["palette_trabalho"]' && arr(sortNum(take[0].params.uids)) === '[4,6,8]' && open, { put: put.map((c) => c.params), workNow, take: take.map((c) => c.params), open });
+  await key('Escape', {}, '.popmenu');
+  // "Tirar da seleção" no menu aberto na 6
+  await rowMenuAt(6);
+  await sleep(150);
+  await menuPick('Tirar da seleção');
+  await sleep(150);
+  s = await smoke();
+  check('"Tirar da seleção" (menu aberto na 6) deixa 4 e 8', arr(s.selection.uids) === '[4,8]', s.selection);
+  // Shift+F10: cursor na marcada = o das selecionadas; na de fora = o da linha
+  await js(`document.getElementById('list').focus(); true`);
+  await js(`(() => { state.selectedUid = 8; markSelection(); return true; })()`);
+  await key('F10', { shiftKey: true }, '#list');
+  await sleep(150);
+  const kb1 = (await menuNow()).label;
+  await key('Escape', {}, '.popmenu');
+  await key('j', {}, '#list');
+  await sleep(100);
+  const cur = (await smoke()).selection.cursor;
+  await key('F10', { shiftKey: true }, '#list');
+  await sleep(150);
+  const kb2 = await menuNow();
+  const lit2 = await menuTargets();
+  await key('Escape', {}, '.popmenu');
+  check('Shift+F10 com o cursor na 8 (marcada) abre "Ações das selecionadas"; j (só anda: 7) e Shift+F10 abre "Ações da mensagem" da 7, com o contorno', kb1 === 'Ações das selecionadas' && cur === 7 && kb2.label === 'Ações da mensagem' && arr(lit2) === '[7]', { kb1, cur, kb2: kb2.label, lit2 });
+  // Arquivar pelo menu das selecionadas: o lote, o foco volta à lista
+  mark = calls.length;
+  await rowMenuAt(4);
+  await sleep(150);
+  await menuPick('Arquivar');
+  await after();
+  const mv = callsOf('move', mark);
+  const focus = await js(`document.activeElement && document.activeElement.id`);
+  check('"Arquivar" do menu das selecionadas: um move de [4,8] para archive, "2 mensagens arquivadas" com Desfazer e o foco na lista', mv.length === 1 && arr(sortNum(mv[0].params.uids)) === '[4,8]' && mv[0].params.to === 'archive' && (await toastsOf()).some((x) => x.text === '2 mensagens arquivadas' && x.undo) && focus === 'list', { mv: mv.map((c) => c.params), focus, toasts: await toastsOf() });
+  // Win/Linux: o título é Ctrl+clique
+  await fresh(batchModel({ info: { platform: 'linux' } }));
+  await rowMenuAt(9);
+  await sleep(150);
+  mn = await menuNow();
+  await key('Escape', {}, '.popmenu');
+  check('Win/Linux: "Selecionar" com o título "Ctrl+clique"', (mn.items[mn.items.length - 1] || {}).label === 'Selecionar' && (mn.items[mn.items.length - 1] || {}).title === 'Ctrl+clique', mn.items.slice(-1));
+
+  // Coluna única (≤ 720 px): as ações no cabeçalho da lista, com "Mais ações"
+  const mc = batchModel({ tags: MENU_TAGS, data: { INBOX: { uids: range(1, 10) }, Archive: { uids: range(1, 3) }, Trash: { uids: range(1, 3) }, Spam: { uids: [] }, Big: { uids: [] } } });
+  await fresh(mc);
+  const [w, h] = win.getSize();
+  win.setSize(640, 700);
+  await sleep(400);
+  await realClick(9, ['meta']);
+  await realClick(8, ['meta']);
+  s = await smoke();
+  const headTools = s.listTools;
+  const reading = await js(`document.body.classList.contains('reading')`);
+  mark = calls.length;
+  await click('#list-head [data-action="sel-more"]');
+  await sleep(150);
+  mn = await menuNow();
+  await menuPick('Marcar com estrela');
+  await after();
+  fl = callsOf('setFlags', mark);
+  check('coluna única: o cabeçalho tem a caixa, Arquivar, Apagar, Mover para…, Mais ações e o ×; sem body.reading', headTools.join('|') === 'Selecionar todas as carregadas|Arquivar|Apagar|Mover para…|Mais ações|Limpar seleção' && !reading, { headTools, reading });
+  check('"Mais ações": lidas, não lidas, estrela, Etiquetas…, Spam; "Marcar com estrela" põe a estrela nas duas', mn.label === 'Mais ações' && mn.items.map((i) => i.label).join('|') === 'Marcar como lidas|Marcar como não lidas|Marcar com estrela|Etiquetas…|Spam' && fl.length === 1 && arr(sortNum(fl[0].params.uids)) === '[8,9]' && JSON.stringify(fl[0].params.add) === '["\\\\Flagged"]', { mn, fl: fl.map((c) => c.params) });
+  await click('#list-head [data-action="sel-more"]');
+  await sleep(150);
+  await menuPick('Etiquetas…');
+  await sleep(150);
+  const tagMenu = await menuNow();
+  await key('Escape', {}, '.popmenu');
+  check('"Etiquetas…" de "Mais ações" abre o menu de etiquetas das marcadas', tagMenu.items.some((i) => i.label === 'Trabalho' && i.role === 'menuitemcheckbox') && tagMenu.items.some((i) => i.label === 'Casa'), tagMenu);
+  mark = calls.length;
+  await js(`(() => { const b = document.querySelector('#list-head [data-action="sel-archive"]'); b.focus(); b.click(); return true; })()`);
+  await after();
+  const mvs = callsOf('move', mark);
+  const focusS = await js(`document.activeElement && document.activeElement.id`);
+  s = await smoke();
+  check('coluna única: Arquivar do cabeçalho arquiva as duas (um move), a seleção acaba, o cabeçalho volta ao normal e o foco fica na lista', mvs.length === 1 && arr(sortNum(mvs[0].params.uids)) === '[8,9]' && mvs[0].params.to === 'archive' && !s.selection.mode && !s.listTools.includes('Arquivar') && focusS === 'list', { mvs: mvs.map((c) => c.params), focusS, tools: s.listTools });
+  await openFolder('Archive');
+  await selAll();
+  const archTool = await js(`(() => { const b = document.querySelector('#list-head [data-action="sel-archive"]'); return b ? { disabled: b.disabled, title: b.title } : null; })()`);
+  await openFolder('Trash');
+  await selAll();
+  const trashTools = (await smoke()).listTools;
+  // Voltar à largura: as ações saem do cabeçalho (ficam no painel)
+  win.setSize(w, h);
+  await sleep(500);
+  const wide = (await smoke()).listTools;
+  check('coluna única: no Arquivo, Arquivar desligado ("Já está no arquivo"); na Lixeira, "Apagar de vez"; de volta à largura, o cabeçalho fica só com a caixa e o ×', !!archTool && archTool.disabled && archTool.title === 'Já está no arquivo' && trashTools.includes('Apagar de vez') && wide.join('|') === 'Selecionar todas as carregadas|Limpar seleção', { archTool, trashTools, wide });
+}
+
+async function scenario82() {
+  console.log('== 82. Agendados sem seleção: a seleção da pasta some ao abrir Agendados; sem caixa, aria-multiselectable="false"; Shift/⌘/Ctrl-clique abrem o agendado; x, Espaço, ⌘A e Shift+↓ não marcam; sem menu da linha nem arrastar; Delete com o agendado aberto pergunta como na 1.6.0');
+  for (const platform of ['darwin', 'linux']) {
+    const mac = platform === 'darwin';
+    const tag = mac ? 'Mac' : 'Win/Linux';
+    const store = schedFake([{ id: 'a' }, { id: 'b', sendAt: Date.now() + 7200 * 1000 }, { id: 'c', sendAt: Date.now() + 9000 * 1000 }]);
+    await fresh(schedModel(store, { info: { platform } }));
+    await modClick(9, mac);
+    await modClick(8, mac);
+    const before = (await smoke()).selection;
+    await click('#folders .sched-row .folder');
+    await settle();
+    let s = await smoke();
+    const sch = await js(`({ multi: document.getElementById('list').getAttribute('aria-multiselectable'), checks: Array.from(document.querySelectorAll('#list .msg[data-job] .msg-check')).filter((c) => getComputedStyle(c).display !== 'none').length, rows: document.querySelectorAll('#list .msg[data-job]').length, selecting: document.getElementById('list').classList.contains('selecting'), tools: window.__mailSmoke.state().listTools })`);
+    check(`${tag}: a seleção da Entrada (2) some ao abrir Agendados; a lista sem caixa, aria-multiselectable="false" e o cabeçalho sem as ferramentas da seleção`, before.mode && before.count === 2 && !(s.selection && s.selection.mode) && sch.multi === 'false' && sch.rows === 3 && sch.checks === 0 && !sch.selecting && !sch.tools.includes('Selecionar todas as carregadas'), { before, sch, sel: s.selection });
+    // Cliques com modificadores abrem o agendado
+    const opens = [];
+    for (const [id, opts] of [['b', { shiftKey: true }], ['c', mac ? { metaKey: true } : { ctrlKey: true }], ['a', { shiftKey: true, metaKey: true, ctrlKey: true }]]) {
+      await js(`(() => { const n = document.querySelector('#list .msg[data-job="${id}"] .msg-main'); if (n) n.dispatchEvent(new MouseEvent('click', Object.assign({ bubbles: true, cancelable: true }, ${JSON.stringify(opts)}))); return true; })()`);
+      await settle(300);
+      s = await smoke();
+      opens.push(s.schedOpen && s.schedOpen.id);
+    }
+    check(`${tag}: Shift-clique, ${mac ? '⌘' : 'Ctrl'}-clique e o clique com todos abrem o agendado (b, c, a), sem modo de seleção`, opens.join(',') === 'b,c,a' && !(s.selection && s.selection.mode), { opens, sel: s.selection });
+    // Teclas da seleção não agem
+    await js(`document.getElementById('list').focus(); true`);
+    const xPrev = await keyPrevented('x', {}, '#list');
+    const spPrev = await keyPrevented(' ', {}, '#list');
+    const aPrev = await keyPrevented('a', mac ? { metaKey: true } : { ctrlKey: true }, '#list');
+    await key('ArrowDown', { shiftKey: true }, '#list');
+    await settle(200);
+    s = await smoke();
+    const multi = await js(`document.getElementById('list').getAttribute('aria-multiselectable')`);
+    check(`${tag}: x, Espaço e ${mac ? '⌘A' : 'Ctrl+A'} não marcam (sem preventDefault) e Shift+↓ anda como ↓, sem modo`, !xPrev && !spPrev && !aPrev && !(s.selection && s.selection.mode) && multi === 'false', { xPrev, spPrev, aPrev, sel: s.selection, open: s.schedOpen && s.schedOpen.id });
+    // Botão direito e arrastar: nada
+    const ctx = await js(`(() => { const n = document.querySelector('#list .msg[data-job="a"] .msg-main'); const e = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 40 }); n.dispatchEvent(e); const dt = new DataTransfer(); const d = new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }); n.dispatchEvent(d); return { menu: !!window.__mailSmoke.state().menu, drag: d.defaultPrevented, types: Array.from(dt.types) }; })()`);
+    check(`${tag}: botão direito num agendado não abre menu da linha (nem "Selecionar") e o arrasto dele é cancelado`, !ctx.menu && ctx.drag && ctx.types.length === 0, ctx);
+    // Delete com o agendado aberto: a pergunta da 1.6.0 (sem move)
+    const mark = calls.length;
+    s = await smoke();
+    const openId = s.schedOpen && s.schedOpen.id;
+    await key('Delete', {}, '#list');
+    await sleep(200);
+    s = await smoke();
+    const modal = s.modal;
+    const ask = await js(`(document.querySelector('#modal-root h2') || {}).textContent || ''`);
+    await key('Escape', {}, '#modal-root .modal');
+    await settle(200);
+    check(`${tag}: Delete com o agendado aberto (${openId}) pergunta "Excluir esta mensagem agendada?" como na 1.6.0, sem move nem setFlags`, !!openId && modal === 'confirm' && ask === 'Excluir esta mensagem agendada?' && callsOf('move', mark).length === 0 && callsOf('setFlags', mark).length === 0 && store.jobs.length === 3, { openId, modal, ask, jobs: store.jobs.length });
+  }
+}
+
+// ---------- 90–92. A caixa (box), o apagar de vez com UIDVALIDITY e a contagem do esvaziar (1.7, revisão W2) ----------
+const OTHER_BOX = 'ffffffffffffffff';
+const toastNodes = () => js(`Array.from(document.querySelectorAll('#toasts .toast:not(.leaving)'), (t) => ({ text: t.querySelector('.toast-text').textContent, action: (t.querySelector('.toast-action') || {}).textContent || null, error: t.classList.contains('error'), sticky: t.classList.contains('sticky') }))`);
+const clickToastAction = (re) => js(`(() => { const t = Array.from(document.querySelectorAll('#toasts .toast:not(.leaving)')).reverse().find((n) => ${re}.test(n.querySelector('.toast-text').textContent) && n.querySelector('.toast-action')); if (!t) return false; t.querySelector('.toast-action').click(); return true; })()`);
+
+// 90. seg-2: o apagar de vez (lote e uma mensagem) leva a UIDVALIDITY e a caixa da lista; stale = nada apagado + recarga
+async function scenario90() {
+  console.log('== 90. apagar de vez com a UIDVALIDITY e a caixa da lista: o lote e uma mensagem levam as duas; stale = "Nada foi apagado." e a lista recarrega');
+  let m = batchModel({ info: { platform: 'darwin', batchChunk: 4 }, data: { INBOX: { uids: [] }, Archive: { uids: [] }, Trash: { uids: range(1, 10) }, Spam: { uids: [] }, Big: { uids: [] } } });
+  await fresh(m);
+  await openFolder('Trash');
+  let s = await smoke();
+  check('a lista da Lixeira guarda a caixa da página (a do motor)', s.box && s.box.list === TEST_BOX && s.box.info === TEST_BOX && s.box.epoch === 0, s.box);
+  await selAll();
+  let mark = calls.length;
+  await key('Delete', {}, '#list');
+  await sleep(200);
+  await click('#confirm-ok');
+  await after();
+  let del = callsOf('deleteForever', mark);
+  check('lote (⌘A + Delete na Lixeira): os 3 pedaços levam uidValidity "1" e a caixa da lista', del.length === 3 && del.every((c) => c.params.folder === 'Trash' && c.params.uidValidity === '1' && c.params.box === TEST_BOX), del.map((c) => c.params));
+  // Uma mensagem (Delete com ela aberta) na Lixeira
+  m = batchModel({ data: { INBOX: { uids: [] }, Archive: { uids: [] }, Trash: { uids: range(1, 5) }, Spam: { uids: [] }, Big: { uids: [] } } });
+  await fresh(m);
+  await openFolder('Trash');
+  await click('#list .msg[data-uid="5"]');
+  await settle(300);
+  mark = calls.length;
+  await key('Delete', {}, 'body');
+  await sleep(250);
+  await click('#confirm-ok');
+  await after();
+  del = callsOf('deleteForever', mark);
+  check('uma mensagem: deleteForever { folder: Trash, uids: [5], uidValidity: "1", box } e ela sai', del.length === 1 && JSON.stringify(del[0].params) === JSON.stringify({ folder: 'Trash', uids: [5], uidValidity: '1', box: TEST_BOX }) && JSON.stringify(m.data.Trash.uids) === '[1,2,3,4]', del.map((c) => c.params));
+  // A Lixeira foi recriada por outro programa (UIDVALIDITY 2): a tela ainda mostra a lista de antes
+  m.data.Trash.v = '2';
+  await click('#list .msg[data-uid="4"]');
+  await settle(300);
+  mark = calls.length;
+  const lists = listCalls('Trash').length;
+  await key('Delete', {}, 'body');
+  await sleep(250);
+  await click('#confirm-ok');
+  await after();
+  let ts = await toastNodes();
+  s = await smoke();
+  del = callsOf('deleteForever', mark);
+  check('UIDVALIDITY nova: o pedido leva a da lista ("1"), o motor diz stale e a tela avisa "Nada foi apagado. A pasta mudou no servidor…" (erro)', del.length === 1 && del[0].params.uidValidity === '1' && ts.some((t) => t.text === 'Nada foi apagado. A pasta mudou no servidor desde que a lista foi carregada.' && t.error), { del: del.map((c) => c.params), ts });
+  check('... nada foi apagado e a lista recarrega (a 4 volta, com a UIDVALIDITY nova)', JSON.stringify(m.data.Trash.uids) === '[1,2,3,4]' && listCalls('Trash').length > lists && s.messages.some((x) => x.uid === 4), { uids: m.data.Trash.uids, lists: listCalls('Trash').length - lists, shown: s.messages.map((x) => x.uid) });
+  // Lote com a conta em outra caixa (o motor responde stale no 1º pedaço): nada apagado, os outros pedaços não vão
+  m = batchModel({ info: { platform: 'darwin', batchChunk: 4 }, data: { INBOX: { uids: [] }, Archive: { uids: [] }, Trash: { uids: range(1, 10) }, Spam: { uids: [] }, Big: { uids: [] } } });
+  await fresh(m);
+  await openFolder('Trash');
+  m.box = OTHER_BOX;
+  await selAll();
+  mark = calls.length;
+  await key('Delete', {}, '#list');
+  await sleep(200);
+  await click('#confirm-ok');
+  await after();
+  ts = await toastNodes();
+  s = await smoke();
+  del = callsOf('deleteForever', mark);
+  check('lote com a caixa trocada: 1 pedido só, "Nada foi apagado. A conta mudou de servidor ou de usuário…", as 10 ficam e voltam à lista', del.length === 1 && del[0].params.box === TEST_BOX && ts.some((t) => t.text === 'Nada foi apagado. A conta mudou de servidor ou de usuário desde que a lista foi carregada.' && t.error) && m.data.Trash.uids.length === 10 && s.messages.length === 10, { del: del.map((c) => c.params), ts, n: s.messages.length });
+}
+
+// 91. motor-1: o evento 'account' com outra caixa tira o "Continuar" do esvaziar, para o que está em curso e tira os
+// "Desfazer" à vista (o ⌘Z fica sem nada); a mesma caixa não mexe em nada
+async function scenario91() {
+  console.log('== 91. a conta mudou de caixa (evento account): sem "Continuar" no esvaziar, o esvaziar em curso para, os "Desfazer" à vista saem');
+  const UNDO = process.platform === 'darwin' ? { metaKey: true } : { ctrlKey: true };
+  // O "Desfazer" à vista: a mesma caixa não mexe; outra caixa tira o aviso e o ⌘Z não manda nada
+  await fresh({ folders: FOLDERS, data: { INBOX: INBOX(), Big: { uids: range(1, 120) } }, openable: true });
+  await archiveRow(10);
+  send('account', { name: 'Teste', box: TEST_BOX });
+  await sleep(200);
+  let u = await undoState();
+  let s = await smoke();
+  check('evento account com a mesma caixa: o "Arquivada" com Desfazer fica e o ⌘Z ainda o acionaria', u.undo === 'Arquivada' && (s.box || {}).epoch === 0, { u, box: s.box });
+  send('account', { name: 'Teste', box: OTHER_BOX });
+  await sleep(400);
+  u = await undoState();
+  s = await smoke();
+  let mark = calls.length;
+  await key('z', UNDO, 'body');
+  await settle(300);
+  check('evento account com outra caixa: o aviso com Desfazer sai, nada para o ⌘Z e nenhum move vai ao motor', !u.toasts.some((t) => t.text === 'Arquivada') && u.undo === null && (s.box || {}).info === OTHER_BOX && (s.box || {}).epoch === 1 && callsOf('move', mark).length === 0, { u, box: s.box, moves: callsOf('move', mark).map((c) => c.params) });
+  // O esvaziar que parou: o aviso fixo perde o "Continuar"
+  let m = emptyModel();
+  m.emptyFail = (n) => {
+    if (n !== 2) return null;
+    m.data.Trash.uids = m.data.Trash.uids.slice(1000);
+    return { code: 'offline', message: 'A conexão com o servidor caiu. Tente de novo.', deleted: 1000 };
+  };
+  await fresh(m);
+  await openFolder('Trash');
+  await click('#list-head .empty-folder');
+  await settle();
+  await click('#confirm-ok');
+  s = await waitSmoke((x) => !x.emptying && x.toasts.some((t) => /^Não foi possível/.test(t)));
+  let ts = await toastNodes();
+  const failText = 'Não foi possível terminar de esvaziar a Lixeira: A conexão com o servidor caiu. Tente de novo. · 3.000 de 5.000 já saíram';
+  const before = ts.find((t) => t.text === failText);
+  send('account', { name: 'Teste', box: OTHER_BOX });
+  await sleep(300);
+  ts = await toastNodes();
+  const afterBox = ts.find((t) => t.text === failText);
+  mark = calls.length;
+  check('erro no meio com "Continuar"; a caixa muda: o aviso fica (o texto e o progresso) e o "Continuar" sai', !!before && before.action === 'Continuar' && before.sticky && !!afterBox && afterBox.action === null && afterBox.sticky, { before, afterBox, ts });
+  // O esvaziar em curso quando a caixa muda: para depois da fatia, sem "Continuar"
+  m = emptyModel({ emptyDelay: 450 });
+  await fresh(m);
+  await openFolder('Trash');
+  mark = calls.length;
+  await click('#list-head .empty-folder');
+  await settle();
+  await click('#confirm-ok');
+  await waitSmoke((x) => !!x.emptying, 3000);
+  send('account', { name: 'Teste', box: OTHER_BOX });
+  s = await waitSmoke((x) => !x.emptying, 8000);
+  await settle();
+  ts = await toastNodes();
+  const runs = emptyCalls(mark).filter((p) => !p.dryRun);
+  const stopText = 'Não foi possível terminar de esvaziar a Lixeira: A conta mudou desde a confirmação. · 2.000 de 5.000 já saíram';
+  check('em curso: a fatia que estava no servidor termina, nenhuma outra vai; o aviso "… A conta mudou desde a confirmação. · 2.000 de 5.000 já saíram" sem "Continuar"', runs.length === 1 && runs[0].box === TEST_BOX && ts.some((t) => t.text === stopText && t.action === null && t.error) && m.data.Trash.uids.length === 3000, { runs: runs.length, ts, left: m.data.Trash.uids.length });
+  // Um plano pedido antes da troca e confirmado depois: nada roda
+  m = emptyModel({ planDelay: 600 });
+  await fresh(m);
+  await openFolder('Trash');
+  mark = calls.length;
+  await click('#list-head .empty-folder');
+  await sleep(150);
+  send('account', { name: 'Teste', box: OTHER_BOX });
+  await settle();
+  await click('#confirm-ok');
+  await after();
+  ts = await toastNodes();
+  check('plano de antes da troca, confirmado depois: "A conta mudou desde a confirmação." e nenhuma fatia', emptyCalls(mark).filter((p) => !p.dryRun).length === 0 && ts.some((t) => t.text === 'A conta mudou desde a confirmação.' && t.error) && m.data.Trash.uids.length === 5000, { ts, calls: emptyCalls(mark) });
+}
+
+// 92. tela-2: a contagem do esvaziar — o detail.deleted da fatia que caiu entra; o que o escopo perdeu de verdade
+// (expect − remaining) também; o "Desfazer" (Lixeira → Entrada) no meio não conta como apagada
+async function scenario92() {
+  console.log('== 92. contagem do esvaziar: a fatia que caiu diz quantas tirou; o escopo de verdade; o Desfazer no meio não conta');
+  // A 2ª fatia cai depois de tirar 1000 (o motor diz deleted 1000): "3.000 de 5.000"; o Continuar termina em 5.000
+  let m = emptyModel();
+  m.emptyFail = (n) => {
+    if (n !== 2) return null;
+    m.data.Trash.uids = m.data.Trash.uids.slice(1000);
+    return { code: 'offline', message: 'A conexão com o servidor caiu. Tente de novo.', deleted: 1000 };
+  };
+  await fresh(m);
+  await openFolder('Trash');
+  await click('#list-head .empty-folder');
+  await settle();
+  await click('#confirm-ok');
+  await waitSmoke((x) => !x.emptying && x.toasts.some((t) => /^Não foi possível/.test(t)));
+  let ts = await toastNodes();
+  check('a fatia que caiu com deleted 1000: "… · 3.000 de 5.000 já saíram" (2.000 da 1ª + 1.000 dela)', ts.some((t) => t.text === 'Não foi possível terminar de esvaziar a Lixeira: A conexão com o servidor caiu. Tente de novo. · 3.000 de 5.000 já saíram' && t.action === 'Continuar'), ts);
+  m.emptyFail = null;
+  await clickToastAction('/terminar de esvaziar/');
+  await waitSmoke((x) => !x.emptying);
+  await settle();
+  let s = await smoke();
+  check('Continuar: "Lixeira esvaziada · 5.000 mensagens apagadas para sempre" (não 4.000)', s.toasts.includes('Lixeira esvaziada · 5.000 mensagens apagadas para sempre'), s.toasts);
+  // A fatia caiu sem dizer quantas (queda depois do EXPUNGE): o aviso mostra o que sabe; a fatia seguinte acerta pelo escopo
+  m = emptyModel();
+  m.emptyFail = (n) => {
+    if (n !== 2) return null;
+    m.data.Trash.uids = m.data.Trash.uids.slice(1000);
+    return { code: 'offline', message: 'A conexão com o servidor caiu. Tente de novo.' };
+  };
+  await fresh(m);
+  await openFolder('Trash');
+  await click('#list-head .empty-folder');
+  await settle();
+  await click('#confirm-ok');
+  await waitSmoke((x) => !x.emptying && x.toasts.some((t) => /^Não foi possível/.test(t)));
+  ts = await toastNodes();
+  const known = ts.some((t) => /· 2\.000 de 5\.000 já saíram$/.test(t.text));
+  m.emptyFail = null;
+  await clickToastAction('/terminar de esvaziar/');
+  await waitSmoke((x) => !x.emptying);
+  await settle();
+  s = await smoke();
+  check('sem deleted no erro: "2.000 de 5.000" e o Continuar fecha em 5.000 pelo que sobrou no escopo (expect − remaining)', known && s.toasts.includes('Lixeira esvaziada · 5.000 mensagens apagadas para sempre'), { ts, toasts: s.toasts });
+  // O "Desfazer" de um mover para a Lixeira pedido no meio do esvaziar: a que voltou não conta como apagada
+  m = emptyModel({ emptyDelay: 450 });
+  m.handlers.move = async (p) => {
+    const src = m.data[p.folder];
+    const destPath = typeof p.to === 'string' ? { trash: 'Trash', archive: 'Archive', inbox: 'INBOX' }[p.to] : p.to && p.to.folder;
+    const dst = m.data[destPath];
+    if (!src || !dst) return { ok: false, error: { code: 'not-found', message: 'A pasta não existe mais no servidor.' } };
+    const map = [];
+    for (const u of p.uids.slice().sort((a, b) => a - b)) {
+      const i = src.uids.indexOf(u);
+      if (i < 0) continue;
+      src.uids.splice(i, 1);
+      const nu = (dst.uids.length ? Math.max(...dst.uids) : 0) + 1;
+      dst.uids.push(nu);
+      map.push([u, nu]);
+    }
+    return { ok: true, value: { to: destPath, uidValidity: '1', map, box: TEST_BOX } };
+  };
+  await fresh(m);
+  await click('#list .msg[data-uid="10"]');
+  await settle(300);
+  await key('Delete', {}, 'body');
+  await after();
+  const moved = m.data.Trash.uids.includes(5001);
+  await openFolder('Trash');
+  const mark = calls.length;
+  await click('#list-head .empty-folder');
+  await settle();
+  await click('#confirm-ok');
+  await waitSmoke((x) => !!x.emptying, 3000);
+  const undone = await clickToastAction('/Lixeira/');
+  await waitSmoke((x) => !x.emptying, 10000);
+  await settle();
+  s = await smoke();
+  const plan = emptyCalls(mark).find((p) => p.dryRun) ? null : emptyCalls(mark)[0];
+  check('o Desfazer no meio (a 5001 volta à Entrada): "Lixeira esvaziada · 5.000 mensagens apagadas para sempre" (o plano tinha 5.001)', moved && undone && m.data.INBOX.uids.length === 10 && emptyCalls(mark).some((p) => p.expect === 5001) && s.toasts.includes('Lixeira esvaziada · 5.000 mensagens apagadas para sempre'), { moved, undone, inbox: m.data.INBOX.uids.length, plan, toasts: s.toasts });
+  // (92c, delta-tela-1) Sem falha nenhuma, outro aparelho devolve 500 da Lixeira à Entrada entre a 1ª e a 2ª fatia: elas
+  // estão a salvo — o fim conta só o que as fatias tiraram (4.500), não o que o escopo perdeu (5.000)
+  const rescue = (model, n) => {
+    const out = model.data.Trash.uids.splice(0, n);
+    for (const u of out) model.data.INBOX.uids.push(10000 + u);
+  };
+  m = emptyModel();
+  m.emptyFail = (n) => {
+    if (n === 2) rescue(m, 500);
+    return null;
+  };
+  await fresh(m);
+  await openFolder('Trash');
+  await click('#list-head .empty-folder');
+  await settle();
+  await click('#confirm-ok');
+  await waitSmoke((x) => !x.emptying && x.toasts.some((t) => /^Lixeira esvaziada/.test(t)), 10000);
+  await settle();
+  s = await smoke();
+  const endC = s.toasts.filter((t) => /^Lixeira esvaziada|já saíram/.test(t));
+  check('92c: 500 devolvidas à Entrada por outro aparelho entre as fatias: "Lixeira esvaziada · 4.500 mensagens apagadas para sempre" (as 500 estão na Entrada)', s.toasts.includes('Lixeira esvaziada · 4.500 mensagens apagadas para sempre') && !s.toasts.some((t) => /5\.000 mensagens apagadas/.test(t)) && m.data.Trash.uids.length === 0 && m.data.INBOX.uids.length === 510 && m.slices === 3, { toasts: endC, trash: m.data.Trash.uids.length, inbox: m.data.INBOX.uids.length, slices: m.slices });
+  // (92d) As mesmas 500 salvas entre duas fatias que responderam e, depois, uma fatia que cai sem dizer quantas tirou (não
+  // tirou nenhuma): o aviso diz 4.000 (não 4.500) e o Continuar fecha em 4.500 — a conta da fatia desconhecida é só o que
+  // sumiu do escopo desde a última fatia que respondeu
+  m = emptyModel();
+  m.emptyFail = (n) => {
+    if (n === 2) rescue(m, 500);
+    return n === 3 ? { code: 'offline', message: 'A conexão com o servidor caiu. Tente de novo.' } : null;
+  };
+  await fresh(m);
+  await openFolder('Trash');
+  await click('#list-head .empty-folder');
+  await settle();
+  await click('#confirm-ok');
+  await waitSmoke((x) => !x.emptying && x.toasts.some((t) => /já saíram/.test(t)), 10000);
+  ts = await toastNodes();
+  const midD = ts.find((t) => /já saíram/.test(t.text));
+  m.emptyFail = null;
+  await clickToastAction('/já saíram/');
+  await waitSmoke((x) => !x.emptying && x.toasts.some((t) => /^Lixeira esvaziada/.test(t)), 10000);
+  await settle();
+  s = await smoke();
+  check('92d: 500 salvas entre fatias e depois uma queda sem deleted: "… · 4.000 de 5.000 já saíram" e o Continuar fecha em "4.500 mensagens apagadas para sempre"', !!midD && /· 4\.000 de 5\.000 já saíram$/.test(midD.text) && s.toasts.includes('Lixeira esvaziada · 4.500 mensagens apagadas para sempre') && m.data.Trash.uids.length === 0 && m.data.INBOX.uids.length === 510, { mid: midD && midD.text, toasts: s.toasts.filter((t) => /^Lixeira esvaziada/.test(t)), trash: m.data.Trash.uids.length });
+}
+
+// ---------- revisão W2 da tela (1.7): tela-1, sel-1, sel-2, sel-3, tela-3, tela-4, testes-1 ----------
+
+const clearToasts = () => js(`document.querySelectorAll('#toasts .toast').forEach((n) => n.remove()); true`);
+
+// 93. tela-1: o "Continuar" do esvaziar confere o lote da seleção na pasta, outro esvaziamento e o editor encaminhando;
+// o aviso do lote de mover conta pelo mapa
+async function scenario93() {
+  console.log('== 93. Continuar do esvaziar × lote em curso, outro esvaziar e editor encaminhando; o aviso do lote pelo mapa');
+  // (a) Lixeira com 10, conversas ligadas: a 1ª fatia tira 2, a 2ª cai. A conversa 10+4 e a 9 marcadas e E (o thread
+  // leva 900 ms); o Continuar clicado no meio do lote
+  let m = batchModel({ conversations: true, data: { INBOX: { uids: [] }, Archive: { uids: [] }, Trash: { uids: range(1, 10) }, Spam: { uids: [] }, Big: { uids: [] } } });
+  threadOn(m, 'Trash', [10, 4], 'ta');
+  m.wait.thread = 900;
+  let execs = 0;
+  m.handlers.emptyFolder = async (p) => {
+    const f = m.data[p.folder];
+    if (p.dryRun) return { ok: true, value: { kind: 'trash', messages: f.uids.length, maxUid: Math.max(...f.uids), uidValidity: '1', uidplus: true, canDelete: true, subfolders: 0, box: TEST_BOX } };
+    execs++;
+    calls.push({ method: 'emptyExec', params: { n: execs, batching: (m.inflight.thread || 0) + (m.inflight.move || 0) } });
+    if (execs === 1) {
+      f.uids = f.uids.filter((u) => u > 2);
+      return { ok: true, value: { kind: 'trash', deleted: 2, remaining: f.uids.length, newer: 0, done: false } };
+    }
+    if (execs === 2) return { ok: false, error: { code: 'offline', message: 'A conexão com o servidor caiu. Tente de novo.' } };
+    const before = f.uids.filter((u) => u <= p.maxUid).length;
+    f.uids = f.uids.filter((u) => u > p.maxUid);
+    return { ok: true, value: { kind: 'trash', deleted: before, remaining: 0, newer: f.uids.length, done: true } };
+  };
+  await fresh(m);
+  await openFolder('Trash');
+  await click('#list-head .empty-folder');
+  await settle();
+  await click('#confirm-ok');
+  await waitUntil(async () => (await smoke()).toasts.some((t) => /já saíram/.test(t)), 8000);
+  await after();
+  await realClick(10, ['meta']);
+  await realClick(9, ['meta']);
+  let s = await smoke();
+  const picked = s.selection.count;
+  let mark = calls.length;
+  await key('e', {}, '#list');
+  await sleep(250);
+  const clicked = await clickToastAction('/já saíram/');
+  await sleep(150);
+  const mid = (await smoke()).toasts.slice();
+  await waitUntil(async () => !(await smoke()).emptying && !(m.inflight.move || 0) && !(m.inflight.thread || 0) && !(await smoke()).batching.length, 10000);
+  await after();
+  s = await smoke();
+  const during = callsOf('emptyExec', mark).map((c) => c.params);
+  const again = s.toastActions.find((t) => /já saíram/.test(t.text));
+  check('93a: Continuar durante o lote na Lixeira: "Espere a ação nas selecionadas terminar.", nenhuma fatia, o lote tira as 3 (10, 4 e 9) e o aviso fixo volta com o mesmo "Continuar"', picked === 2 && clicked && mid.includes('Espere a ação nas selecionadas terminar.') && during.length === 0 && m.data.Archive.uids.length === 3 && arr(m.data.Trash.uids) === '[3,5,6,7,8]' && !!again && again.action === 'Continuar' && /· 2 de 10 já saíram$/.test(again.text) && s.toasts.includes('2 conversas arquivadas'), { picked, clicked, mid, during, archive: m.data.Archive.uids, trash: m.data.Trash.uids, again, toasts: s.toasts });
+  mark = calls.length;
+  const clicked2 = await clickToastAction('/já saíram/');
+  await waitSmoke((x) => !x.emptying && x.toasts.some((t) => /^Lixeira esvaziada/.test(t)), 8000);
+  await settle();
+  s = await smoke();
+  check('93b: depois do lote, o mesmo "Continuar" termina o escopo: "Lixeira esvaziada · 7 mensagens apagadas para sempre" (as 3 que o lote tirou não contam) e o Arquivo fica com as 3', clicked2 && callsOf('emptyExec', mark).length === 1 && s.toasts.includes('Lixeira esvaziada · 7 mensagens apagadas para sempre') && m.data.Trash.uids.length === 0 && m.data.Archive.uids.length === 3, { clicked2, execs: callsOf('emptyExec', mark).length, toasts: s.toasts, trash: m.data.Trash.uids, archive: m.data.Archive.uids });
+
+  // (b) Outro esvaziamento em curso (o Spam) e o editor encaminhando da Lixeira: o Continuar avisa e o aviso volta
+  m = emptyModel({ info: { platform: 'darwin' } });
+  m.emptyFail = (n) => (n === 2 ? { code: 'offline', message: 'A conexão com o servidor caiu. Tente de novo.' } : null);
+  await fresh(m);
+  await openFolder('Trash');
+  await click('#list-head .empty-folder');
+  await settle();
+  await click('#confirm-ok');
+  await waitSmoke((x) => !x.emptying && x.toasts.some((t) => /já saíram/.test(t)));
+  await settle();
+  m.emptyDelay = 1500;
+  await openFolder('Junk');
+  await click('#list-head .empty-folder');
+  await settle();
+  await click('#confirm-ok');
+  await waitSmoke((x) => !!x.emptying, 3000);
+  mark = calls.length;
+  const clickedJ = await clickToastAction('/já saíram/');
+  await sleep(200);
+  s = await smoke();
+  const busy = { emptying: s.emptying && s.emptying.path, toasts: s.toasts.slice(), again: s.toastActions.find((t) => /já saíram/.test(t.text)), calls: emptyCalls(mark).length };
+  await waitSmoke((x) => !x.emptying, 8000);
+  await settle();
+  m.emptyDelay = 0;
+  check('93c: Continuar da Lixeira com o Spam esvaziando: "Espere terminar de esvaziar o Spam.", nenhuma fatia da Lixeira e o aviso volta com "Continuar"', clickedJ && busy.emptying === 'Junk' && busy.toasts.includes('Espere terminar de esvaziar o Spam.') && busy.calls === 0 && !!busy.again && busy.again.action === 'Continuar' && m.data.Trash.uids.length === 3000, busy);
+  await js(`openCompose({ mode: 'forward', subject: 'Enc: x', text: '', forward: { folder: 'Trash', uid: 4999, count: 1 } }); true`);
+  mark = calls.length;
+  const clickedF = await clickToastAction('/já saíram/');
+  await sleep(300);
+  await settle();
+  s = await smoke();
+  const fwdText = 'Envie ou descarte o e-mail que encaminha uma mensagem da Lixeira antes de esvaziá-la.';
+  const againF = s.toastActions.find((t) => /já saíram/.test(t.text));
+  check('93d: Continuar com o editor encaminhando da Lixeira: o aviso do encaminhar, nenhuma fatia, e o aviso fixo volta com "Continuar"', clickedF && s.toasts.includes(fwdText) && emptyCalls(mark).length === 0 && !s.emptying && !!againF && againF.action === 'Continuar' && m.data.Trash.uids.length === 3000, { clickedF, toasts: s.toasts, calls: emptyCalls(mark), againF, trash: m.data.Trash.uids.length });
+  await js(`state.compose = null; composeEl().hidden = true; true`);
+  mark = calls.length;
+  await clickToastAction('/já saíram/');
+  await waitSmoke((x) => !x.emptying && x.toasts.some((t) => /^Lixeira esvaziada/.test(t)), 10000);
+  await settle();
+  s = await smoke();
+  check('93e: com o editor fechado, o mesmo "Continuar" termina: "Lixeira esvaziada · 5.000 mensagens apagadas para sempre"', emptyCalls(mark).length >= 1 && s.toasts.includes('Lixeira esvaziada · 5.000 mensagens apagadas para sempre') && m.data.Trash.uids.length === 0, { calls: emptyCalls(mark).length, toasts: s.toasts });
+
+  // (c) O aviso do lote de mover pelo mapa do motor
+  m = batchModel();
+  await fresh(m);
+  await realClick(10, ['meta']);
+  await realClick(9, ['meta']);
+  await realClick(8, ['meta']);
+  // Outro aparelho tirou as três da Entrada antes do lote: o servidor não move nada (mapa vazio)
+  m.data.INBOX.uids = m.data.INBOX.uids.filter((u) => u < 8);
+  mark = calls.length;
+  await key('e', {}, '#list');
+  await after();
+  let ts = await toastsOf();
+  check('93f: lote de 3 que o servidor não moveu (mapa vazio): "Nada foi movido: as mensagens já não estavam na pasta.", sem "3 mensagens arquivadas" nem Desfazer', callsOf('move', mark).length === 1 && ts.some((t) => t.text === 'Nada foi movido: as mensagens já não estavam na pasta.' && !t.undo) && !ts.some((t) => /arquivadas$/.test(t.text)), ts);
+  await clearToasts();
+  await realClick(7, ['meta']);
+  await realClick(6, ['meta']);
+  await realClick(5, ['meta']);
+  m.data.INBOX.uids = m.data.INBOX.uids.filter((u) => u !== 5);
+  mark = calls.length;
+  await key('e', {}, '#list');
+  await after();
+  ts = await toastsOf();
+  check('93g: 3 marcadas, 1 já não estava: "2 mensagens arquivadas" com Desfazer (o mapa), não "3 mensagens arquivadas"', ts.some((t) => t.text === '2 mensagens arquivadas' && t.undo) && !ts.some((t) => t.text === '3 mensagens arquivadas') && m.data.Archive.uids.length === 2, { ts, archive: m.data.Archive.uids });
+  await clearToasts();
+  // Sem UIDPLUS (map null): conta as pedidas, sem Desfazer, como antes
+  m.handlers.move = async (p) => {
+    for (const u of p.uids) m.data.INBOX.uids = m.data.INBOX.uids.filter((x) => x !== u);
+    return { ok: true, value: { to: 'Archive', uidValidity: null, map: null, box: TEST_BOX } };
+  };
+  await realClick(4, ['meta']);
+  await realClick(3, ['meta']);
+  await realClick(2, ['meta']);
+  await key('e', {}, '#list');
+  await after();
+  ts = await toastsOf();
+  check('93h: sem UIDPLUS (sem mapa): "3 mensagens arquivadas" sem Desfazer, como antes', ts.some((t) => t.text === '3 mensagens arquivadas' && !t.undo), ts);
+
+  // (d) Um esvaziar parado (2.000 de 5.000, "Continuar" à vista) e o Esvaziar da mesma pasta de novo
+  const offline = { code: 'offline', message: 'A conexão com o servidor caiu. Tente de novo.' };
+  const stopped = async (model) => {
+    model.emptyFail = (n) => (n === 2 ? offline : null);
+    await fresh(model);
+    await openFolder('Trash');
+    await click('#list-head .empty-folder');
+    await settle();
+    await click('#confirm-ok');
+    await waitSmoke((x) => !x.emptying && x.toasts.some((t) => /já saíram/.test(t)));
+    await settle();
+    model.emptyFail = null;
+  };
+  const askText = 'As 3.000 mensagens da Lixeira serão apagadas do servidor para sempre. Não dá para desfazer.';
+  // (93i, delta-tela-5) O plano novo demora (1,5 s, "Verificando…") e o Continuar velho é clicado nesse meio: nenhuma
+  // fatia (o Esvaziar decide: a pergunta vem com a contagem nova) e, cancelada a pergunta, o aviso volta com "Continuar"
+  m = emptyModel();
+  await stopped(m);
+  m.planDelay = 1500;
+  mark = calls.length;
+  await click('#list-head .empty-folder');
+  await sleep(300);
+  const busyI = (await smoke()).busyFolders.includes('Trash');
+  const clickedI = await clickToastAction('/já saíram/');
+  await sleep(300);
+  const midI = await smoke();
+  const askedI = await waitUntil(async () => (await smoke()).modal === 'confirm', 4000);
+  const csI = await confirmState();
+  const slicesI = emptyCalls(mark).filter((p) => !p.dryRun).length;
+  await click('#confirm-cancel');
+  await waitSmoke((x) => !x.emptying, 10000);
+  await settle();
+  const againI = (await toastNodes()).find((t) => /já saíram/.test(t.text)) || null;
+  check('93i: Continuar durante o "Verificando…" do Esvaziar da mesma pasta: nenhuma fatia, a pergunta do plano novo (3.000) aparece e, cancelada, o aviso fixo volta com "Continuar"', busyI && clickedI && !midI.emptying && askedI && csI.text === askText && slicesI === 0 && emptyCalls(mark).filter((p) => !p.dryRun).length === 0 && !!againI && againI.action === 'Continuar' && /· 2\.000 de 5\.000 já saíram$/.test(againI.text) && m.data.Trash.uids.length === 3000, { busyI, clickedI, midEmptying: midI.emptying, askedI, text: csI.text, slicesI, again: againI, trash: m.data.Trash.uids.length });
+  // (93j, delta-tela-2) O Esvaziar novo confirmado (as 3.000 que sobraram): o aviso velho perde o "Continuar" — o escopo
+  // dele foi junto, e o clique diria "Lixeira esvaziada · 5.000 mensagens apagadas" sem apagar nada
+  m = emptyModel();
+  await stopped(m);
+  await click('#list-head .empty-folder');
+  await settle();
+  const csJ = await confirmState();
+  await click('#confirm-ok');
+  await waitSmoke((x) => !x.emptying && x.toasts.some((t) => /^Lixeira esvaziada/.test(t)), 10000);
+  await settle();
+  ts = await toastNodes();
+  const staleJ = ts.find((t) => /já saíram/.test(t.text)) || null;
+  mark = calls.length;
+  const clickedJ2 = await clickToastAction('/já saíram/');
+  await sleep(400);
+  await settle();
+  s = await smoke();
+  check('93j: Esvaziar novo da mesma pasta confirmado: "Lixeira esvaziada · 3.000 mensagens apagadas para sempre"; o aviso velho fica (com o texto) sem "Continuar", nenhuma fatia e nenhum "5.000 apagadas"', csJ.text === askText && s.toasts.includes('Lixeira esvaziada · 3.000 mensagens apagadas para sempre') && !!staleJ && staleJ.action === null && staleJ.sticky && !clickedJ2 && emptyCalls(mark).length === 0 && !s.toasts.some((t) => /5\.000 mensagens apagadas/.test(t)), { text: csJ.text, stale: staleJ, clickedJ2, calls: emptyCalls(mark), toasts: s.toasts });
+  // O plano novo diz que a pasta já está vazia (outro aparelho a esvaziou): o Continuar velho também sai
+  m = emptyModel();
+  await stopped(m);
+  m.data.Trash.uids = [];
+  await click('#list-head .empty-folder');
+  await settle();
+  ts = await toastNodes();
+  const staleK = ts.find((t) => /já saíram/.test(t.text)) || null;
+  mark = calls.length;
+  const clickedK = await clickToastAction('/já saíram/');
+  await sleep(400);
+  await settle();
+  s = await smoke();
+  check('93j: o plano novo diz 0 ("A Lixeira já está vazia."): o aviso velho fica sem "Continuar" e nada é pedido ao motor', s.toasts.includes('A Lixeira já está vazia.') && !!staleK && staleK.action === null && !clickedK && emptyCalls(mark).length === 0 && !s.toasts.some((t) => /^Lixeira esvaziada/.test(t)), { stale: staleK, clickedK, calls: emptyCalls(mark), toasts: s.toasts });
+}
+
+// 94. sel-1: o Desfazer de um lote de mais de 100 traz todas de volta à lista (marcadas); a recarga com muitas novas
+// encosta no que a lista tinha ou recomeça sem buraco
+async function scenario94() {
+  console.log('== 94. Desfazer de lote de mais de 100: as que voltam aparecem todas (e marcadas); 250 novas de uma vez sem buraco');
+  const big = (n) => batchModel({ data: { INBOX: { uids: range(1, n) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } } });
+  const look = async (m, top) => {
+    const s = await smoke();
+    const back = m.data.INBOX.uids.filter((u) => u > top);
+    const have = new Set(s.messages.map((x) => x.uid));
+    const sel = new Set(s.selection.uids);
+    return { back: back.length, rows: s.messages.length, missing: back.filter((u) => !have.has(u)).length, unmarked: back.filter((u) => !sel.has(u)).length };
+  };
+  const toEnd = async (m) => {
+    await loadAll(m.data.INBOX.uids.length);
+    const s = await smoke();
+    const uids = s.messages.map((x) => x.uid);
+    const server = m.data.INBOX.uids.length;
+    return { rows: uids.length, dup: uids.length - new Set(uids).size, server, absent: m.data.INBOX.uids.filter((u) => !uids.includes(u)).length, hasMore: s.hasMore };
+  };
+  // (a) Entrada com 400, 200 carregadas, a faixa 400..251 (150), E e Desfazer
+  let m = big(400);
+  await fresh(m);
+  await loadAll(200);
+  await js(`(() => { state.selectedUid = 400; extendTo(251, { checked: true }); return true; })()`);
+  await key('e', {}, '#list');
+  await after();
+  let mark = calls.length;
+  const undoneA = await clickUndo('150 mensagens arquivadas');
+  await after();
+  const a = { undone: undoneA, ...(await look(m, 400)), lists: callsOf('list', mark).map((c) => `${c.params.cursor}:${c.params.limit}`) };
+  a.end = await toEnd(m);
+  check('94a: Entrada com 400 (200 carregadas), 150 arquivadas e Desfazer: as 150 voltam todas à lista e marcadas; rolando até o fim, 400 linhas = 400 no servidor, sem repetir', a.undone && a.back === 150 && a.missing === 0 && a.unmarked === 0 && a.end.rows === 400 && a.end.dup === 0 && a.end.absent === 0 && !a.end.hasMore, a);
+  // (b) ⌘A nas 200 carregadas (de 400), E e Desfazer: a lista fica vazia com o cursor antigo
+  m = big(400);
+  await fresh(m);
+  await loadAll(200);
+  await selAll();
+  await settle(200);
+  await key('e', {}, '#list');
+  await after();
+  const undoneB = await clickUndo('200 mensagens arquivadas');
+  await after();
+  const b = { undone: undoneB, ...(await look(m, 400)) };
+  b.end = await toEnd(m);
+  check('94b: ⌘A nas 200 carregadas (de 400), E e Desfazer: as 200 voltam todas e marcadas; no fim, 400 = 400', b.undone && b.back === 200 && b.missing === 0 && b.unmarked === 0 && b.end.rows === 400 && b.end.dup === 0 && b.end.absent === 0, b);
+  // (c) Cenário 76 + Desfazer: 450 carregadas, ⌘A, o 2º pedaço cai (200 saem, 250 voltam marcadas), Desfazer das 200
+  m = big(450);
+  m.fail.move = (p, n) => n === 2;
+  await fresh(m);
+  await loadAll(450);
+  await selAll();
+  await key('e', {}, '#list');
+  await after();
+  const fail = (await toastsOf()).find((x) => /^Arquivadas 200 de 450/.test(x.text));
+  m.fail.move = null;
+  const undoneC = await clickUndo(fail ? fail.text : '');
+  await after();
+  const c = { fail: !!fail, undone: undoneC, ...(await look(m, 450)), server: m.data.INBOX.uids.length, sel: (await smoke()).selection.uids.length };
+  check('94c: falha no 2º pedaço (200 de 450) e Desfazer das 200: 450 linhas = 450 no servidor, as 200 de volta marcadas (com as 250 que ficaram)', c.fail && c.undone && c.back === 200 && c.missing === 0 && c.unmarked === 0 && c.rows === 450 && c.server === 450 && c.sel === 450, c);
+  // (d) 250 chegam de uma vez com só a 1ª página carregada (300 na pasta): a recarga não encosta (limite de páginas)
+  // e recomeça sem keep — nada fica num buraco
+  m = big(300);
+  await fresh(m);
+  const first = (await smoke()).messages.length;
+  for (let u = 301; u <= 550; u++) m.data.INBOX.uids.push(u);
+  m.data.INBOX.next = 551;
+  mark = calls.length;
+  await changed('INBOX');
+  const d = { first, lists: callsOf('list', mark).map((c) => `${c.params.cursor}:${c.params.limit}`), rows: (await smoke()).messages.length };
+  d.end = await toEnd(m);
+  check('94d: 250 novas com 50 carregadas: a recarga pede a seguinte (100) e, sem encostar, recomeça do que veio; rolando, 550 = 550, sem repetir', d.first === 50 && d.lists.length === 2 && d.lists[1] === '1.501:100' && d.end.rows === 550 && d.end.dup === 0 && d.end.absent === 0 && !d.end.hasMore, d);
+  // (e, delta-tela-4) O 'changed' da Entrada chega 150 ms depois do Desfazer das 150 e, com as listas lentas (700 ms), a
+  // recarga dele passa na frente da do Desfazer (listToken): o pedido pendente (wantRows → refreshAtLeast) vale para ela
+  // também — as 150 voltam marcadas e as 50 de baixo continuam (200 linhas; sem ele, a recarga não encosta e recomeça)
+  m = big(400);
+  await fresh(m);
+  await loadAll(200);
+  await js(`(() => { state.selectedUid = 400; extendTo(251, { checked: true }); return true; })()`);
+  await key('e', {}, '#list');
+  await after();
+  m.wait.list = 700;
+  mark = calls.length;
+  const undoneE = await clickUndo('150 mensagens arquivadas');
+  await sleep(150);
+  send('changed', { folder: 'INBOX' });
+  await sleep(600);
+  await settle(900, 15000);
+  const sE = await smoke();
+  const e = { undone: undoneE, ...(await look(m, 400)), tailKept: sE.messages.filter((x) => x.uid > 200 && x.uid <= 250).length, lists: callsOf('list', mark).map((c) => `${c.params.cursor}:${c.params.limit}`) };
+  m.wait.list = 0;
+  check('94e: Desfazer das 150 com o changed na frente (listas de 700 ms): as 150 voltam todas e marcadas e as 50 de baixo continuam (200 linhas)', e.undone && e.back === 150 && e.missing === 0 && e.unmarked === 0 && e.tailKept === 50 && e.rows === 200, e);
+}
+
+// 103. delta-tela-6: o "carregar mais" (rolar até o fim) durante a recarga com keep, que pede páginas a mais quando
+// chegam muitas de uma vez — o "carregar mais" espera a recarga terminar e então pede a página seguinte
+async function scenario103() {
+  console.log('== 103. carregar mais durante a recarga com keep: o cursor, nenhum pedido repetido, nenhum buraco e o rodapé');
+  const st = () => js(`({ next: state.list.nextCursor, rows: state.list.messages.length, min: state.list.messages.length ? Math.min(...state.list.messages.map((x) => x.uid)) : null, pages: state.list.pages.map((p) => [p.from, p.skipped]), skipped: skippedTotal(), dup: state.list.messages.length - new Set(state.list.messages.map((x) => x.uid)).size, foot: (document.querySelector('#list .list-foot') || {}).textContent || '' })`);
+  const inbox = (n, refused) => batchModel({ data: { INBOX: { uids: range(1, n), refused: new Set(refused) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } } });
+  const toBottom = async () => {
+    for (let i = 0; i < 40 && (await smoke()).hasMore; i++) {
+      await scrollEnd();
+      await settle(300);
+    }
+  };
+  // (a) Entrada com 400 (100 carregadas, cursor 1.301; a 280 o servidor não entrega). Chegam 150, a recarga (listas de
+  // 400 ms) pede a 1ª página e mais uma; 120 ms depois, rolar até o fim
+  let m = inbox(400, [280]);
+  await fresh(m);
+  await loadAll(100);
+  await settle();
+  const s0 = await st();
+  for (let u = 401; u <= 550; u++) m.data.INBOX.uids.push(u);
+  m.wait.list = 400;
+  let mark = calls.length;
+  await js('loadList({ keep: true }); true');
+  await sleep(120);
+  await scrollEnd();
+  await sleep(1600);
+  await settle(700, 8000);
+  const s1 = await st();
+  m.wait.list = 0;
+  await scrollEnd();
+  await settle(700, 8000);
+  const s2 = await st();
+  const cursors = callsOf('list', mark).map((c) => `${c.params.cursor}:${c.params.limit}`);
+  const a = { s0, s1, s2, cursors };
+  check('103a: rolar no meio da recarga: depois dela, o cursor é o da página que o "carregar mais" trouxe (1.251), a página 1.301 é pedida uma vez só e o rodapé conta a não entregue uma vez', s0.next === '1.301' && s1.next === '1.251' && s1.min === 251 && s1.rows === 299 && s1.dup === 0 && s1.skipped === 1 && s2.next === '1.201' && s2.rows === 349 && s2.skipped === 1 && /^1 mensagem que o servidor não entregou/.test(s2.foot) && cursors.filter((c) => c.startsWith('1.301:')).length === 1 && new Set(cursors).size === cursors.length, a);
+  // (b) Chegam 300 (mais do que a recarga encosta: ela recomeça do que veio, cursor 1.501) e o "carregar mais" que
+  // começou durante ela demora mais do que ela: antes ele voltava depois e emendava as de baixo do cursor velho (1.301)
+  // no cursor novo — as 500…301 ficavam num buraco para sempre
+  m = inbox(400, [280]);
+  await fresh(m);
+  await loadAll(100);
+  await settle();
+  for (let u = 401; u <= 700; u++) m.data.INBOX.uids.push(u);
+  m.wait.list = (p) => (p.cursor === '1.301' ? 1200 : 300);
+  mark = calls.length;
+  await js('loadList({ keep: true }); true');
+  await sleep(120);
+  await scrollEnd();
+  await sleep(1600);
+  await settle(700, 8000);
+  const t1 = await st();
+  m.wait.list = 0;
+  await toBottom();
+  const sB = await smoke();
+  const uids = sB.messages.map((x) => x.uid);
+  const absent = m.data.INBOX.uids.filter((u) => u !== 280 && !uids.includes(u));
+  const b = { t1, rows: uids.length, dup: uids.length - new Set(uids).size, absent: absent.length, firstAbsent: absent.slice(0, 3), hasMore: sB.hasMore, cursors: callsOf('list', mark).map((c) => `${c.params.cursor}:${c.params.limit}`).slice(0, 6) };
+  check('103b: 300 novas (a recarga recomeça do que veio) e o "carregar mais" lento que começou durante ela: rolando até o fim, 699 linhas = as 700 do servidor menos a não entregue, sem buraco nem repetida', b.rows === 699 && b.dup === 0 && b.absent === 0 && !b.hasMore, b);
+}
+
+// 95. sel-2: o mapa UID → resumo acompanha o "carregar mais" (painel, U, S e o menu da seleção)
+async function scenario95() {
+  console.log('== 95. seleção ligada antes de rolar: painel, U, S e o menu da seleção com as das páginas seguintes');
+  const model = (flags) => batchModel({ data: { INBOX: { uids: range(1, 100) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } }, flags });
+  const unseen = () => Object.fromEntries(range(1, 50).map((u) => [`INBOX:${u}`, { seen: false }]));
+  // (a) 1–50 não lidas; ⌘-clique na 100 (o mapa é montado com as 50 da 1ª página), rolar, ⌘-clique na 40
+  let m = model(unseen());
+  await fresh(m);
+  await synthClick(100, { metaKey: true });
+  await settle(200);
+  const all = await loadAll(100);
+  await synthClick(40, { metaKey: true });
+  await settle(300);
+  let s = await smoke();
+  let t = await tools();
+  await rowMenuAt(40);
+  await settle(200);
+  const menu = await menuNow();
+  await key('Escape', {}, '.popmenu');
+  await settle(200);
+  let mark = calls.length;
+  await key('u', {}, '#list');
+  await after();
+  let fl = callsOf('setFlags', mark).map((c) => c.params);
+  const readItem = (menu.items || []).find((i) => i.label === 'Marcar como lidas');
+  check('95a: a 40 (não lida, da 2ª página): painel "2 mensagens · 1 não lida", Lidas ligado, "Marcar como lidas" ligado no menu e U marca as duas como lidas (add \\Seen)', all && !!s.selPanel && s.selPanel.sub === '2 mensagens · 1 não lida' && !!t['sel-read'] && !t['sel-read'].off && !!readItem && !readItem.disabled && fl.length === 1 && arr(fl[0].add) === '["\\\\Seen"]' && arr(sortNum(fl[0].uids)) === '[40,100]', { sub: s.selPanel && s.selPanel.sub, read: t['sel-read'], readItem, fl });
+  // (b) A 100 e a 40 com estrela: o botão "Com estrela" e S tira das duas
+  m = model({ 'INBOX:100': { flagged: true }, 'INBOX:40': { flagged: true } });
+  await fresh(m);
+  await synthClick(100, { metaKey: true });
+  await settle(200);
+  await loadAll(100);
+  await synthClick(40, { metaKey: true });
+  await settle(300);
+  t = await tools();
+  mark = calls.length;
+  await key('s', {}, '#list');
+  await after();
+  fl = callsOf('setFlags', mark).map((c) => c.params);
+  const ts = (await toastsOf()).map((x) => x.text);
+  check('95b: as duas com estrela (a 40 da 2ª página): o botão "Com estrela" (aria-pressed) e S tira das duas (remove \\Flagged)', !!t['sel-flag'] && t['sel-flag'].pressed === 'true' && fl.length === 1 && arr(fl[0].remove) === '["\\\\Flagged"]' && arr(sortNum(fl[0].uids)) === '[40,100]', { flag: t['sel-flag'], fl, ts });
+  // (c) A seleção usada uma vez (⌘-clique, Esc) antes de rolar e de novo depois
+  m = model(unseen());
+  await fresh(m);
+  await synthClick(100, { metaKey: true });
+  await settle(200);
+  await key('Escape', {}, '#list');
+  await settle(200);
+  await loadAll(100);
+  await synthClick(100, { metaKey: true });
+  await settle(200);
+  await synthClick(40, { metaKey: true });
+  await settle(300);
+  s = await smoke();
+  t = await tools();
+  check('95c: seleção usada antes de rolar e de novo depois: "2 mensagens · 1 não lida" e Lidas ligado', !!s.selPanel && s.selPanel.sub === '2 mensagens · 1 não lida' && !!t['sel-read'] && !t['sel-read'].off, { sub: s.selPanel && s.selPanel.sub, read: t['sel-read'] });
+}
+
+// 96. sel-3: apagar de vez em lote — o 2º Delete durante o "Preparando…" não pergunta de novo; Esc ou gesto novo
+// durante = sem pergunta
+async function scenario96() {
+  console.log('== 96. apagar de vez em lote: 2º Delete durante o "Preparando…", Esc e gesto novo durante');
+  const mk = () => {
+    const m = batchModel({ conversations: true, data: { INBOX: { uids: [] }, Archive: { uids: [] }, Trash: { uids: range(1, 60) }, Spam: { uids: [] }, Big: { uids: [] } } });
+    threadOn(m, 'Trash', [60, 58, 5], 'ta');
+    threadOn(m, 'Trash', [59, 57, 3], 'tb');
+    m.wait.thread = 800;
+    return m;
+  };
+  const askText = () => js(`(document.querySelector('.modal .modal-text') || {}).textContent || ''`);
+  // (a) Delete e Delete de novo antes da pergunta
+  let m = mk();
+  await fresh(m);
+  await openFolder('Trash');
+  await realClick(60, ['meta']);
+  await realClick(59, ['meta']);
+  let mark = calls.length;
+  await key('Delete', {}, '#list');
+  await sleep(300);
+  await key('Delete', {}, '#list');
+  await sleep(100);
+  const wait = (await smoke()).toasts.includes('Espere a ação nas selecionadas terminar.');
+  await waitUntil(async () => (await smoke()).modal === 'confirm', 6000);
+  const text1 = await askText();
+  await click('#confirm-ok');
+  const doneToast = await waitUntil(async () => (await toastsOf()).some((x) => x.text === '6 mensagens apagadas de vez'), 3000);
+  const second = await waitUntil(async () => (await smoke()).modal === 'confirm', 2500);
+  const text2 = second ? await askText() : null;
+  if (second) await click('#confirm-cancel');
+  await after();
+  let del = callsOf('deleteForever', mark).map((c) => arr(sortNum(c.params.uids)));
+  check('96a: 2º Delete durante o "Preparando…": "Espere a ação nas selecionadas terminar.", uma pergunta só e um deleteForever das 6 ("6 mensagens apagadas de vez")', wait && doneToast && !second && /^Das 2 conversas selecionadas, as 6 mensagens/.test(text1) && del.length === 1 && del[0] === '[3,5,57,58,59,60]' && m.data.Trash.uids.length === 54, { wait, text1, doneToast, second, text2, del });
+  // (b) Delete e, durante o "Preparando…", Esc: sem pergunta, nada apagado
+  m = mk();
+  await fresh(m);
+  await openFolder('Trash');
+  await realClick(60, ['meta']);
+  await realClick(59, ['meta']);
+  mark = calls.length;
+  await key('Delete', {}, '#list');
+  await sleep(250);
+  await key('Escape', {}, '#list');
+  let asked = await waitUntil(async () => (await smoke()).modal === 'confirm', 2500);
+  if (asked) await click('#confirm-cancel');
+  await after();
+  let s = await smoke();
+  check('96b: Esc durante o "Preparando…": a seleção sai e a pergunta não aparece; nada apagado', !asked && !s.selection.mode && callsOf('deleteForever', mark).length === 0 && m.data.Trash.uids.length === 60, { asked, sel: s.selection, del: callsOf('deleteForever', mark).length });
+  // (c) Delete e um gesto novo durante (⌘-clique na 56): sem pergunta; o Delete seguinte pergunta pela seleção de agora
+  // (lista nova: o ⌘-clique que entra no modo leva junto o cursor que o Esc deixou)
+  m = mk();
+  await fresh(m);
+  await openFolder('Trash');
+  await realClick(60, ['meta']);
+  await realClick(59, ['meta']);
+  mark = calls.length;
+  await key('Delete', {}, '#list');
+  await sleep(250);
+  await realClick(56, ['meta']);
+  asked = await waitUntil(async () => (await smoke()).modal === 'confirm', 2500);
+  if (asked) await click('#confirm-cancel');
+  await after();
+  s = await smoke();
+  const afterGesture = { asked, sel: s.selection.count };
+  await key('Delete', {}, '#list');
+  const asked2 = await waitUntil(async () => (await smoke()).modal === 'confirm', 4000);
+  const text3 = asked2 ? await askText() : null;
+  if (asked2) await click('#confirm-cancel');
+  await after();
+  del = callsOf('deleteForever', mark);
+  check('96c: gesto novo durante o "Preparando…": sem pergunta; o Delete seguinte pergunta pelas 3 de agora (Cancelar não apaga)', !afterGesture.asked && afterGesture.sel === 3 && asked2 && /^Das 3 conversas selecionadas, as 7 mensagens/.test(text3 || '') && del.length === 0 && m.data.Trash.uids.length === 60, { afterGesture, asked2, text3, del: del.length });
+}
+
+// 97. tela-3: o Desfazer de um mover feito nos Resultados da busca refaz a busca e a mensagem volta à lista à vista
+async function scenario97() {
+  console.log('== 97. Desfazer de um mover nos Resultados da busca: a busca é refeita e a mensagem volta à lista');
+  const m = batchModel();
+  m.handlers.search = async (p) => ({ ok: true, value: listPage(m.data[p.folder], p.folder, p.cursor, p.limit) });
+  await fresh(m);
+  await enterSearch('fulano');
+  await settle();
+  await click('#list .msg[data-uid="10"]');
+  await settle(300);
+  await key('e', {}, 'body');
+  await after();
+  const gone = !(await smoke()).messages.some((x) => x.uid === 10) && m.data.Archive.uids.length === 1;
+  const mark = calls.length;
+  const clicked = await clickUndo('Arquivada');
+  await sleep(700);
+  await settle();
+  const s = await smoke();
+  const back = callsOf('move', mark).map((c) => c.params);
+  const nu = m.data.INBOX.uids.find((u) => u > 10);
+  check('97: E num resultado e Desfazer: o move de volta, a busca refeita (com a mesma consulta) e a mensagem (UID nova) de novo nos Resultados', gone && clicked && back.length === 1 && callsOf('search', mark).length >= 1 && callsOf('search', mark).every((c) => c.params.query === 'fulano') && s.search === 'fulano' && !!nu && s.messages.some((x) => x.uid === nu) && s.toasts.includes('Mensagem de volta a “Entrada”'), { gone, clicked, back, searches: callsOf('search', mark).length, nu, rows: s.messages.map((x) => x.uid), toasts: s.toasts });
+}
+
+// 98. tela-4: largura CSS fracionária entre 900 e 901 px (zoom da conta, ⌘=): o CSS é o complemento exato do matchMedia
+async function scenario98() {
+  console.log('== 98. largura CSS entre 900 e 901 px (zoom da conta): o painel recolhido continua gaveta, o ≡ a mostra');
+  const out = [];
+  for (const w of [985, 986, 987]) {
+    const m = { folders: FOLDERS, data: { INBOX: INBOX(), Big: { uids: range(1, 20) } }, openable: true, conversations: false, foldersCollapsed: true };
+    win.setContentSize(w, 700);
+    await fresh(m);
+    win.webContents.setZoomLevel(0.5);
+    await sleep(500);
+    const st = await js(`(() => ({ w: document.documentElement.getBoundingClientRect().width, narrow: matchMedia('(max-width: 900px)').matches, mode: window.__mailSmoke.state().pane.mode, pos: getComputedStyle(document.getElementById('folders-pane')).position }))()`);
+    await click('#menu-btn');
+    await sleep(350);
+    const open = await js(`(() => { const p = getComputedStyle(document.getElementById('folders-pane')); return { drawer: document.body.classList.contains('drawer-open'), backdrop: getComputedStyle(document.getElementById('drawer-backdrop')).display, pos: p.position, vis: p.visibility }; })()`);
+    out.push({ contentW: w, st, open });
+    win.webContents.setZoomLevel(0);
+  }
+  win.setContentSize(1100, 700);
+  await sleep(300);
+  const gap = out.find((o) => o.st.w > 900 && o.st.w < 901);
+  check('98: nas três larguras (uma delas entre 900 e 901 px CSS) o painel é gaveta (position absolute) e o ≡ a abre por cima com o fundo escuro', !!gap && out.every((o) => o.st.pos === 'absolute' && o.open.drawer && o.open.pos === 'absolute' && o.open.vis === 'visible' && o.open.backdrop !== 'none'), out);
+}
+
+// 99. testes-1: a seleção com o esvaziamento da Lixeira em curso (decisions.md §1.1 itens 11 e 12). O plano diz maxUid
+// 4990: as linhas 4991–5000 (fora do escopo) continuam na lista durante o esvaziamento.
+async function scenario99() {
+  console.log('== 99. seleção × esvaziar: a seleção sai ao começar; Shift+↓, x e ⌘A avisam e não marcam; E e Delete não vão ao motor');
+  const m = emptyModel({ emptyDelay: 2000, info: { platform: 'darwin' } });
+  m.plan = { Trash: { maxUid: 4990, messages: 4990 } };
+  await fresh(m);
+  await openFolder('Trash');
+  await realClick(5000, ['meta']);
+  await realClick(4999, ['meta']);
+  await realClick(4998, ['meta']);
+  await settle(300);
+  let s = await smoke();
+  const before = s.selection.uids.length;
+  await rowMore('Trash');
+  await settle(200);
+  const picked = await js(`(() => { const i = Array.from(document.querySelectorAll('.popmenu-item')).find((n) => /Esvaziar Lixeira/.test(n.textContent)); if (!i) return false; i.click(); return true; })()`);
+  await settle(300);
+  const modal = (await smoke()).modal;
+  await click('#confirm-ok');
+  await sleep(200);
+  s = await smoke();
+  const atStart = { emptying: !!s.emptying, uids: s.selection.uids, mode: s.selection.mode, title: (await head()).title };
+  check('99a: com 3 marcadas na Lixeira, o esvaziamento começa e a seleção sai (nenhuma UID marcada, modo desligado)', before === 3 && picked && modal === 'confirm' && atStart.emptying && atStart.uids.length === 0 && atStart.mode === false, { before, picked, modal, atStart });
+  // Durante: Shift+↓ e x no cursor e ⌘A — cada um avisa e não marca (limpa entre um e outro, para cada gesto valer
+  // sozinho)
+  const WAIT = 'Espere terminar de esvaziar a Lixeira.';
+  const reset = async () => {
+    await js(`clearSelection({ announce: false }); true`);
+    await clearToasts();
+  };
+  await clearToasts();
+  let mark = calls.length;
+  const gest = {};
+  // A lista mostra só o progresso (as linhas fora do escopo não estão à vista: não há o que clicar); o cursor continua
+  // numa delas (4996), e as teclas da seleção agem sobre ele
+  gest.rows = await rowCount();
+  await js(`(() => { state.selectedUid = 4996; document.getElementById('list').focus(); return true; })()`);
+  await key('ArrowDown', { shiftKey: true }, '#list');
+  await sleep(100);
+  s = await smoke();
+  gest.shiftDown = { uids: s.selection.uids, toast: s.toasts.includes(WAIT) };
+  await reset();
+  await js(`(() => { state.selectedUid = 4996; document.getElementById('list').focus(); return true; })()`);
+  await key('x', {}, '#list');
+  await sleep(100);
+  s = await smoke();
+  gest.x = { uids: s.selection.uids, toast: s.toasts.includes(WAIT) };
+  await reset();
+  await key('a', { metaKey: true }, '#list');
+  await sleep(100);
+  s = await smoke();
+  gest.all = { uids: s.selection.uids, toast: s.toasts.includes(WAIT) };
+  await reset();
+  gest.emptying = !!(await smoke()).emptying;
+  gest.opens = callsOf('open', mark).length;
+  check('99b: durante o esvaziamento (a lista só com o progresso), Shift+↓, x e ⌘A avisam "Espere terminar de esvaziar a Lixeira." e não marcam nada (nem abrem)', gest.emptying && gest.rows === 0 && gest.shiftDown.uids.length === 0 && gest.shiftDown.toast && gest.x.uids.length === 0 && gest.x.toast && gest.all.uids.length === 0 && gest.all.toast && gest.opens === 0, gest);
+  // Linhas marcadas mesmo assim (o estado posto à mão, como faria uma regressão do clearSelection ou do canSelect): o
+  // lote não vai ao motor no meio das fatias
+  const inject = (uids) => js(`(() => { const s = state.list.sel; s.uids = new Set(${JSON.stringify(uids)}); s.base = new Set(s.uids); s.anchor = ${uids[0]}; state.selectedUid = ${uids[0]}; showSelection(false); document.getElementById('list').focus(); return selecting(); })()`);
+  mark = calls.length;
+  const onE = await inject([4995, 4994]);
+  await key('e', {}, '#list');
+  await sleep(300);
+  s = await smoke();
+  const lotE = { on: onE, moves: callsOf('move', mark).length, toast: s.toasts.includes(WAIT), emptying: !!s.emptying };
+  await reset();
+  const onD = await inject([4993, 4992]);
+  await key('Delete', {}, '#list');
+  await sleep(400);
+  s = await smoke();
+  const lotD = { on: onD, del: callsOf('deleteForever', mark).length, moves: callsOf('move', mark).length, modal: s.modal, toast: s.toasts.includes(WAIT), emptying: !!s.emptying };
+  if (s.modal) await key('Escape', {}, '#modal-root .modal');
+  await reset();
+  check('99c: com linhas marcadas durante o esvaziamento, E e Delete avisam e não mandam move nem deleteForever (nem perguntam)', lotE.on && lotD.on && lotE.emptying && lotD.emptying && lotE.moves === 0 && lotE.toast && lotD.del === 0 && lotD.moves === 0 && !lotD.modal && lotD.toast, { lotE, lotD });
+  await waitSmoke((x) => !x.emptying, 20000);
+  await settle();
+}
+
+// ---------- 100–102. A troca de caixa invalida a tela (1.7, revisão W3: delta-motor-1 e delta-tela-3) ----------
+const NEWBOX = 'b0b0b0b0b0b0b0b0';
+const BOX_CLOSED = 'A conta mudou de servidor ou de usuário. Nada foi feito na pasta.';
+const BOX_GONE = 'A conta mudou desde a confirmação.';
+/** O modelo passa a responder da caixa nova (como o motor depois do configure): plano, páginas e mover. */
+function boxTo(m, box) {
+  m.box = box;
+  for (const f of Object.values(m.data)) f.box = box;
+}
+const executions = (from = 0) => callsOf('deleteFolder', from).filter((c) => !c.params.dryRun).map((c) => c.params);
+
+// 100. delta-motor-1: o apagar pasta (e os outros modais de pasta) presos à caixa
+async function scenario100() {
+  console.log('== 100. apagar pasta preso à caixa: a execução leva o plano inteiro; a troca de caixa fecha os modais de pasta sem mandar nada');
+  let m = folderModel();
+  await fresh(m);
+  await rowMore('Lost');
+  await menuPick('Apagar pasta…');
+  await settle();
+  await click('#confirm-ok');
+  await settle();
+  let runs = executions();
+  check('100a: a execução leva { folder, expect, mode, subfolders, box } do plano (nada mais)', runs.length === 1 && JSON.stringify(runs[0]) === JSON.stringify({ folder: 'Lost', expect: 80, mode: 'trash', subfolders: 1, box: TEST_BOX }), runs);
+  // O modal de apagar aberto quando a conta muda de caixa (o motor já em B, com uma pasta no mesmo caminho)
+  m = folderModel();
+  await fresh(m);
+  await rowMore('Big');
+  await menuPick('Apagar pasta…');
+  await settle();
+  const opened = (await smoke()).modal;
+  boxTo(m, OTHER_BOX);
+  send('account', { name: 'Teste', box: OTHER_BOX });
+  await sleep(300);
+  let s = await smoke();
+  if (await js(`!!document.getElementById('confirm-ok')`)) await click('#confirm-ok');
+  await settle();
+  runs = executions();
+  check('100b: modal de apagar aberto e a caixa muda: o modal fecha com o aviso e nenhuma execução sai (Big fica)', opened === 'folder-delete' && s.modal === null && s.toasts.includes(BOX_CLOSED) && runs.length === 0 && m.folders.some((f) => f.path === 'Big'), { opened, modal: s.modal, toasts: s.toasts, runs });
+  // Plano pedido antes da troca e chegado depois: nem o modal
+  m = folderModel({ delay: dryDelay(800) });
+  await fresh(m);
+  await rowMore('Big');
+  await menuPick('Apagar pasta…');
+  await sleep(150);
+  boxTo(m, OTHER_BOX);
+  send('account', { name: 'Teste', box: OTHER_BOX });
+  await sleep(1000);
+  await settle();
+  s = await smoke();
+  const modalAfter = s.modal;
+  if (modalAfter === 'folder-delete') await click('#confirm-ok');
+  await settle();
+  runs = executions();
+  check(`100c: plano pedido antes da troca de caixa: "${BOX_GONE}", sem modal e sem execução`, modalAfter === null && s.toasts.includes(BOX_GONE) && runs.length === 0, { modal: modalAfter, toasts: s.toasts, runs });
+  // Renomear ou mover, com um nome digitado
+  m = folderModel();
+  await fresh(m);
+  await rowMore('Big');
+  await menuPick('Renomear ou mover…');
+  await setValue('#folder-name', 'Grande');
+  const renaming = (await smoke()).modal;
+  boxTo(m, OTHER_BOX);
+  send('account', { name: 'Teste', box: OTHER_BOX });
+  await sleep(300);
+  s = await smoke();
+  if (await js(`!!document.getElementById('folder-ok')`)) await click('#folder-ok');
+  await settle();
+  check('100d: "Renomear ou mover" aberto (com nome digitado) e a caixa muda: fecha sem renameFolder', renaming === 'folder-rename' && s.modal === null && callsOf('renameFolder').length === 0 && s.toasts.includes(BOX_CLOSED), { renaming, modal: s.modal, renames: callsOf('renameFolder').map((c) => c.params) });
+  // A pergunta do "Marcar todas como lidas" (150 não lidas)
+  m = folderModel();
+  m.folders.find((f) => f.path === 'Big').unseen = 150;
+  await fresh(m);
+  await rowMore('Big');
+  await menuPick('Marcar todas como lidas');
+  await settle();
+  const asking = (await smoke()).modal;
+  boxTo(m, OTHER_BOX);
+  send('account', { name: 'Teste', box: OTHER_BOX });
+  await sleep(300);
+  s = await smoke();
+  if (await js(`!!document.getElementById('confirm-ok')`)) await click('#confirm-ok');
+  await settle();
+  check('100e: a pergunta do "Marcar todas como lidas" e a caixa muda: fecha sem markFolderRead', asking === 'confirm' && s.modal === null && callsOf('markFolderRead').length === 0, { asking, modal: s.modal, marks: callsOf('markFolderRead').map((c) => c.params) });
+  // Plano sem a caixa (um motor de outra versão): não pergunta nem apaga
+  m = folderModel();
+  m.plan = { mode: 'trash', messages: 3, subfolders: 0, box: null };
+  await fresh(m);
+  await rowMore('Big');
+  await menuPick('Apagar pasta…');
+  await settle();
+  s = await smoke();
+  const modalNoBox = s.modal;
+  if (modalNoBox === 'folder-delete') await click('#confirm-ok');
+  await settle();
+  check('100f: plano sem a caixa: nenhum modal e nenhuma execução', modalNoBox === null && executions().length === 0, { modal: modalNoBox, runs: executions() });
+}
+
+// 101. delta-tela-3: a troca de caixa fecha o leitor, limpa a seleção e recomeça a lista (sondas R3a/R3b do refutador)
+async function scenario101() {
+  console.log('== 101. a troca de caixa invalida a tela: leitor, seleção, lista e o lote em curso');
+  const base = () => batchModel({ data: { INBOX: { uids: range(1, 10) }, Archive: { uids: [] }, Trash: { uids: range(1, 5) }, Spam: { uids: [] }, Big: { uids: [] } } });
+  // R3a: E logo depois da troca, antes da recarga do online
+  let m = base();
+  await fresh(m);
+  await click('#list .msg[data-uid="7"]');
+  await settle();
+  const before = await smoke();
+  boxTo(m, NEWBOX);
+  let mark = calls.length;
+  send('account', { name: 'Teste', box: NEWBOX });
+  await sleep(150);
+  let s = await smoke();
+  await key('e', {}, 'body');
+  await after();
+  const mv = callsOf('move', mark).map((c) => c.params);
+  const listed = await smoke();
+  check('101a (R3a): com a 7 aberta, a caixa muda: o leitor fecha e o E não manda move', before.openUid === 7 && s.openUid === null && mv.length === 0, { before: before.openUid, after: s.openUid, mv });
+  check('101a: a lista recomeça da caixa nova (a página dela, com a caixa nova)', callsOf('list', mark).length >= 1 && listed.box.list === NEWBOX && listed.messages.length === 10, { lists: callsOf('list', mark).length, box: listed.box, n: listed.messages.length });
+  // R3b: a 3 da Lixeira aberta, a troca, a recarga do online e o Delete
+  m = base();
+  await fresh(m);
+  await openFolder('Trash');
+  await click('#list .msg[data-uid="3"]');
+  await settle();
+  boxTo(m, NEWBOX);
+  send('account', { name: 'Teste', box: NEWBOX });
+  send('state', { state: 'connecting' });
+  await sleep(200);
+  send('state', { state: 'online' });
+  await sleep(300);
+  await settle();
+  mark = calls.length;
+  await js('document.activeElement && document.activeElement.blur(); true');
+  await key('Delete', {}, 'body');
+  await sleep(300);
+  const modal = (await smoke()).modal;
+  if (modal) await click('#confirm-ok');
+  await after();
+  const del = callsOf('deleteForever', mark).map((c) => c.params);
+  check('101b (R3b): com a 3 da Lixeira aberta, a caixa muda e a lista recarrega no online: nenhum apagar de vez da 3 (as 5 ficam)', !del.some((p) => p.uids.includes(3)) && JSON.stringify(m.data.Trash.uids) === '[1,2,3,4,5]', { modal, del, left: m.data.Trash.uids });
+  // A seleção sai sem anunciar
+  m = base();
+  await fresh(m);
+  await selAll();
+  await sleep(400);
+  const sel = (await smoke()).selection;
+  boxTo(m, NEWBOX);
+  send('account', { name: 'Teste', box: NEWBOX });
+  await sleep(500);
+  s = await smoke();
+  check('101c: 10 marcadas e a caixa muda: a seleção sai sem anunciar "Seleção limpa"', sel.count === 10 && s.selection.count === 0 && !s.selection.mode && !/Seleção limpa/.test(s.selection.status || ''), { before: sel.count, after: s.selection, });
+  // A página que chega da caixa de antes (o pedido saiu antes de o motor trocar): não entra; o online traz a nova
+  m = base();
+  await fresh(m);
+  mark = calls.length;
+  send('account', { name: 'Teste', box: NEWBOX });
+  await sleep(300);
+  await settle();
+  s = await smoke();
+  check('101d: a página da caixa de antes, depois da troca, não entra (lista vazia, carregando, sem caixa)', callsOf('list', mark).length >= 1 && s.messages.length === 0 && s.loading === true && s.box.list === null, { lists: callsOf('list', mark).length, n: s.messages.length, loading: s.loading, box: s.box });
+  boxTo(m, NEWBOX);
+  mark = calls.length;
+  send('state', { state: 'connecting' });
+  await sleep(200);
+  send('state', { state: 'online' });
+  await sleep(300);
+  await settle();
+  s = await smoke();
+  check('101d: a volta ao online pede de novo e a lista vem da caixa nova', s.messages.length === 10 && s.box.list === NEWBOX && !s.loading, { n: s.messages.length, box: s.box, loading: s.loading, lists: callsOf('list', mark).map((c) => c.params), retired: await js('state.retiredBoxes ? [...state.retiredBoxes] : null') });
+  // O lote em curso (pedaços de 4) quando a caixa muda: os pedaços que faltam não vão
+  m = batchModel({ info: { platform: 'darwin', batchChunk: 4 }, wait: { move: 400 }, data: { INBOX: { uids: range(1, 10) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } } });
+  await fresh(m);
+  await selAll();
+  await sleep(150);
+  mark = calls.length;
+  await key('e', {}, '#list');
+  await sleep(150);
+  boxTo(m, NEWBOX);
+  send('account', { name: 'Teste', box: NEWBOX });
+  await sleep(900);
+  await settle();
+  const moves = callsOf('move', mark).map((c) => c.params);
+  const ts = await toastNodes();
+  check(`101e: lote de 10 (pedaços de 4) e a caixa muda no 1º pedaço: o 2º e o 3º não vão; "Arquivadas 4 de 10 mensagens. As outras ficaram na pasta: ${BOX_GONE}"`, moves.length === 1 && JSON.stringify(m.data.Archive.uids.length) === '4' && ts.some((t) => t.text === `Arquivadas 4 de 10 mensagens. As outras ficaram na pasta: ${BOX_GONE}` && t.error), { moves: moves.length, archived: m.data.Archive.uids.length, ts });
+}
+
+// 102. UIDVALIDITY nova com o leitor aberto; o guarda do apagar de vez pelo leitor
+async function scenario102() {
+  console.log('== 102. UIDVALIDITY nova fecha o leitor; o apagar de vez pelo leitor leva a caixa e a UIDVALIDITY de quando a mensagem abriu');
+  let m = batchModel({ data: { INBOX: { uids: range(1, 10) }, Archive: { uids: [] }, Trash: { uids: range(1, 5) }, Spam: { uids: [] }, Big: { uids: [] } } });
+  await fresh(m);
+  await click('#list .msg[data-uid="7"]');
+  await settle();
+  const before = await smoke();
+  m.data.INBOX.v = '2';
+  await js('loadList({ keep: true }); true');
+  await settle();
+  let s = await smoke();
+  check('102a: UIDVALIDITY nova com a 7 aberta: a recarga fecha o leitor e a lista é a nova', before.openUid === 7 && s.openUid === null && s.messages.length === 10, { before: before.openUid, after: s.openUid, n: s.messages.length });
+  // O motor manda a UIDVALIDITY e a caixa com a mensagem aberta; a lista à vista passa a dizer outras sem fechar o
+  // leitor (o que uma corrida faria): o apagar de vez leva as da mensagem
+  const openWith = (extra) => async (p) => ({ ok: true, value: { ...summary(p.uid), folder: p.folder, text: 'Olá', html: null, attachments: [], messageId: `<m${p.uid}@exemplo.test>`, references: [], keywords: [], ...extra } });
+  for (const [tag, extra] of [['com as da resposta do motor', { uidValidity: '1', box: TEST_BOX }], ['sem elas na resposta (as da lista de quando abriu)', {}]]) {
+    m = batchModel({ data: { INBOX: { uids: [] }, Archive: { uids: [] }, Trash: { uids: range(1, 5) }, Spam: { uids: [] }, Big: { uids: [] } } });
+    m.handlers.open = openWith(extra);
+    await fresh(m);
+    await openFolder('Trash');
+    await click('#list .msg[data-uid="4"]');
+    await settle();
+    await js(`state.list.uidValidity = '9'; state.list.box = '${NEWBOX}'; true`);
+    const mark = calls.length;
+    await key('Delete', {}, 'body');
+    await sleep(250);
+    await click('#confirm-ok');
+    await after();
+    const del = callsOf('deleteForever', mark).map((c) => c.params);
+    check(`102b: apagar de vez pelo leitor ${tag}: uidValidity "1" e a caixa de quando a 4 abriu, não as da lista de agora`, del.length === 1 && JSON.stringify(del[0]) === JSON.stringify({ folder: 'Trash', uids: [4], uidValidity: '1', box: TEST_BOX }), del);
+  }
+}
+
+// ---------- 104–107. A troca de caixa no lote de lidas/estrela, no editor, no renomear em voo e no apagar de vez do
+// lote (1.7, revisão do delta da W4: delta-email-1 a 4; sondas RF1–RF4 do refutador) ----------
+const UNDO_GONE = 'Não dá mais para desfazer: a conta mudou de servidor ou de usuário.';
+/** A conta muda de caixa: o modelo passa a responder da nova (como o motor depois do configure) e a tela recebe o 'account'. */
+function swapBox(m, box = NEWBOX) {
+  boxTo(m, box);
+  send('account', { name: 'Teste', box });
+}
+/** ⌘Z fora de campos (a página é 'darwin' no batchModel). */
+async function cmdZ() {
+  await js('document.activeElement && document.activeElement.blur(); true');
+  await key('z', { metaKey: true }, 'body');
+  await after();
+}
+
+// 104. delta-email-1: o "Desfazer" do lote de lidas/estrela é da caixa do gesto
+async function scenario104() {
+  console.log('== 104. lidas/estrela em lote × troca de caixa: o aviso que nasce depois dela fica sem "Desfazer" (nem ⌘Z)');
+  const unseen = () => Object.fromEntries(range(1, 10).map((u) => [`INBOX:${u}`, { seen: false }]));
+  // (a) U e (s) S em pedaços de 4, a troca durante o 1º
+  for (const [tag, k, flags, what] of [['a', 'u', unseen(), 'Marcadas como lidas'], ['s', 's', {}, 'Estrela em']]) {
+    const m = batchModel({ info: { platform: 'darwin', batchChunk: 4 }, wait: { setFlags: 400 }, flags });
+    await fresh(m);
+    await selAll();
+    await sleep(200);
+    const mark = calls.length;
+    await key(k, {}, '#list');
+    await sleep(150);
+    swapBox(m);
+    await sleep(1500);
+    await settle();
+    const u = await undoState();
+    const text = `${what} 4 de 10 mensagens. As outras ficaram como estavam: ${BOX_GONE}`;
+    const t = u.toasts.find((x) => x.text === text);
+    const sent = callsOf('setFlags', mark).length;
+    const back = calls.length;
+    if (t && t.undo) await clickUndo(t.text);
+    await cmdZ();
+    const again = callsOf('setFlags', back).map((c) => c.params);
+    check(`104${tag}: ${k === 'u' ? 'lidas' : 'estrela'} em pedaços de 4 e a troca no 1º: só o 1º vai, "${text}" sem "Desfazer" (undo null), e nem o clique nem o ⌘Z mandam setFlags`, sent === 1 && !!t && !t.undo && t.error && u.undo === null && again.length === 0, { sent, toast: t || u.toasts, undo: u.undo, again });
+  }
+  // (b) um pedaço só, no motor durante a troca: o aviso de sucesso nasce depois dela
+  let m = batchModel({ wait: { setFlags: 600 }, flags: unseen() });
+  await fresh(m);
+  await selAll();
+  await sleep(200);
+  let mark = calls.length;
+  await key('u', {}, '#list');
+  await sleep(150);
+  swapBox(m);
+  await sleep(1200);
+  await settle();
+  let u = await undoState();
+  const tb = u.toasts.find((x) => x.text === '10 mensagens marcadas como lidas');
+  let back = calls.length;
+  await cmdZ();
+  check('104b: um pedaço só no motor durante a troca: "10 mensagens marcadas como lidas" sem "Desfazer" (undo null) e o ⌘Z não manda setFlags', callsOf('setFlags', mark).length === 1 && !!tb && !tb.undo && u.undo === null && callsOf('setFlags', back).length === 0, { toast: tb || u.toasts, undo: u.undo, again: callsOf('setFlags', back).map((c) => c.params) });
+  // (c) o "Desfazer" que já estava na tela, acionado depois da troca (corrida: o botão já tinha saído da fila)
+  m = batchModel({ flags: unseen() });
+  await fresh(m);
+  await selAll();
+  await sleep(200);
+  await key('u', {}, '#list');
+  await after();
+  const ready = (await undoState()).toasts.some((x) => x.text === '10 mensagens marcadas como lidas' && x.undo);
+  await js(`(() => { window.__w5undo = Array.from(document.querySelectorAll('#toasts .toast-action')).pop() || null; return true; })()`);
+  swapBox(m);
+  await sleep(300);
+  mark = calls.length;
+  const fired = await js(`(() => { const b = window.__w5undo; if (!b) return false; b.disabled = false; b.click(); return true; })()`);
+  await after();
+  let ts = await toastNodes();
+  check(`104c: o "Desfazer" de antes da troca, acionado depois dela: "${UNDO_GONE}" e nenhum setFlags`, ready && fired && callsOf('setFlags', mark).length === 0 && ts.some((t) => t.text === UNDO_GONE && t.error), { ready, fired, again: callsOf('setFlags', mark).map((c) => c.params), ts });
+  // (d) controle: sem troca, o "Desfazer" (⌘Z) tira o \Seen das 10
+  m = batchModel({ flags: unseen() });
+  await fresh(m);
+  await selAll();
+  await sleep(200);
+  await key('u', {}, '#list');
+  await after();
+  u = await undoState();
+  const td = u.toasts.find((x) => x.text === '10 mensagens marcadas como lidas');
+  back = calls.length;
+  await cmdZ();
+  const undone = callsOf('setFlags', back).map((c) => c.params);
+  check('104d (controle): sem troca, o aviso tem "Desfazer" e o ⌘Z manda o setFlags que tira o \\Seen das 10', !!td && td.undo && u.undo === '10 mensagens marcadas como lidas' && undone.length === 1 && arr(sortNum(undone[0].uids)) === arr(range(1, 10)) && arr(undone[0].remove) === arr(['\\Seen']), { toast: td, undo: u.undo, undone });
+  // (e) controle: estrela em pedaços de 4 sem troca, o clique no "Desfazer" vai
+  m = batchModel({ info: { platform: 'darwin', batchChunk: 4 } });
+  await fresh(m);
+  await selAll();
+  await sleep(200);
+  await key('s', {}, '#list');
+  await after();
+  ts = await toastNodes();
+  const te = ts.find((t) => t.text === 'Estrela em 10 mensagens');
+  back = calls.length;
+  if (te) await clickUndo(te.text);
+  await after();
+  const unstar = callsOf('setFlags', back).map((c) => c.params);
+  check('104e (controle): estrela em pedaços de 4 sem troca: "Estrela em 10 mensagens" com "Desfazer", e o clique tira o \\Flagged das 10', !!te && te.action === 'Desfazer' && unstar.length === 3 && arr(sortNum(unstar.flatMap((p) => p.uids))) === arr(range(1, 10)) && unstar.every((p) => arr(p.remove) === arr(['\\Flagged'])), { te: te || ts, unstar });
+}
+
+// 105. delta-email-2: o editor de responder/encaminhar perde o original quando a conta muda de caixa
+async function scenario105() {
+  console.log('== 105. editor de encaminhar/responder × troca de caixa: o original não vai (Enviar e Enviar mais tarde); o agendado mantém os anexos');
+  const mk = () => {
+    const m = batchModel();
+    const files = [{ id: 'a1', filename: 'a.pdf', contentType: 'application/pdf', size: 10, inline: false }, { id: 'a2', filename: 'b.pdf', contentType: 'application/pdf', size: 10, inline: false }];
+    m.handlers.open = async (p) => ({ ok: true, value: { ...summary(p.uid), folder: p.folder, text: 'Olá', html: null, attachments: p.uid === 7 ? files : [], messageId: `<m${p.uid}@exemplo.test>`, references: [], keywords: [], uidValidity: '1', box: m.box || TEST_BOX } });
+    m.handlers.send = async () => ({ ok: true, value: { messageId: '<x@exemplo.test>', savedToSent: null, sentSaved: false, signature: 'none' } });
+    m.handlers.schedule = async (p) => ({ ok: true, value: p.sendAt === 'now' ? { id: 'j1', sent: true, signature: 'none' } : { id: 'j1', sendAt: p.sendAt } });
+    return m;
+  };
+  const editor = () => js(`(() => { const c = state.compose; const n = document.getElementById('compose-box-note'); return { open: !!c, forward: c ? c.forward : null, replyTo: c ? c.replyTo : null, inReplyTo: c ? c.inReplyTo : null, files: c ? c.attachments.map((f) => f.token) : [], chips: Array.from(document.querySelectorAll('#compose .file-chip'), (x) => x.textContent), note: n && !n.hidden ? n.textContent : null }; })()`);
+  const handFile = () => js(`(() => { state.compose.attachments.push({ token: 'mao1', name: 'mao.pdf', size: 10 }); renderComposeFiles(); return true; })()`);
+  const msgOf = (method, mark) => callsOf(method, mark).map((c) => c.params && c.params.message).filter(Boolean);
+  /** Abre a 7 (2 anexos), f ou r, põe um anexo à mão e, com change, troca a caixa. */
+  const start = async (k, change) => {
+    const m = mk();
+    await fresh(m);
+    await click('#list .msg[data-uid="7"]');
+    await settle();
+    await key(k, {}, 'body');
+    await sleep(300);
+    await handFile();
+    const before = await editor();
+    if (change) {
+      swapBox(m);
+      await sleep(400);
+    }
+    if (k === 'f') await setValue('#c-to', 'bruno@exemplo.test');
+    return before;
+  };
+  const later = async () => {
+    await click('#compose-later');
+    await sleep(250);
+    await click('#sched-ok');
+    await after();
+  };
+  const NOTE_F = 'A conta mudou de servidor ou de usuário: os anexos do original não vão mais.';
+  const NOTE_R = 'A conta mudou de servidor ou de usuário: a mensagem respondida não vai ficar marcada como respondida.';
+  const HAND = arr([{ token: 'mao1' }]);
+  // (a) encaminhar + troca + Enviar
+  let before = await start('f', true);
+  let e = await editor();
+  let mark = calls.length;
+  await click('#compose-send');
+  await after();
+  let sent = msgOf('send', mark);
+  check('105a: encaminhar aberto e a troca: o chip "+ 2 anexos do original" sai, o aviso fica no editor e o Enviar leva só o anexo posto à mão (forward null)', !!before.forward && before.chips.includes('+ 2 anexos do original') && e.open && e.forward === null && !e.chips.some((c) => /do original/.test(c)) && e.note === NOTE_F && sent.length === 1 && sent[0].forward === null && sent[0].replyTo === null && arr(sent[0].attachments) === HAND, { before, e, sent });
+  // (b) encaminhar + troca + Enviar mais tarde (o stageForward copiaria da caixa nova)
+  await start('f', true);
+  mark = calls.length;
+  await later();
+  let sched = msgOf('schedule', mark);
+  check('105b: encaminhar e a troca: o Enviar mais tarde também vai sem forward, com o anexo posto à mão', sched.length === 1 && sched[0].forward === null && arr(sched[0].attachments) === HAND, sched);
+  // (c) responder + troca + Enviar: In-Reply-To fica, replyTo (o \Answered) não
+  await start('r', true);
+  e = await editor();
+  mark = calls.length;
+  await click('#compose-send');
+  await after();
+  sent = msgOf('send', mark);
+  check('105c: resposta aberta e a troca: o aviso diz que a respondida não fica marcada; o Enviar vai sem replyTo, com o In-Reply-To e o anexo à mão', e.replyTo === null && e.inReplyTo === '<m7@exemplo.test>' && e.note === NOTE_R && sent.length === 1 && sent[0].replyTo === null && sent[0].inReplyTo === '<m7@exemplo.test>' && arr(sent[0].attachments) === HAND, { e, sent });
+  // (d) responder + troca + Enviar mais tarde
+  await start('r', true);
+  mark = calls.length;
+  await later();
+  sched = msgOf('schedule', mark);
+  check('105d: resposta e a troca: o Enviar mais tarde vai sem replyTo', sched.length === 1 && sched[0].replyTo === null && sched[0].inReplyTo === '<m7@exemplo.test>', sched);
+  // (e) controle: sem troca, forward e replyTo vão (Enviar e Enviar mais tarde), sem aviso
+  before = await start('f', false);
+  mark = calls.length;
+  await click('#compose-send');
+  await after();
+  sent = msgOf('send', mark);
+  await start('r', false);
+  e = await editor();
+  const markR = calls.length;
+  await later();
+  sched = msgOf('schedule', markR);
+  check('105e (controle): sem troca, o Enviar leva forward { INBOX, 7 } e o agendar da resposta leva replyTo { INBOX, 7 }, sem aviso', before.note === null && e.note === null && sent.length === 1 && arr(sent[0].forward) === arr({ folder: 'INBOX', uid: 7 }) && sched.length === 1 && arr(sched[0].replyTo) === arr({ folder: 'INBOX', uid: 7 }), { sent, sched, note: [before.note, e.note] });
+  // (f) o editor de um agendado (Editar): os anexos copiados ao agendar ficam; só o replyTo sai
+  const job = `openCompose({ mode: 'job', job: { id: 'j1', sendAt: Date.now() + 3600000, canceled: false }, to: 'ana@exemplo.test', subject: 'Re: Mensagem 7', text: 'Oi', inReplyTo: '<m7@exemplo.test>', references: ['<m7@exemplo.test>'], replyTo: { folder: 'INBOX', uid: 7 }, attachments: [{ token: 'ja1', name: 'a.pdf', size: 10 }, { token: 'ja2', name: 'b.pdf', size: 10 }], messageId: '<j1@exemplo.test>', jobKind: 'reply', focus: 'body' }).then(() => true)`;
+  for (const change of [true, false]) {
+    const m = mk();
+    await fresh(m);
+    await js(job);
+    await sleep(200);
+    if (change) {
+      swapBox(m);
+      await sleep(400);
+    }
+    e = await editor();
+    mark = calls.length;
+    await click('#compose-send');
+    await after();
+    const now = callsOf('schedule', mark).map((c) => c.params);
+    const msg = now.length ? now[0].message : null;
+    const files = arr([{ token: 'ja1' }, { token: 'ja2' }]);
+    if (change) check('105f: editor de um agendado e a troca: os anexos copiados ao agendar ficam (ja1, ja2), o aviso da resposta aparece e o Enviar vai sem replyTo', arr(e.files) === arr(['ja1', 'ja2']) && e.replyTo === null && e.note === NOTE_R && now.length === 1 && now[0].sendAt === 'now' && now[0].jobId === 'j1' && arr(msg.attachments) === files && msg.replyTo === null && msg.forward === null, { e, now });
+    else check('105f (controle): editor de um agendado sem troca: os anexos e o replyTo { INBOX, 7 } vão', e.note === null && now.length === 1 && arr(msg.attachments) === files && arr(msg.replyTo) === arr({ folder: 'INBOX', uid: 7 }), { e, now });
+  }
+}
+
+// 106. delta-email-3: renomear/criar pasta com o pedido no motor durante a troca de caixa
+async function scenario106() {
+  console.log('== 106. renomear/criar pasta com o pedido no motor × troca de caixa: o resultado fala, sem "Nada foi feito na pasta."');
+  const flash = () => js(`!!document.querySelector('#folders .folder.flash')`);
+  const texts = async () => (await undoState()).toasts.map((t) => t.text);
+  /** Salva o modal aberto com o nome, troca a caixa com o pedido no motor e espera o resultado. */
+  const inFlight = async (m, name, match) => {
+    await setValue('#folder-name', name);
+    await click('#folder-ok');
+    await sleep(150);
+    const busy = await js(`(document.getElementById('folder-ok') || {}).textContent || null`);
+    swapBox(m);
+    await sleep(200);
+    const mid = { modal: (await smoke()).modal, toasts: await texts() };
+    await waitUntil(async () => (await texts()).some((t) => match.test(t)), 5000);
+    await sleep(300);
+    const lit = await flash();
+    await settle();
+    return { busy, mid, lit, modal: (await smoke()).modal, toasts: await texts() };
+  };
+  // (a) renomear
+  let m = folderModel();
+  m.delay = (method) => (method === 'renameFolder' ? 800 : 0);
+  await fresh(m);
+  await rowMore('Big');
+  await menuPick('Renomear ou mover…');
+  await settle();
+  let r = await inFlight(m, 'Big2', /Big2/);
+  const RENAMED = 'O servidor renomeou a pasta “Big2”, mas a conta mudou de servidor ou de usuário enquanto isso. Confira as pastas.';
+  check(`106a: renomear com o pedido no motor e a troca: o modal fica até a resposta, nunca "${BOX_CLOSED}" nem "Pasta “Big2” renomeada"; "${RENAMED}" e a pasta não pisca`, r.busy === 'Salvando…' && r.mid.modal === 'folder-rename' && !r.mid.toasts.includes(BOX_CLOSED) && r.modal === null && !r.toasts.includes(BOX_CLOSED) && !r.toasts.includes('Pasta “Big2” renomeada') && r.toasts.includes(RENAMED) && !r.lit && callsOf('renameFolder').length === 1, r);
+  // (b) nova pasta
+  m = folderModel();
+  m.delay = (method) => (method === 'createFolder' ? 800 : 0);
+  await fresh(m);
+  await js(`folderModal({ mode: 'create' }); true`);
+  await sleep(200);
+  r = await inFlight(m, 'Nova', /Nova/);
+  const CREATED = 'O servidor criou a pasta “Nova”, mas a conta mudou de servidor ou de usuário enquanto isso. Confira as pastas.';
+  check(`106b: nova pasta com o pedido no motor e a troca: "${CREATED}", sem "${BOX_CLOSED}" nem "Pasta “Nova” criada", e a pasta não pisca`, r.busy === 'Criando…' && r.mid.modal === 'folder-create' && r.modal === null && !r.toasts.includes(BOX_CLOSED) && !r.toasts.includes('Pasta “Nova” criada') && r.toasts.includes(CREATED) && !r.lit && callsOf('createFolder').length === 1, r);
+  // (c) o pedido em voo que falha depois da troca: o modal fecha e o erro vai no aviso (sem o "Nada foi feito")
+  m = folderModel();
+  m.delay = (method) => (method === 'renameFolder' ? 800 : 0);
+  m.handlers.renameFolder = () => ({ ok: false, error: { code: 'unknown', message: 'O servidor recusou.' } });
+  await fresh(m);
+  await rowMore('Big');
+  await menuPick('Renomear ou mover…');
+  await settle();
+  r = await inFlight(m, 'Big2', /recusou/);
+  check('106c: o pedido em voo falha depois da troca: o modal fecha com "Não foi possível renomear a pasta: O servidor recusou.", sem o "Nada foi feito na pasta."', r.modal === null && r.toasts.includes('Não foi possível renomear a pasta: O servidor recusou.') && !r.toasts.includes(BOX_CLOSED), r);
+  // (d) controle: o modal aberto sem pedido fecha com o aviso de sempre
+  m = folderModel();
+  await fresh(m);
+  await rowMore('Big');
+  await menuPick('Renomear ou mover…');
+  await settle();
+  swapBox(m);
+  await sleep(600);
+  let s = await smoke();
+  check(`106d (controle): sem pedido em voo, a troca fecha o modal com "${BOX_CLOSED}"`, s.modal === null && s.toasts.includes(BOX_CLOSED) && callsOf('renameFolder').length === 0, { modal: s.modal, toasts: s.toasts });
+  // (e) controle: sem troca, "Pasta “Big2” renomeada" e a pasta pisca
+  m = folderModel();
+  m.delay = (method) => (method === 'renameFolder' ? 400 : 0);
+  await fresh(m);
+  await rowMore('Big');
+  await menuPick('Renomear ou mover…');
+  await settle();
+  await setValue('#folder-name', 'Big2');
+  await click('#folder-ok');
+  await waitUntil(async () => (await texts()).includes('Pasta “Big2” renomeada'), 5000);
+  await sleep(300);
+  const lit = await flash();
+  await settle();
+  s = await smoke();
+  check('106e (controle): sem troca, "Pasta “Big2” renomeada" e a pasta pisca', s.modal === null && s.toasts.includes('Pasta “Big2” renomeada') && lit, { modal: s.modal, toasts: s.toasts, lit });
+}
+
+// 107. delta-email-4: o "Apagar de vez?" do lote preso à caixa da seleção
+async function scenario107() {
+  console.log('== 107. "Apagar de vez?" do lote × troca de caixa: a pergunta fecha com o aviso; a corrida avisa; nenhum deleteForever');
+  const trash = () => batchModel({ data: { INBOX: { uids: [] }, Archive: { uids: [] }, Trash: { uids: range(1, 10) }, Spam: { uids: [] }, Big: { uids: [] } } });
+  const ask = async (m) => {
+    await fresh(m);
+    await openFolder('Trash');
+    await selAll();
+    await sleep(200);
+    const mark = calls.length;
+    await key('Delete', {}, '#list');
+    await sleep(400);
+    return { mark, asked: (await smoke()).modal };
+  };
+  // (a) a pergunta aberta e a troca
+  let m = trash();
+  let { mark, asked } = await ask(m);
+  swapBox(m);
+  await sleep(500);
+  await settle();
+  let s = await smoke();
+  const had = await js(`!!document.getElementById('confirm-ok')`);
+  if (had) await click('#confirm-ok');
+  await after();
+  let del = callsOf('deleteForever', mark).map((c) => c.params);
+  check(`107a: "Apagar de vez?" do lote aberto e a troca: a pergunta fecha com "${BOX_CLOSED}" e nada é apagado`, asked === 'confirm' && s.modal === null && s.toasts.includes(BOX_CLOSED) && del.length === 0 && m.data.Trash.uids.length === 10, { asked, modal: s.modal, had, toasts: s.toasts, del, left: m.data.Trash.uids.length });
+  // (b) corrida: a caixa muda entre o fechar da pergunta e o confirmar (o epoch muda sem o onBoxChanged passar por ela)
+  m = trash();
+  ({ mark, asked } = await ask(m));
+  await js('state.boxEpoch++; true');
+  await click('#confirm-ok');
+  await after();
+  s = await smoke();
+  del = callsOf('deleteForever', mark).map((c) => c.params);
+  check(`107b: confirmado com a caixa já outra (corrida): "${BOX_GONE}" e nenhum deleteForever`, asked === 'confirm' && s.toasts.includes(BOX_GONE) && del.length === 0 && m.data.Trash.uids.length === 10, { asked, toasts: s.toasts, del, left: m.data.Trash.uids.length });
+  // (c) a troca enquanto resolve as conversas (thread lento): sem pergunta, com o aviso
+  m = batchModel({ conversations: true, data: { INBOX: { uids: [] }, Archive: { uids: [] }, Trash: { uids: range(1, 60) }, Spam: { uids: [] }, Big: { uids: [] } } });
+  threadOn(m, 'Trash', [60, 58, 5], 'ta');
+  threadOn(m, 'Trash', [59, 57, 3], 'tb');
+  m.wait.thread = 800;
+  await fresh(m);
+  await openFolder('Trash');
+  await realClick(60, ['meta']);
+  await realClick(59, ['meta']);
+  mark = calls.length;
+  await key('Delete', {}, '#list');
+  await sleep(250);
+  swapBox(m);
+  await sleep(1500);
+  await settle();
+  s = await smoke();
+  del = callsOf('deleteForever', mark).map((c) => c.params);
+  check(`107c: a troca enquanto resolve as conversas: sem pergunta, "${BOX_CLOSED}" e nenhum deleteForever`, callsOf('thread', mark).length >= 1 && s.modal === null && s.toasts.includes(BOX_CLOSED) && del.length === 0 && m.data.Trash.uids.length === 60, { threads: callsOf('thread', mark).length, modal: s.modal, toasts: s.toasts, del });
+  // (d) controle: sem troca, a pergunta confirmada apaga as 10
+  m = trash();
+  ({ mark, asked } = await ask(m));
+  await click('#confirm-ok');
+  await after();
+  del = callsOf('deleteForever', mark).map((c) => c.params);
+  check('107d (controle): sem troca, a pergunta confirmada apaga as 10', asked === 'confirm' && del.length === 1 && arr(sortNum(del[0].uids)) === arr(range(1, 10)) && m.data.Trash.uids.length === 0, { asked, del });
+}
+
+// 108. w5-rev-1: a troca de caixa com o "Descartar o rascunho atual?" aberto — o preset é da caixa de antes
+async function scenario108() {
+  console.log('== 108. encaminhar/responder com o "Descartar o rascunho atual?" aberto × troca de caixa: o original não vai');
+  const files = [{ id: 'a1', filename: 'a.pdf', contentType: 'application/pdf', size: 10, inline: false }, { id: 'a2', filename: 'b.pdf', contentType: 'application/pdf', size: 10, inline: false }];
+  const editor = () => js(`(() => { const c = state.compose; const n = document.getElementById('compose-box-note'); return { forward: c ? c.forward : null, replyTo: c ? c.replyTo : null, chips: Array.from(document.querySelectorAll('#compose .file-chip'), (x) => x.textContent), note: n && !n.hidden ? n.textContent : null, body: field('body').value.slice(0, 40) }; })()`);
+  /** Rascunho com texto, a 7 (2 anexos) aberta, o botão do leitor, a troca com a pergunta aberta, a resposta e o Enviar. */
+  const run = async (action, { swap = true, answer = 'ok' } = {}) => {
+    const m = batchModel();
+    m.handlers.open = async (p) => ({ ok: true, value: { ...summary(p.uid), folder: p.folder, text: 'Olá', html: null, attachments: p.uid === 7 ? files : [], messageId: `<m${p.uid}@exemplo.test>`, references: [], keywords: [], uidValidity: '1', box: m.box || TEST_BOX } });
+    m.handlers.send = async () => ({ ok: true, value: { messageId: '<x@exemplo.test>', savedToSent: null, sentSaved: false, signature: 'none' } });
+    await fresh(m);
+    await js(`openCompose({ mode: 'new' }).then(() => true)`);
+    await sleep(150);
+    await setValue('#c-subject', 'Rascunho'); // sem assunto o Enviar perguntaria
+    await setValue('#c-body', 'rascunho que a pessoa escrevia');
+    await click('#list .msg[data-uid="7"]');
+    await settle();
+    await click(`#reader-actions [data-action="${action}"]`);
+    await sleep(300);
+    const asked = (await smoke()).modal;
+    if (swap) {
+      swapBox(m);
+      await sleep(500);
+      await settle();
+    }
+    const still = (await smoke()).modal;
+    await click(answer === 'ok' ? '#confirm-ok' : '#confirm-cancel');
+    await sleep(300);
+    const e = await editor();
+    await setValue('#c-to', 'bruno@exemplo.test');
+    const mark = calls.length;
+    await click('#compose-send');
+    await after();
+    const sent = callsOf('send', mark).map((c) => c.params && c.params.message).filter(Boolean);
+    return { asked, still, e, sent: sent.map((s) => ({ forward: s.forward, replyTo: s.replyTo, inReplyTo: s.inReplyTo })) };
+  };
+  const waited = (r) => r.asked === 'confirm' && r.still === 'confirm' && r.sent.length === 1;
+  let r = await run('forward');
+  check('108a: encaminhar esperando a pergunta durante a troca: o editor nasce sem o chip e com o aviso, e o envio vai sem forward', waited(r) && r.e.forward === null && !r.e.chips.some((c) => /do original/.test(c)) && r.e.note === 'A conta mudou de servidor ou de usuário: os anexos do original não vão mais.' && r.sent[0].forward === null && r.sent[0].replyTo === null, r);
+  for (const [n, action] of [['b', 'reply'], ['c', 'replyAll']]) {
+    r = await run(action);
+    check(`108${n}: ${action === 'reply' ? 'responder' : 'responder a todos'} esperando a pergunta durante a troca: o aviso aparece e o envio vai sem replyTo, com o In-Reply-To`, waited(r) && r.e.replyTo === null && r.e.note === 'A conta mudou de servidor ou de usuário: a mensagem respondida não vai ficar marcada como respondida.' && r.sent[0].replyTo === null && r.sent[0].inReplyTo === '<m7@exemplo.test>', r);
+  }
+  r = await run('forward', { swap: false });
+  check('108d (controle): sem troca, a pergunta confirmada leva forward { INBOX, 7 }, sem aviso', waited(r) && r.e.note === null && r.e.chips.includes('+ 2 anexos do original') && r.sent[0].forward && r.sent[0].forward.folder === 'INBOX' && r.sent[0].forward.uid === 7, r);
+  r = await run('forward', { answer: 'cancel' });
+  check('108e (controle): a troca e Cancelar: fica o rascunho de antes, sem aviso, que sai sem forward', waited(r) && r.e.note === null && /^rascunho/.test(r.e.body) && r.sent[0].forward === null, r);
+}
+
+// 109. w5-rev-3: a troca de caixa durante a recarga das pastas do "Nova pasta…" do "Mover para…"
+async function scenario109() {
+  console.log('== 109. "Mover para…" → "Nova pasta…" × troca de caixa na recarga das pastas: nenhum move sai');
+  const CHANGED = 'A conta mudou de servidor ou de usuário enquanto isso. Confira as pastas.';
+  const run = async (how, swap) => {
+    const m = folderModel();
+    const moves = [];
+    m.handlers.move = (p) => {
+      moves.push(p);
+      return { ok: true, value: { to: p.to.folder || p.to, uidValidity: null, map: null, box: m.box || TEST_BOX } };
+    };
+    await fresh(m);
+    await click('#list .msg[data-uid="3"]');
+    await settle();
+    if (how === 'key') await key('v', {}, 'body');
+    else await click('#reader-actions [data-action="moveTo"]');
+    await sleep(300);
+    await click('#fpick-new');
+    await sleep(300);
+    await setValue('#folder-name', 'Nova');
+    m.delay = (method) => (method === 'folders' ? 1200 : 0);
+    const mark = calls.length;
+    await click('#folder-ok');
+    await waitUntil(async () => callsOf('folders', mark).length > 0, 3000);
+    await sleep(150);
+    if (swap) swapBox(m);
+    await sleep(1800);
+    m.delay = null;
+    await settle();
+    return { created: callsOf('createFolder', mark).length, moves, toasts: (await undoState()).toasts.map((t) => t.text) };
+  };
+  for (const [n, how] of [['a', 'button'], ['b', 'key']]) {
+    const r = await run(how, true);
+    check(`109${n}: ${how === 'key' ? 'tecla V' : 'botão Mover'} → Nova pasta…, a troca na recarga das pastas: criada uma vez, nenhum move e "${CHANGED}"`, r.created === 1 && r.moves.length === 0 && r.toasts.includes(CHANGED), r);
+  }
+  const r = await run('button', false);
+  check('109c (controle): sem troca, cria e move a 3 para a pasta nova', r.created === 1 && r.moves.length === 1 && arr(r.moves[0].uids) === arr([3]) && r.moves[0].to.folder === 'Nova' && !r.toasts.includes(CHANGED), r);
+}
+
 async function main() {
   win = new BrowserWindow({ show: false, width: 1100, height: 700, webPreferences: { preload: path.join(ROOT, 'src/preload/mail.js'), contextIsolation: true, sandbox: true } });
   console.log(`== tela de: ${ROOT}`);
   // MAIL_SCREEN_ONLY=22,24 roda só esses cenários (depuração)
   const only = (process.env.MAIL_SCREEN_ONLY || '').split(',').filter(Boolean);
-  for (const scenario of [scenario1, scenario2, scenario3, scenario4, scenario5, scenario6, scenario7, scenario8, scenario9, scenario10, scenario11, scenario12, scenario13, scenario14, scenario15, scenario16, scenario17, scenario18, scenario19, scenario20, scenario21, scenario22, scenario23, scenario24, scenario25, scenario26, scenario27, scenario28, scenario29, scenario30, scenario31, scenario32, scenario33, scenario34, scenario35, scenario36, scenario37, scenario38, scenario39, scenario40, scenario41, scenario42, scenario43, scenario44, scenario45, scenario46, scenario47, scenario48, scenario49, scenario50, scenario51, scenario52, scenario53, scenario54, scenario55, scenario56, scenario57, scenario58, scenario59, scenario60, scenario61, scenario62]) {
-    if (only.length && !only.includes(scenario.name.replace('scenario', ''))) continue;
+  for (const scenario of [scenario1, scenario2, scenario3, scenario4, scenario5, scenario6, scenario7, scenario8, scenario9, scenario10, scenario11, scenario12, scenario13, scenario14, scenario15, scenario16, scenario17, scenario18, scenario19, scenario20, scenario21, scenario22, scenario23, scenario24, scenario25, scenario26, scenario27, scenario28, scenario29, scenario30, scenario31, scenario32, scenario33, scenario34, scenario35, scenario36, scenario37, scenario38, scenario39, scenario40, scenario41, scenario42, scenario43, scenario44, scenario45, scenario46, scenario47, scenario48, scenario49, scenario50, scenario51, scenario52, scenario53, scenario54, scenario55, scenario56, scenario57, scenario58, scenario59, scenario60, scenario61, scenario62, scenario63, scenario64, scenario65, scenario66, scenario67, scenario68, scenario69, scenario70, scenario71, scenario72, scenario72rest, scenario73, scenario74, scenario75, scenario76, scenario77, scenario78, scenario79, scenario80, scenario81, scenario82, scenario83, scenario90, scenario91, scenario92, scenario93, scenario94, scenario95, scenario96, scenario97, scenario98, scenario99, scenario100, scenario101, scenario102, scenario103, scenario104, scenario105, scenario106, scenario107, scenario108, scenario109]) {
+    // o 72 tem duas partes (scenario72 e scenario72rest): MAIL_SCREEN_ONLY=72 roda as duas
+    if (only.length && !only.includes(scenario.name.replace('scenario', '').replace(/rest$/, ''))) continue;
     // Uma conferência que quebra (botão que não existe numa versão antiga…) não impede as outras
     try {
       await scenario();

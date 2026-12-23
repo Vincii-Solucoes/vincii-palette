@@ -64,6 +64,7 @@ node scripts/mail-test/scheduler-test.js               # o agendador do "Enviar 
 TZ=America/New_York MAIL_SCREEN_ONLY=42,45 ./node_modules/.bin/electron scripts/mail-test/screen-test.js   # o horário de verão do agendar
 scripts/mail-test/run-mac.sh                           # smoke da interface (app em dev), com resumo
 scripts/mail-test/run-mac.sh --engine --keep           # motor + smoke, e o contêiner fica rodando
+PALETTE_SMOKE_MAIL=127.0.0.1:1993:1143:1465:1587 PALETTE_MAIL_FAKE_SAFESTORAGE=1 npm run smoke   # smoke completo + e-mail, com o resumo dos dois
 ```
 
 - `check-server.py` e `engine-test.js` fazem `palette-mail-reset` no começo e no fim (`MAIL_NO_RESET=1` pula no
@@ -180,13 +181,50 @@ scripts/mail-test/run-mac.sh --engine --keep           # motor + smoke, e o cont
   - véspera da publicação (caso 52): no Gmail (`X-GM-EXT-1`), `[Gmail]/Chats` sem atributo também é do sistema e não
     renomeia (nenhum RENAME); num servidor que não é o Gmail (Dovecot com pastas "[Gmail]/…" trazidas por imapsync,
     "[Gmail]" selecionável) elas são comuns: renomeiam, recebem subpasta e o apagar mostra o plano.
+  - (1.7) cache de anexos (caso 53): abrir e salvar duas vezes baixa a mensagem inteira uma vez só; duas de 18 MB
+    passam do teto de 30 MB (a mais antiga sai e salvar baixa de novo); sem rede, dentro do prazo, salvar continua
+    pelo cache; num motor com `PALETTE_MAIL_CACHE_TTL_MS=300`, passado o prazo sem uso salvar baixa de novo e o
+    cache solta a memória sozinho;
+  - (1.7) esvaziar a Lixeira e o Spam (casos 54–57): o plano (contagem, maior UID, UIDVALIDITY em texto, subpastas);
+    Entrada, comum, Arquivo e subpasta da Lixeira = `invalid` sem SELECT; UIDVALIDITY trocada e `expect` menor =
+    `canceled` sem STORE; a execução manda exatamente `UID STORE 1:5 +FLAGS.SILENT (\Deleted)` e `UID EXPUNGE 1:5` e
+    deixa as que chegaram depois; sem UIDPLUS, o EXPUNGE comum (que leva também a `\Deleted` de fora do escopo);
+    30 000 mensagens em fatias com toda linha de STORE/EXPUNGE abaixo de 100 bytes e o bloco adaptativo
+    (`nextEmptyChunk`, entre 250 e 20 000); `[READ-ONLY]` e PERMANENTFLAGS sem `\Deleted` recusados sem STORE,
+    `[NOPERM]` no STORE, `[THROTTLED]` (o bloco pela metade uma vez), queda no `UID EXPUNGE` (`offline`; o Continuar
+    termina), EXPUNGE que não apaga, `[Gmail]/All Mail` recusado e a fila (um `open` pedido no meio volta antes do
+    fim da fatia seguinte);
+  - (1.7) mover com o mapa (casos 58–61): com UIDPLUS o `move` devolve `{ to, uidValidity, map }` só com os pares
+    das UIDs pedidas (um par forjado fica de fora) e o "Desfazer" volta pelo mapa com UIDs novas; UID que já saiu
+    não entra (nenhuma = `map: []`); sem UIDPLUS, `map` e `uidValidity` null; `uidValidity` diferente da pasta
+    (recriada) = `stale` sem MOVE/COPY/STORE/EXPUNGE no fio e formatos ruins = `invalid`; 500 UIDs = um `UID MOVE`
+    com os 500 pares, 501 = `invalid`; no Gmail, saindo de `[Gmail]/All Mail` (`\All`) vai `UID COPY` (Lixeira,
+    marcador e o "Desfazer" do arquivar), e `\All` sem `X-GM-EXT-1` (Dovecot) é `UID MOVE`;
+  - (1.7, revisão W2) a caixa (`box`) e a contagem (casos 62–66): a caixa vem no plano, na lista, na busca, na
+    mensagem aberta e no mover; o plano feito na caixa A e executado com a conta já em B (mesma UIDVALIDITY) =
+    `canceled` sem SELECT nem STORE em B; o "Desfazer" com o mapa de A na caixa B = `stale` sem MOVE nem COPY; o
+    apagar de vez com a UIDVALIDITY da lista na Lixeira recriada (UIDs reusadas) = `stale` sem STORE (as novas
+    ficam); caixa ausente ou malformada e `uidValidity` sem caixa = `invalid`; o "Desfazer" pedido no meio de uma
+    fatia não conta a mais no motor (64); a fatia que cai no 2º bloco dá `offline` com `detail.deleted` e o
+    Continuar tira o resto (66);
+  - (1.7, revisão W3) o apagar pasta preso à caixa (caso 67): o plano traz a caixa e as subpastas; o plano de A
+    executado com a conta já em B (o mesmo caminho "Projetos", com o mesmo tanto de mensagens e uma subpasta) =
+    `canceled` "A conta mudou desde a confirmação." sem LIST das pastas, SELECT, STATUS, MOVE, STORE, EXPUNGE, DELETE
+    nem UNSUBSCRIBE em B (só o `LIST "" ""` do imapflow ao conectar; "Projetos" e a subpasta de B ficam); execução
+    sem caixa, com caixa malformada ou sem `subfolders` (ou fora do formato) = `invalid` sem comando; uma subpasta
+    criada depois do plano = `canceled` sem MOVE nem DELETE; com o plano de agora, apaga; o log só com
+    `apagar pasta: canceled (caixa)` e `(subpastas)`. Os casos 24–28 levam `subfolders` e a caixa de agora (`boxNow`).
 
   O servidor IMAP falso entende MOVE/COPY/STORE/EXPUNGE por UID e por número, e tem ganchos (`onMove`, `onCopy`,
   `folderReplies` com atraso, `maxLine`, `hangSubscribe`, `searchNo`, `storeReply`, `dropKeywords`; `threadSearch`
   avalia OR/NOT/HEADER/X-GM-THRID/THREADID/UID/KEYWORD no SEARCH e guarda as linhas em `searchLines`; `bodyPartNo`
   recusa o trecho; `searchDelay` atrasa o SEARCH de uma pasta; `addrSearch` avalia FROM/TO/CC/BCC como o Dovecot
   (contém); `add()` aceita `from`/`to`/`cc`/`bcc` no ENVELOPE, `inReplyTo`, `attach: 'alternative' | 'pdf'` e um
-  `body` ASCII servido em `BODY[n]<início>`). Cada caso roda num `try`: uma exceção conta
+  `body` ASCII servido em `BODY[n]<início>`; esvaziar: `selectReadOnly`, `dropExpungeOnce`, `expungeNoop`,
+  `throttleStoreOnce`, `onStore`, `storeDelayPerUid`; mover: COPYUID só com UIDPLUS e com a UIDVALIDITY do servidor,
+  `copyUidForge`). Os casos que precisam de outro motor o criam com o `env` do `createEngine`:
+  `PALETTE_MAIL_CACHE_TTL_MS` (só encurta o prazo de 5 min do cache de anexos), `PALETTE_MAIL_EMPTY_CHUNK` (bloco fixo
+  do esvaziar, de 1 a 20 000) e `PALETTE_MAIL_EMPTY_SLICE_MS` (só encurta a fatia de 8 s). Cada caso roda num `try`: uma exceção conta
   como falha daquele caso e os outros continuam. As operações da tela vão como o main manda (prazo = agora + o que o
   main espera − 2 s). Leva cerca de 3 min.
   `MAIL_EDGE_ONLY=1,3` roda só alguns casos. `MAIL_ENGINE=<engine.js>` (com `NODE_PATH=node_modules`) roda contra
@@ -274,7 +312,21 @@ scripts/mail-test/run-mac.sh --engine --keep           # motor + smoke, e o cont
   `otherWriter` mesmo com o `palette.json` intocado, e antes do `at`/no meio da linha/sem arquivo não; a ligação
   `store.otherWriter` → agendador com o `service.js` de verdade (agendado vencido 61 min: com outra versão espera
   você motivo `version`, sem ela segue o atraso comum); e "Nome e assinatura" salvo em "Só texto" com um `sig` de
-  versão mais nova grava nome e texto e não apaga nem o `sig` nem a pasta. Leva menos de 15 s.
+  versão mais nova grava nome e texto e não apaga nem o `sig` nem a pasta. Na 1.7: o painel de pastas recolhível
+  (seção 19: `setFoldersCollapsed` só com `{ on: booleano }`, o resto = `invalid` sem gravar nem avisar; grava só
+  `mailFoldersCollapsed`, o `prefs` chega às duas telas de e-mail e não à do WhatsApp, `mail:info.foldersCollapsed`,
+  log "painel de pastas: recolhido|ao lado"), o esvaziar (seção 20: o plano só com a pasta e `dryRun`; a fatia exige
+  `expect`, `maxUid`, `uidValidity` e `box` nos formatos certos, senão `invalid` sem RPC; a conta e o prazo são do
+  main), o mover com o mapa (seção 21: `uidValidity` só em texto de dígitos, até 20; 501 UIDs = `invalid`; o resultado
+  volta inteiro; `stale` com a frase e sem `detail`), o pedaço dos lotes da seleção (seção 22: `batchChunk` no
+  `mail:info` só no smoke e com `PALETTE_MAIL_BATCH_CHUNK` inteiro de 1 a 500), a caixa (seção 23: `uidValidity` e
+  `box` no mover e no apagar de vez, `uidValidity` sem `box` e caixa malformada = `invalid` sem RPC, o `stale` do
+  apagar de vez sem `detail`, só o `detail.deleted` inteiro chega à tela como `error.deleted`, `mail:info.box` = a
+  fórmula do `boxKey` do motor e editar o servidor manda o evento `account` com a caixa nova) e o apagar pasta preso à
+  caixa (seção 24, revisão W3: o plano vai só com `{ folder, dryRun }` e volta com a caixa; a execução leva exatamente
+  `expect`, `mode`, `subfolders` e `box`; sem caixa, caixa malformada — maiúsculas, 15 ou 17, número, null —, sem
+  `subfolders` ou com ela fora do formato — texto, fração, negativa, acima de 10 milhões, null — = `invalid` sem RPC;
+  o `canceled` do motor chega com a frase e sem o `detail`). Leva menos de 15 s.
 - `scheduler-test.js` (Node): o agendador (`src/main/mail/scheduler.js`) com relógio de parede e de timers falsos,
   motor e avisos falsos e uma pasta temporária de verdade: agendar (0700/0600, limites, instantâneo da assinatura,
   `stageForward`), `sending` gravado antes do envio, relógio ±2 h, sono, recuos (1/2/5/10/15/30 min, falha em 48 h),
@@ -295,7 +347,10 @@ scripts/mail-test/run-mac.sh --engine --keep           # motor + smoke, e o cont
   hora (e o que estava em recuo) espera a pessoa (`held` motivo `version`, com o aviso), o que ainda não chegou na
   hora sai normalmente. Véspera da publicação (grupo 15): `sending` na partida com outra versão no meio é conferido
   em Enviados — achou = enviado; não achou, mesmo com `sentSaved`, = incerto sem reenviar (`resent` gravado, vale
-  na partida seguinte); sem outra versão reenvia uma vez com o mesmo Message-ID. Leva menos de 20 s.
+  na partida seguinte); sem outra versão reenvia uma vez com o mesmo Message-ID. Na 1.7 (grupo 16): a resposta
+  agendada de uma conta que trocou de servidor ou de usuário sai sem o `replyTo` da caixa de antes (Enviar agora,
+  também na fila sem conexão, Reagendar, Editar e o × do editor), com o In-Reply-To; sem troca, vai com ele. Leva
+  menos de 20 s.
   `MAIL_SCHEDULER_ROOT=<pasta com src/>` testa outra versão.
 - `signature-test.js` (Electron, sem `ELECTRON_RUN_AS_NODE`): a assinatura sem servidor nem conta, numa janela
   escondida. O limpador (`src/mail/signature.js`, htmlparser2): fixtures de mXSS e do Outlook (script, `on*`,
@@ -439,30 +494,81 @@ scripts/mail-test/run-mac.sh --engine --keep           # motor + smoke, e o cont
   outro), modelo salvo/etiqueta criada não seguram o aviso de e-mail novo (nome digitado e não criado segura),
   "Desfazer" recusado volta no aviso e cancela depois de fechar o modal, j + V com a conversa aberta ("Mover para…"
   da selecionada), clique real na Entrada + j leva o foco à lista (o Delete apaga a aberta), aviso de agendado com
-  modal mexido × intocado e o agendado `held` motivo `version` no leitor. A correção do horário de verão (42) e o ↓ no salto (45) só rodam num fuso com horário de
-  verão: `TZ=America/New_York MAIL_SCREEN_ONLY=42,45` (no fuso padrão aparece um INFO). Leva cerca de 5 min.
+  modal mexido × intocado e o agendado `held` motivo `version` no leitor. Na 1.7 (cenários 63–83 e 90–109): o
+  guardião do corpo (63: 10 mensagens em sequência no mesmo processo; o iframe escondido no `body`, com o sandbox do
+  corpo e CSP `default-src 'none'`, sai no `closeReader`); o painel de pastas recolhível (64–66: o ≡, ⌘B no Mac e
+  Ctrl+B no Linux — também com teclado não latino — e as teclas que não agem; a gaveta com o foco, Esc, j, etiqueta e
+  o pontinho; o arrasto segurado sobre o ≡, 860/640 px e a volta para largo); esvaziar a Lixeira e o Spam (67–68: o
+  botão e o item do menu, o plano, a confirmação no Cancelar, o progresso, o fim, plano 0, `canDelete` false, erro no
+  meio com "Continuar", `canceled`, editor encaminhando, modal aberto, trocar de pasta durante); o "Desfazer" em todo
+  mover (69: clique e ⌘Z/Ctrl+Z, conversa, V, sem mapa, quatro seguidos, `stale`, mapa vazio, as teclas que não
+  agem); a seleção múltipla (70–72: gestos de verdade pelo `sendInputEvent` e sintéticos, Mac × Win/Linux, o painel
+  e o cabeçalho, Agendados sem seleção; o 72b são os botões das ações e roda junto com `MAIL_SCREEN_ONLY=72`); as
+  ações em lote com o `batchModel`, um servidor de mentira que move de verdade (73–78, 81 e 83: teclas no modo,
+  conversas resolvidas uma a uma, 450 em 3 pedaços, falha no meio, Desfazer em pedaços, `changed` durante o lote,
+  apagar de vez em lote, 5000 carregadas abaixo de 50 ms); arrastar a seleção, menus e coluna única (79, 80) e
+  Agendados sem seleção (82); a caixa e a contagem do esvaziar (90–92: apagar de vez com `uidValidity` + `box`, o
+  evento `account` com outra caixa, a contagem da fatia que caiu e do "Desfazer" no meio); a revisão W2 da tela
+  (93–99: o "Continuar" do esvaziar × lote/outro esvaziar/editor e o aviso do lote pelo mapa, Desfazer de lote de
+  mais de 100 e 250 novas de uma vez, o mapa UID → resumo depois do "carregar mais", apagar de vez em lote com o 2º
+  Delete e a desistência, Desfazer nos Resultados da busca, 900–901 px com `setZoomLevel(0.5)`, seleção × esvaziar);
+  e a revisão W3: o que outro aparelho tira da Lixeira entre as fatias não conta como apagado (92c: 500 devolvidas à
+  Entrada na 2ª fatia = "4.500 mensagens apagadas para sempre"; 92d: o mesmo com a 3ª fatia caindo sem `deleted` =
+  "4.000 de 5.000 já saíram" e o Continuar fecha em 4.500), o "Continuar" velho durante o "Verificando…" do Esvaziar
+  da mesma pasta não manda fatia e volta (93i, com o mutante do `busyFolders`), o Esvaziar novo da mesma pasta,
+  confirmado ou com o plano 0, tira o "Continuar" do aviso velho (93j), o Desfazer das 150 com o `changed` na frente
+  (94e, com o mutante do `wantRows`: as 150 voltam marcadas e as 50 de baixo ficam), o apagar pasta e os modais de
+  pasta presos à caixa (100: o plano inteiro na execução; o modal de apagar, o de renomear e a pergunta do "Marcar
+  todas como lidas" fecham na troca de caixa sem mandar nada; plano chegado depois da troca ou sem caixa = nada), a
+  troca de caixa na tela (101: o leitor fecha e o E/Delete não agem na caixa nova, a seleção sai sem anunciar, a
+  página da caixa de antes não entra, o lote para depois do pedaço em curso), o leitor com a guarda de quando a
+  mensagem abriu (102: UIDVALIDITY nova fecha o leitor; o apagar de vez pelo leitor leva a UIDVALIDITY e a caixa da
+  abertura) e o "carregar mais" durante a recarga com keep (103: espera a recarga e pede a seguinte do cursor dela,
+  uma vez só; com a recarga que recomeça, sem buraco) e a revisão W4 da troca de caixa (104–107): o lote de
+  lidas/estrela que termina ou para depois da troca fica sem "Desfazer", nem o clique nem o ⌘Z mandam `setFlags`, e o
+  "Desfazer" que já estava na tela avisa "Não dá mais para desfazer…" (104); o editor de encaminhar/responder e o de
+  um agendado perdem o `forward`/`replyTo` na troca, com o aviso fixo, e o Enviar e o Enviar mais tarde vão sem eles,
+  com os anexos postos à mão e os do agendado (105); o renomear/nova pasta com o pedido no motor fica até a resposta,
+  que diz que a conta mudou no meio, sem o "Nada foi feito na pasta." e sem piscar a pasta; o pedido que falha depois
+  da troca fecha o modal com o erro (106); o "Apagar de vez?" do lote fecha na troca, avisa na corrida e na troca
+  enquanto resolve as conversas, e nenhum `deleteForever` sai (107); encaminhar, responder e responder a todos com o
+  "Descartar o rascunho atual?" aberto durante a troca abrem o editor já sem o original, com o aviso (108); e o
+  "Nova pasta…" do "Mover para…" com a troca na recarga das pastas cria e não move nada (109).
+  A correção do horário de verão (42) e o ↓ no salto (45) só rodam num fuso com horário de
+  verão: `TZ=America/New_York MAIL_SCREEN_ONLY=42,45` (no fuso padrão aparece um INFO). Leva cerca de 13 min.
+  Com a máquina carregada (bateria, outros apps) chegou a ~1 h, e o 63 pode reprovar só por tempo (o processo do corpo
+  some em 20 s): repita com `MAIL_SCREEN_ONLY=63`.
   `MAIL_SCREEN_ROOT=<pasta com src/>` testa outra versão da tela (ex.: `git archive HEAD src | tar -x -C <pasta>`);
   `MAIL_SCREEN_ONLY=22,24` roda só esses cenários.
 - `engine-test.js` (1.6.0) tem a parte "gerenciar pastas" na caixa do bruno: cria uma pasta com acento e "&" e uma
   subpasta, confere as recusas, renomeia com a filha, leva a filha aberta para o topo e de volta, move uma mensagem
-  para ela, marca tudo como lida e apaga com o plano e o modo dele (a mensagem vai para a Lixeira); a limpeza apaga
-  qualquer pasta da rodada que tenha sobrado. A parte "base da 1.6.0" (só leitura na caixa da ana) confere no
-  Dovecot os campos novos do resumo, `canTag`, texto E contato num SEARCH só (sem `total`: o contato se confere
-  examinando), não lidas + texto, a busca paginada (120 em 3 páginas), "com anexo", KEYWORD e SINCE; e uma resposta
-  com 30 References (cabeçalho dobrado) volta no resumo com a raiz e as 9 mais novas. A parte "filtros, etiquetas,
-  sugestões e conversas" (caixa do bruno, mensagens da rodada) manda 5 mensagens de uma conversa (uma com References
-  forjado e outro assunto) e confere no Dovecot o `thread` da pasta (sem a forjada, trechos sem citação, `\Seen`
-  intacto) e da par (Enviados, sem a forjada nem a cópia do que já está na Entrada), o contato pelo endereço exato
-  (um pedaço do endereço, que o SEARCH acharia, não traz nada), `setTags` + filtro de etiqueta E não lidas + MOVE
-  leva a etiqueta + tirar, e `contactsSeed`. A parte "assinatura com imagem e HTML importado" (caixa do bruno) manda
-  com a imagem (abre com ela em `data:` dentro de `.palette-signature`, link e alt, nenhum chip, sem clipe na lista),
-  com um HTML de 3 imagens (3 inline, sem script), com o bloco editado (`missing`, sem imagem), uma resposta
+  para ela, marca tudo como lida e apaga com o plano e o modo dele (a mensagem vai para a Lixeira; desde a revisão W3
+  o plano traz a caixa e a execução leva também `subfolders` e `box`: com a caixa de outra conta dá `canceled` "A
+  conta mudou desde a confirmação.", sem a caixa `invalid` e com menos subpastas do que há `canceled`, e nada sai); a
+  limpeza apaga qualquer pasta da rodada que tenha sobrado. A parte "base da 1.6.0" (só leitura na caixa da ana)
+  confere no Dovecot os campos novos do resumo, `canTag`, texto E contato num SEARCH só (sem `total`: o contato se
+  confere examinando), não lidas + texto, a busca paginada (120 em 3 páginas), "com anexo", KEYWORD e SINCE; e uma
+  resposta com 30 References (cabeçalho dobrado) volta no resumo com a raiz e as 9 mais novas. A parte "filtros,
+  etiquetas, sugestões e conversas" (caixa do bruno, mensagens da rodada) manda 5 mensagens de uma conversa (uma com
+  References forjado e outro assunto) e confere no Dovecot o `thread` da pasta (sem a forjada, trechos sem citação,
+  `\Seen` intacto) e da par (Enviados, sem a forjada nem a cópia do que já está na Entrada), o contato pelo endereço
+  exato (um pedaço do endereço, que o SEARCH acharia, não traz nada), `setTags` + filtro de etiqueta E não lidas +
+  MOVE leva a etiqueta + tirar, e `contactsSeed`. A parte "assinatura com imagem e HTML importado" (caixa do bruno)
+  manda com a imagem (abre com ela em `data:` dentro de `.palette-signature`, link e alt, nenhum chip, sem clipe na
+  lista), com um HTML de 3 imagens (3 inline, sem script), com o bloco editado (`missing`, sem imagem), uma resposta
   ("Combinado" < assinatura < "escreveu:" < citação) e uma imagem grande demais (`skipped`, chega com o texto), e
   chama `signatureClean`/`signaturePreview`. A parte "enviar mais tarde" confere `findSent` no Dovecot (o que este
   motor enviou; numa conta nova, a bruno-agendador, pela cópia em Enviados; um Message-ID que nunca saiu = false em
   menos de 10 s; com `sentSaved: true` = false depois das novas tentativas), `stageForward` (os 2 anexos da mensagem
   de anexos em `a2`/`a3` 0600 sem o inline, não sobrescreve, limite, UID que não existe = `not-found`, caminho
-  relativo = `invalid`) e um envio com os arquivos copiados (chega com nomes, tamanhos, tipos e o Message-ID).
+  relativo = `invalid`) e um envio com os arquivos copiados (chega com nomes, tamanhos, tipos e o Message-ID). Na 1.7,
+  a parte "mover e apagar" confere que a lista da Lixeira traz a UIDVALIDITY e a caixa e que o apagar de vez com outra
+  UIDVALIDITY ou outra caixa dá `stale` (a mensagem fica); a parte "esvaziar Lixeira e Spam (1.7)" (caixa do bruno,
+  mensagens da rodada) faz o plano da Lixeira e do Spam, confere as recusas (`expect` menor, UIDVALIDITY ou caixa
+  diferente = `canceled`; fatia sem a caixa e Entrada/Arquivo/pasta comum = `invalid`; nada sai) e esvazia de verdade
+  (as do plano saem, a que chegou depois fica); a parte "mover e desfazer pelo mapa (1.7)" move 3 para o Arquivo (o
+  mapa com as 3 e a UIDVALIDITY do Arquivo em texto), recusa o "Desfazer" com a caixa de outra conta (`stale`) e sem a
+  caixa (`invalid`), desfaz pelo mapa (UIDs novas na Entrada) e, com a UIDVALIDITY errada, dá `stale`.
   Com `PALETTE_MAIL_NO_THREADID=1` o motor ignora o id de
   conversa do servidor (THREADID/X-GM-THRID) e vai pelos cabeçalhos.
 - O smoke (`smoke-mail.js`) tem a etapa "pastas": cria pelo "+" (nome com "/" fica no modal), menu pelo botão direito
@@ -501,22 +607,56 @@ scripts/mail-test/run-mac.sh --engine --keep           # motor + smoke, e o cont
   agendado fica "Sem conexão — tenta de novo às …" (recuo de 1 min, nada enviado); a porta volta e ele sai uma vez só,
   com a mesma configuração da conta (servidor trocado seria "esperando você"); a conta sai no fim. As conferências
   `sched*` são obrigatórias no `summary.js`.
+  Etapas da 1.7, com as conferências obrigatórias no `summary.js`: "painel" (`pane*`: o ≡ ao lado recolhe e o leitor
+  alarga, `mailFoldersCollapsed` true no `palette.json`, a conta recarregada com ⌘R abre recolhida pelo `mail:info`,
+  a gaveta abre por cima com o foco na pasta aberta, Esc devolve ao ≡, escolher uma pasta fecha, "Fixar ao lado"
+  volta e grava false; `paneShortcut`, ⌘B/Ctrl+B pelo `sendInputEvent`, aparece no resumo mas não é obrigatória),
+  "esvaziar" (`empty*`: o "Esvaziar" no cabeçalho da Lixeira, a confirmação com a contagem do plano começando no
+  Cancelar — Cancelar não apaga —, o fim com o aviso e nada no servidor, o botão que sai, o Spam pelo menu da pasta e
+  o vigia de pé) e "seleção" (`sel*`, com `PALETTE_MAIL_BATCH_CHUNK=2`: Shift-clique e ⌘/Ctrl-clique de verdade
+  marcam sem abrir; E nas 5 vai em 3 pedaços — o main conta os pedidos da tela só no smoke, `screenTrace` com o
+  método e quantas UIDs — e o Desfazer as devolve marcadas; Delete leva à Lixeira, e lá 2 marcadas + Delete
+  perguntam "2 mensagens" e somem do servidor; U e L valem para as 7; arrastar uma marcada leva as duas; com
+  "Agrupar" a conversa inteira vai junto; trocar de pasta limpa; o `calls.log` da etapa sem assunto nem endereço).
+  Antes do 1º clique de verdade a etapa espera a lista parada (as duas da conversa que ela mandou e os enchimentos
+  carregados, as mesmas UIDs em duas leituras com 1 s: `details.selSteady`), e cada clique que abre uma linha confere
+  a aberta e repete uma vez se não for (`clickOpen`; a repetida vai para `details.selClickRetries`): uma recarga entre
+  a medida da linha e o clique o levava duas linhas acima e derrubava as `sel*` e as `folder*` em cascata (vista uma
+  vez no Linux na W3).
+  `selKeysReal` (Ctrl+A e Ctrl+Z reais pelo `xdotool`, com `PALETTE_SMOKE_SELKEYS=1` e as marcas
+  `sel-keys-a`/`sel-keys-z`) só existe no contêiner Linux e não é obrigatória. Sem `PALETTE_MAIL_BATCH_CHUNK` o lote
+  vai num pedido só e quatro conferências da "seleção" reprovam sem bug: o `run-mac.sh` e o `run-smoke.sh` põem 2, e
+  o `npm run smoke` também, quando ela não vem.
   `viewApiNarrow` confere a lista exata do `window.mail` (19 chaves, com as da 1.6.0: `updateTags`, `contacts`,
   `forgetContact`, `clearContacts`, `setConversations`, `signaturePickImage`, `signatureImport`, `signatureFetch`,
   `signaturePreview`).
 - `run-mac.sh` reconstrói a imagem se algo mudou (cache do Docker), sobe ou reaproveita o contêiner, zera as caixas e
   roda `PALETTE_SMOKE_ONLY=mail PALETTE_SMOKE_MAIL=127.0.0.1:1993:1143:1465:1587 PALETTE_MAIL_FAKE_SAFESTORAGE=1
-  electron .` com perfil novo em `smoke.nosync/mail/profile`. Saída em `smoke.nosync/mail/`: `smoke.json` (chave
+  PALETTE_STUCK_MS=45000 PALETTE_SCHEDULE_MIN_MS=10000 PALETTE_MAIL_BATCH_CHUNK=2 electron .` com perfil novo em `smoke.nosync/mail/profile`. Saída em `smoke.nosync/mail/`: `smoke.json` (chave
   `mail`: `checks`, `details`, `errors`, `timings`), `app.log` e as capturas `mail-form.png`, `mail-cert.png`,
   `mail-list.png`, `mail-message.png`, `mail-images.png`, `mail-compose.png` (mais `mail-duplicate.png`,
   `mail-smtp-row.png`, `mail-sent-copy.png`, `mail-large.png` e `mail-tls.png` quando a etapa chega a mostrar a tela). Equivale a
-  `PALETTE_SMOKE_ONLY=mail PALETTE_SMOKE_MAIL=… PALETTE_MAIL_FAKE_SAFESTORAGE=1 npm run smoke` com o contêiner no ar.
-- O smoke precisa da janela do Palette **na frente e da tela ligada** (capturas e cliques via CDP no corpo do
-  e-mail). Ele abre um rastreador em `127.0.0.1:18080` e troca `shell.openExternal`/`shell.openPath` por um
-  registro enquanto roda: nenhum link ou anexo abre fora do app. O cofre de senhas é o falso
-  (`PALETTE_MAIL_FAKE_SAFESTORAGE=1`): o Keychain do usuário não é tocado. Essa variável só vale com `PALETTE_SMOKE`;
-  fora do smoke ela é ignorada e o app usa o cofre do sistema — para abrir o app num perfil de teste (outra versão,
-  ida e volta com a 1.5.x) use `PALETTE_MAIL_MEMORY_SECRETS=1` (o `safeStorage` nunca é consultado).
+  `PALETTE_SMOKE_ONLY=mail PALETTE_SMOKE_MAIL=… PALETTE_MAIL_FAKE_SAFESTORAGE=1 npm run smoke` com o contêiner no ar
+  (o `smoke.js` põe `PALETTE_MAIL_BATCH_CHUNK=2` quando ela não vem; o `PALETTE_SCHEDULE_MIN_MS` não: sem ele as
+  etapas do agendar usam o mínimo de 2 min e demoram mais).
+- Smoke completo com e-mail (1.7): `PALETTE_SMOKE_MAIL=… PALETTE_MAIL_FAKE_SAFESTORAGE=1 npm run smoke`, sem
+  `PALETTE_SMOKE_ONLY`, roda o app inteiro (com `PALETTE_STUCK_MS=45000`, `PALETTE_MEM_LOG_MS=30000` — a linha
+  `memória:` do `calls.log` a cada 30 s — e `PALETTE_HIDE_AFTER_MS=8000` — a conta fora da tela fica escondida de
+  verdade em 8 s — postos pelo `smoke.js`) e termina com o `scripts/summary-app.js --mail`: o resumo do app
+  (`=== memory|trueHide|spell: X de Y conferências ok`, pela lista `info.required` do `smoke.json`; `spell` não se
+  aplica no macOS) e o do e-mail (este `summary.js`). Sai com 1 se alguma obrigatória faltar ou falhar; o `smoke.js`
+  apaga o `smoke.json` da rodada anterior antes de abrir o app (sem ele o resumo sai com 2: um app que sai com 0 sem
+  terminar, ⌘Q ou kill, não passa com o resultado de outra rodada); `PALETTE_SMOKE_NO_SUMMARY=1` pula o resumo. O
+  `PALETTE_SMOKE_ONLY=mail` não passa por ele: o `run-mac.sh` resume
+  com o `summary.js`.
+- O smoke precisa da janela do Palette **na frente e da tela ligada** (capturas e cliques via CDP no corpo do e-mail).
+  Com a tela bloqueada no meio da rodada, o `deceptiveLinkModal` reprova e o
+  `deceptiveLinkOpensAfterConfirm`/`honestLinkOpensDirectly` nem são gravados: repita com a tela desbloqueada. O smoke
+  abre um rastreador em `127.0.0.1:18080` e troca `shell.openExternal`/`shell.openPath` por um registro enquanto roda:
+  nenhum link ou anexo abre fora do app. O cofre de senhas é o falso (`PALETTE_MAIL_FAKE_SAFESTORAGE=1`): o Keychain
+  do usuário não é tocado. Essa variável só vale com `PALETTE_SMOKE`; fora do smoke ela é ignorada e o app usa o cofre
+  do sistema — para abrir o app num perfil de teste (outra versão, ida e volta com a 1.5.x) use
+  `PALETTE_MAIL_MEMORY_SECRETS=1` (o `safeStorage` nunca é consultado).
 - Senha da ana para o smoke: `PALETTE_SMOKE_MAIL_PASSWORD`, ou `test-users.json` quando roda da árvore do projeto.
 
 ## Linux (contêiner do app)

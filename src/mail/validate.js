@@ -157,6 +157,18 @@ function uid(value) {
   return value;
 }
 
+/** UIDVALIDITY de um plano (esvaziar): texto só de dígitos, como o cursor da lista o escreve. */
+function uidValidity(value) {
+  if (typeof value !== 'string' || !/^\d{1,20}$/.test(value)) throw invalid('Pedido inválido.');
+  return value;
+}
+
+/** Chave da caixa (1.7) que o próprio motor devolveu (boxKey em engine.js): 16 hex minúsculos. */
+function box(value) {
+  if (typeof value !== 'string' || !/^[0-9a-f]{16}$/.test(value)) throw invalid('Pedido inválido.');
+  return value;
+}
+
 function uids(value, max = 500) {
   if (!Array.isArray(value) || !value.length || value.length > max) throw invalid(`Lista de mensagens inválida (1 a ${max}).`);
   return [...new Set(value.map(uid))].sort((a, b) => a - b);
@@ -278,6 +290,8 @@ module.exports = {
   folder,
   uid,
   uids,
+  uidValidity,
+  box,
   flags,
   limit,
   cursor,

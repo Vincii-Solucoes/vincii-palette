@@ -179,7 +179,7 @@ function connectionChanged(a, b) {
 
 // ---------- erros e estados do motor ----------
 
-const ERROR_CODES = ['auth', 'tls-untrusted', 'tls-expired', 'tls-pin', 'connect', 'protocol', 'not-found', 'too-large', 'invalid', 'offline', 'canceled', 'unsupported', 'unknown'];
+const ERROR_CODES = ['auth', 'tls-untrusted', 'tls-expired', 'tls-pin', 'connect', 'protocol', 'not-found', 'too-large', 'invalid', 'offline', 'canceled', 'unsupported', 'stale', 'unknown'];
 const ERROR_TEXT = {
   auth: 'Usuário ou senha recusados.',
   'tls-untrusted': 'O certificado do servidor não é confiável.',
@@ -193,6 +193,7 @@ const ERROR_TEXT = {
   offline: 'Sem conexão com o servidor de e-mail no momento.',
   canceled: 'A operação foi cancelada.',
   unsupported: 'O servidor de e-mail não aceita isso.',
+  stale: 'Não dá mais para desfazer: a pasta mudou no servidor.',
   unknown: 'Erro inesperado no e-mail.',
 };
 const STATES = ['connecting', 'online', 'offline', 'auth', 'tls', 'error'];
@@ -231,6 +232,8 @@ function cleanError(error) {
     const moved = cleanMoved(e.detail.moved);
     if (moved.length) out.moved = moved;
   }
+  // Esvaziar (1.7): a fatia que parou no meio diz quantas já tinha tirado — só esse inteiro chega à tela
+  if (!code.startsWith('tls') && e.detail && typeof e.detail === 'object' && Number.isInteger(e.detail.deleted) && e.detail.deleted > 0 && e.detail.deleted <= 10000000) out.deleted = e.detail.deleted;
   return out;
 }
 
@@ -247,6 +250,21 @@ function cleanState(data) {
 
 const text = (value, max, min = 0) => (typeof value === 'string' && value.length >= min && value.length <= max && !CONTROL_RE.test(value) ? value : null);
 const isUid = (value) => Number.isInteger(value) && value > 0 && value <= 0xffffffff;
+// 1.7: a UIDVALIDITY (texto de dígitos) e a caixa (boxKey do motor: 16 hex) que a tela recebeu com a lista, o plano ou
+// o mover e devolve com o que age nessas UIDs; a comparação é do motor, aqui só o formato
+const isValidityText = (value) => typeof value === 'string' && /^\d{1,20}$/.test(value);
+const isBox = (value) => typeof value === 'string' && /^[0-9a-f]{16}$/.test(value);
+
+/**
+ * { uidValidity?, box? } do pedido (mover e apagar de vez): os dois opcionais, a uidValidity só com a caixa; ausente =
+ * sem a chave. → o par limpo, ou null (formato errado: invalid sem RPC).
+ */
+function uidGuard(p) {
+  const hasValidity = p.uidValidity !== undefined;
+  const hasBox = p.box !== undefined;
+  if ((hasValidity && !isValidityText(p.uidValidity)) || (hasBox && !isBox(p.box)) || (hasValidity && !hasBox)) return null;
+  return { ...(hasValidity ? { uidValidity: p.uidValidity } : {}), ...(hasBox ? { box: p.box } : {}) };
+}
 const FLAGS = ['\\Seen', '\\Flagged', '\\Answered'];
 const MAX_BODY = 2 * 1024 * 1024;
 const MAX_ATTACHMENTS = 50;
@@ -544,8 +562,8 @@ const SEND_DEADLINE_MARGIN = 5000;
 const SCREEN_TIMEOUT = 60000; // lista, busca, abrir, pastas
 const QUICK_TIMEOUT = 30000; // marcar, mover, apagar (e o padrão de qualquer método sem prazo próprio)
 const FOLDER_DELETE_TIMEOUT = 180000; // apagar pasta: mover as mensagens para a Lixeira e apagar subpasta por subpasta
-const TIMEOUTS = { saveAttachment: 180000, test: 30000, shutdown: 2500, ping: 15000, contactsSeed: 60000, signatureClean: 15000, signaturePreview: 15000, findSent: 45000, stageForward: 180000 };
-const NO_PROBE = ['shutdown', 'test', 'ping'];
+const TIMEOUTS = { saveAttachment: 180000, test: 30000, shutdown: 2500, ping: 15000, contactsSeed: 60000, signatureClean: 15000, signaturePreview: 15000, findSent: 45000, stageForward: 180000, memory: 3000 };
+const NO_PROBE = ['shutdown', 'test', 'ping', 'memory'];
 const SCHEDULE_ACTIONS = ['open', 'sendNow', 'sendAnyway', 'check', 'edit', 'cancel', 'restore', 'delete', 'reschedule']; // prazo estourado nesses não dispara o vigia de travamento
 // Pedidos da tela (menos send e reconnect) e saveAttachment levam `deadline` = agora + prazo do método no main − esta
 // folga: o motor recusa o que não começou até 1 s antes dele, e nada acontece no servidor (nem arquivo aparece no disco)
@@ -896,7 +914,21 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
     const smtp = m.smtp || {};
     return crypto.createHash('sha256').update(JSON.stringify([String(m.email || '').toLowerCase(), String(imap.host || '').toLowerCase(), imap.user || '', String(smtp.host || '').toLowerCase(), smtp.user || ''])).digest('hex').slice(0, 24);
   };
+  // A caixa IMAP da conta (1.7): a mesma conta do boxKey do motor (engine.js) — "host em minúsculas|porta|usuário IMAP
+  // (ou o e-mail)", 16 hex —, copiada, não importada (processos diferentes). Vai no mail:info e no evento 'account': a
+  // tela que vê outra caixa encerra o esvaziar pendente e os "Desfazer" à vista (o motor também recusa: canceled/stale)
+  const boxOf = (id) => {
+    const m = (manager.find(id) || {}).mail;
+    const imap = m && m.imap;
+    if (!imap || !isMailAccount(id)) return null;
+    const host = String(imap.host || '').trim().toLowerCase();
+    const user = String(imap.user == null ? '' : imap.user).trim();
+    return crypto.createHash('sha256').update(`${host}|${Number(imap.port)}|${user || String(m.email || '').trim()}`).digest('hex').slice(0, 16);
+  };
   const scheduleMin = isSmoke && process.env.PALETTE_SCHEDULE_MIN_MS !== undefined && Number(process.env.PALETTE_SCHEDULE_MIN_MS) >= 0 ? Number(process.env.PALETTE_SCHEDULE_MIN_MS) : undefined;
+  // Pedaço dos lotes da seleção (1.7): só o smoke corta menor que 200 (PALETTE_MAIL_BATCH_CHUNK, inteiro de 1 a 500)
+  const batchChunkEnv = String(process.env.PALETTE_MAIL_BATCH_CHUNK || '');
+  const batchChunk = isSmoke && /^\d{1,3}$/.test(batchChunkEnv) && Number(batchChunkEnv) >= 1 && Number(batchChunkEnv) <= 500 ? Number(batchChunkEnv) : undefined;
   const scheduler = createScheduler({
     root: () => dataDir('scheduled', { create: true }),
     isMailAccount,
@@ -1377,6 +1409,9 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
     sendToView(id, 'open', data);
   };
 
+  // Smoke (1.7): o que a tela pediu ao motor, só o método e a contagem de UIDs (nada do conteúdo)
+  const screenTrace = [];
+
   function record(entry) {
     if (!isSmoke) return;
     notified.push({ at: Date.now(), ...entry });
@@ -1461,9 +1496,10 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
       // Sugestões: com outra chave (servidor ou usuário novo) recomeçam vazias e a semeadura volta no próximo online
       if (contacts.needsSeed(id)) cancelSeed(id);
     }
-    if (account || identity) {
+    if (account || identity || mail) {
       // A tela mostra o nome/cor da conta e usa o nome do remetente e a assinatura (modal de identidade, editor): o mesmo
-      // que o mail:info, menos o estado da conexão (que tem evento próprio)
+      // que o mail:info, menos o estado da conexão (que tem evento próprio). Servidor editado (mail): vai também, com a
+      // caixa (box) nova — a tela que tinha outra encerra o esvaziar pendente e os "Desfazer" à vista
       const { state: _state, ...info } = viewInfo(id) || {};
       sendToView(id, 'account', info);
     }
@@ -1632,6 +1668,18 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
     quit: quitState,
     cleanups,
   });
+
+  /**
+   * Linha "memória" do calls.log (1.7): o processo do motor e o RSS que ele mesmo informa (o worker responde sem passar
+   * pelo motor). Sem motor de pé, null — nunca sobe um só para medir.
+   */
+  const memory = async () => {
+    const w = worker;
+    if (!w || w.exited || !w.proc || !Number.isInteger(w.proc.pid)) return null;
+    const res = await rpc('memory', {}, TIMEOUTS.memory);
+    const rss = res && res.ok && res.value && Number.isFinite(res.value.rss) ? res.value.rss : null;
+    return { pid: w.proc.pid, rss };
+  };
 
   // ---------- IPC ----------
 
@@ -1827,6 +1875,9 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
           if (!result.ok) log(`conta="${nameOf(id)}" etiquetas não aplicadas código=${result.error && result.error.code} (mensagens=${params.uids.length})`);
         },
       },
+      // 1.7: uidValidity opcional (o "Desfazer": a do destino, como o motor a devolveu) só como texto de dígitos e
+      // sempre com a caixa (box, 16 hex: o motor recusa com 'stale' se a conta mudou de caixa); o resultado
+      // { to, uidValidity, map, box } volta inteiro
       move: {
         kind: 'engine',
         timeout: QUICK_TIMEOUT,
@@ -1834,16 +1885,21 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
           const folder = text(p.folder, 1000, 1);
           const uids = uidList(p.uids);
           const to = moveTarget(p.to);
-          return folder && uids && to ? { params: { folder, uids, to } } : invalid();
+          const guard = uidGuard(p);
+          if (!folder || !uids || !to || !guard) return invalid();
+          return { params: { folder, uids, to, ...guard } };
         },
       },
+      // 1.7: a UIDVALIDITY e a caixa da lista que a tela mostrou, como no mover: o motor recusa ('stale', nada apagado)
+      // se a pasta ou a caixa mudou desde então
       deleteForever: {
         kind: 'engine',
         timeout: QUICK_TIMEOUT,
         params: (id, p) => {
           const folder = text(p.folder, 1000, 1);
           const uids = uidList(p.uids);
-          return folder && uids ? { params: { folder, uids } } : invalid();
+          const guard = uidGuard(p);
+          return folder && uids && guard ? { params: { folder, uids, ...guard } } : invalid();
         },
       },
       // Gerenciar pastas (1.6.0). O motor confere o nome contra o servidor (delimitador, repetido, reservado, níveis);
@@ -1876,12 +1932,15 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
         timeout: FOLDER_DELETE_TIMEOUT,
         params: (id, p) => {
           const folder = text(p.folder, 1000, 1);
-          const dryRun = p.dryRun === true;
-          const expect = p.expect;
-          // O modo que a tela mostrou na confirmação (labels|trash|forever): o motor recusa se o plano mudou
+          if (!folder) return invalid();
+          // O plano só com a pasta
+          if (p.dryRun === true) return { params: { folder, dryRun: true } };
+          // A execução leva o que a confirmação mostrou: quantas mensagens e subpastas, o modo (labels|trash|forever) e a
+          // caixa do plano (1.7): o motor recusa se o plano mudou ou se a conta trocou de servidor, porta ou usuário
+          const count = (v) => Number.isInteger(v) && v >= 0 && v <= 10000000;
           const mode = DELETE_MODES.includes(p.mode) ? p.mode : null;
-          if (!folder || (!dryRun && (!(Number.isInteger(expect) && expect >= 0 && expect <= 10000000) || !mode))) return invalid();
-          return { params: dryRun ? { folder, dryRun: true } : { folder, expect, mode } };
+          if (!count(p.expect) || !mode || !count(p.subfolders) || !isBox(p.box)) return invalid();
+          return { params: { folder, expect: p.expect, mode, subfolders: p.subfolders, box: p.box } };
         },
         after: (id, params, result) => folderMoves(id, result),
       },
@@ -1891,6 +1950,20 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
         params: (id, p) => {
           const folder = text(p.folder, 1000, 1);
           return folder ? { params: { folder } } : invalid();
+        },
+      },
+      // Esvaziar a Lixeira ou o Spam (1.7): o plano só com a pasta; cada fatia (~8 s no motor) com o escopo do plano
+      // (quantas, a maior UID, a UIDVALIDITY e a caixa), repetida pela tela enquanto sobrar. A fatia que parou no meio
+      // devolve no erro quantas já tirou (deleted, pelo cleanError)
+      emptyFolder: {
+        kind: 'engine',
+        timeout: SCREEN_TIMEOUT,
+        params: (id, p) => {
+          const folder = text(p.folder, 1000, 1);
+          if (!folder) return invalid();
+          if (p.dryRun === true) return { params: { folder, dryRun: true } };
+          const ok = Number.isInteger(p.expect) && p.expect >= 0 && p.expect <= 10000000 && isUid(p.maxUid) && isValidityText(p.uidValidity) && isBox(p.box);
+          return ok ? { params: { folder, expect: p.expect, maxUid: p.maxUid, uidValidity: p.uidValidity, box: p.box } } : invalid();
         },
       },
       send: {
@@ -1925,6 +1998,17 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
         run: (id, p) => scheduler.schedule(id, { message: p.message, sendAt: p.sendAt, jobId: typeof p.jobId === 'string' ? p.jobId : p.jobId == null ? null : '', sigRev: p.sigRev === null ? null : typeof p.sigRev === 'string' && SIG_REV_RE.test(p.sigRev) ? p.sigRev : undefined, anyway: p.anyway === true }),
       },
       scheduled: { kind: 'local', run: (id) => scheduler.list(id) },
+      // Painel de pastas recolhido (1.7): preferência do app inteiro, só booleano, gravada pelo main (applySetting, que
+      // avisa todas as telas pelo 'prefs'); a tela não manda mais nada
+      setFoldersCollapsed: {
+        kind: 'local',
+        run: (id, p) => {
+          if (typeof p.on !== 'boolean') return fail('invalid', 'Pedido inválido.');
+          if (typeof setSetting !== 'function') return fail('unknown', 'Não foi possível guardar esta preferência.');
+          setSetting('mailFoldersCollapsed', p.on);
+          return { ok: true, value: settings().mailFoldersCollapsed === true };
+        },
+      },
       scheduledAction: {
         kind: 'local',
         run: (id, p) => (typeof p.id === 'string' && SCHEDULE_ACTIONS.includes(p.action) ? scheduler.action(id, { id: p.id, action: p.action, sendAt: p.sendAt, anyway: p.anyway === true }) : fail('invalid', 'Pedido inválido.')),
@@ -1946,6 +2030,8 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
     if (entry.kind === 'local') return entry.run(id, p);
     const checked = entry.params(id, p);
     if (checked.error) return { ok: false, error: checked.error };
+    // Smoke (1.7): o método e quantas UIDs cada pedido da tela levou ao motor (os pedaços do lote da seleção)
+    if (isSmoke && screenTrace.length < 5000) screenTrace.push({ method, uids: Array.isArray(checked.params.uids) ? checked.params.uids.length : null, at: Date.now() });
     // Prazo é sempre do main (params nunca copia o da tela). Envio: o motor não começa o SMTP se o main desistiria antes.
     // O resto: 2 s antes de o main desistir — o motor recusa começar depois disso (ex.: preso atrás da cópia em Enviados
     // na mesma conexão), para nada acontecer no servidor depois que a tela já mostrou o erro
@@ -1955,11 +2041,15 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
     return result;
   }
 
-  /** Configurações das telas de e-mail mudaram (Agrupar conversas): evento 'prefs' para cada conta de e-mail. */
-  function prefsChanged() {
-    const prefs = { conversations: settings().mailConversations !== false };
+  /**
+   * Configurações das telas de e-mail mudaram (Agrupar conversas, painel de pastas recolhido): evento 'prefs' com as
+   * duas para cada conta de e-mail; o log diz qual mudou (key do applySetting; sem key, as conversas).
+   */
+  function prefsChanged(key) {
+    const prefs = { conversations: settings().mailConversations !== false, foldersCollapsed: settings().mailFoldersCollapsed === true };
     for (const a of mailAccounts()) sendToView(a.id, 'prefs', prefs);
-    log(`agrupar conversas: ${prefs.conversations ? 'ligado' : 'desligado'}`);
+    if (key === 'mailFoldersCollapsed') log(`painel de pastas: ${prefs.foldersCollapsed ? 'recolhido' : 'ao lado'}`);
+    else log(`agrupar conversas: ${prefs.conversations ? 'ligado' : 'desligado'}`);
   }
 
   /** O que a tela sabe da conta (mail:info e, sem o estado, o evento 'account'). */
@@ -1978,12 +2068,15 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
       platform: process.platform,
       showSubject: settings().mailShowSubject !== false,
       conversations: settings().mailConversations !== false,
+      foldersCollapsed: settings().mailFoldersCollapsed === true,
       tags: tagsOf(id).map(tagView),
       contactsCount: contacts.count(id),
       sig: sigs.summary(id),
       sigBlock: sigs.block(id),
       scheduled: scheduler.summary(id),
       scheduleMinMs: scheduler.minLeadMs,
+      box: boxOf(id),
+      ...(batchChunk ? { batchChunk } : {}),
     };
   }
 
@@ -2464,6 +2557,7 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
     shutdown: () => beforeQuit() || quitPromise || Promise.resolve(),
     beforeQuit,
     workerInfo,
+    memory,
     onAccountAdded,
     onAccountUpdated,
     onAccountRemoved,
@@ -2476,6 +2570,7 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
     secureStorageReady: () => secrets.ready.then(() => secrets.status()),
     registerIpc,
     notified,
+    screenTrace,
     blockedCount: (id) => manager.mailBlocked(id),
     secrets,
     // 1.6.0 (base das próximas etapas): envio compartilhado com o agendador, dados por recurso e pasta renomeada/apagada

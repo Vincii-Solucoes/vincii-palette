@@ -3,8 +3,9 @@
 // curta em pt-BR. Nunca levam senha nem conteúdo de e-mail; o host/porta é do próprio usuário e pode aparecer.
 
 // unsupported (1.6.0): o servidor recusou um critério ou operação que ele não tem (busca por etiqueta, por anexo…); a
-// conexão continua boa
-const CODES = ['auth', 'tls-untrusted', 'tls-expired', 'tls-pin', 'connect', 'protocol', 'not-found', 'too-large', 'invalid', 'offline', 'canceled', 'unsupported', 'unknown'];
+// conexão continua boa. stale (1.7): o "Desfazer" de um mover ou o apagar de vez chegou tarde — a pasta mudou de
+// UIDVALIDITY ou a conta mudou de caixa (servidor, porta ou usuário) desde a lista: a mesma UID pode ser outra mensagem
+const CODES = ['auth', 'tls-untrusted', 'tls-expired', 'tls-pin', 'connect', 'protocol', 'not-found', 'too-large', 'invalid', 'offline', 'canceled', 'unsupported', 'stale', 'unknown'];
 
 const DEFAULT_MESSAGES = {
   auth: 'O servidor recusou o usuário ou a senha.',
@@ -19,6 +20,7 @@ const DEFAULT_MESSAGES = {
   offline: 'A conta de e-mail está sem conexão no momento.',
   canceled: 'A operação foi cancelada.',
   unsupported: 'O servidor não aceita isso.',
+  stale: 'Não dá mais para desfazer: a pasta mudou no servidor.',
   unknown: 'Erro inesperado no e-mail.',
 };
 

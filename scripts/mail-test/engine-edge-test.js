@@ -118,8 +118,57 @@
 //  52. (véspera da publicação) No Gmail (X-GM-EXT-1), o que mora em [Gmail] sem papel especial ([Gmail]/Chats) também é
 //      do sistema e não renomeia (sem comando). Fora do Gmail (pastas "[Gmail]/…" trazidas por imapsync para um
 //      Dovecot, sem X-GM-EXT-1 e com "[Gmail]" selecionável) são pastas comuns: renomeiam, apagam e recebem subpasta.
+//  53. (1.7) Cache de anexos: abrir e salvar duas vezes = a mensagem inteira baixada uma vez; duas de 18 MB passam do
+//      teto de 30 MB (a mais antiga sai e salvar baixa de novo; com 80 MB as duas ficavam); sem rede, dentro do prazo,
+//      salvar continua pelo cache; num motor com PALETTE_MAIL_CACHE_TTL_MS=300, passado o prazo sem uso salvar baixa
+//      de novo e o cache solta a memória sozinho (a memória externa volta depois do GC).
+//  54. (1.7) Esvaziar com UIDPLUS: plano da Lixeira (5, maior UID 5, UIDVALIDITY em texto, 1 subpasta) e do Spam;
+//      Entrada, comum, Arquivo e subpasta da Lixeira = invalid sem SELECT nem STORE; pedidos incompletos = invalid;
+//      UIDVALIDITY trocada e expect menor = canceled sem STORE; prazo vencido = nenhum comando; a execução manda
+//      exatamente UID STORE 1:5 +FLAGS.SILENT (\Deleted) e UID EXPUNGE 1:5 e deixa as que chegaram depois (a 7 já
+//      marcada também); escopo acima das existentes: o bloco é a faixa da lista e a que chega no STORE fica; log só com
+//      contagens.
+//  55. (1.7) Esvaziar sem UIDPLUS: EXPUNGE comum, que leva também a \Deleted de fora do escopo; log uidplus=não.
+//  56. (1.7) Esvaziar 30 000 (bloco fixo de 5000, fatia curta, linha máxima de 64 KiB): a 1ª fatia volta done:false
+//      com o progresso, 6 fatias, toda linha de STORE/EXPUNGE < 100 bytes e dentro de 1:30000; bloco adaptativo
+//      (nextEmptyChunk) entre 250 e 20 000.
+//  57. (1.7) Esvaziar: [READ-ONLY] e PERMANENTFLAGS sem \Deleted (canDelete false, execução recusada sem STORE),
+//      STORE com [NOPERM] (sem EXPUNGE), [THROTTLED] (o bloco pela metade uma vez), queda no UID EXPUNGE (offline; o
+//      Continuar termina e a que chegou fica), EXPUNGE que não apaga (remaining > 0), Gmail ([Gmail]/All Mail recusado)
+//      e a fila: um open pedido no meio de um esvaziamento de 30 000 em fatias volta antes do fim da fatia seguinte, com
+//      os blocos crescendo 2000 → 4000 → 8000.
+//  58. (1.7) Mover com UIDPLUS devolve { to, uidValidity (a do destino), map } com os pares do COPYUID só das UIDs
+//      pedidas (um par forjado fica de fora); o "Desfazer" volta pelo mapa com UIDs novas; UID que já saiu não entra
+//      (nenhuma = map []); sem UIDPLUS, map e uidValidity null.
+//  59. (1.7) Mover com uidValidity: diferente da pasta (recriada) = stale sem MOVE/COPY/STORE/EXPUNGE no fio; número,
+//      com letra, 21 dígitos ou vazia = invalid; a de agora (ou null) move.
+//  60. (1.7) Mover 500 UIDs = um UID MOVE e o mapa com os 500 pares; 501 = invalid sem comando.
+//  61. (1.7) Gmail (X-GM-EXT-1): saindo de [Gmail]/All Mail (\All) vai UID COPY (Lixeira, marcador e o "Desfazer" do
+//      arquivar), sem MOVE, STORE nem EXPUNGE; Entrada → arquivar e marcador → Lixeira continuam UID MOVE; \All sem
+//      X-GM-EXT-1 (Dovecot) = UID MOVE.
+//  62. (1.7, revisão W2: motor-1/seg-1) A caixa (box = boxKey: sha256 de host|porta|usuário, 16 hex) vem no plano, na
+//      lista, na busca, na mensagem aberta e no mover; o plano da caixa A com a conta já na caixa B (outro servidor,
+//      mesma UIDVALIDITY 7) = canceled "A conta mudou desde a confirmação." sem SELECT da Lixeira nem UID STORE em B;
+//      fatia sem box ou com box malformado = invalid; de volta à caixa A, com o motor recriado, o mesmo plano vale.
+//  63. (1.7, motor-1) O "Desfazer" com o mapa da caixa A depois de a conta ir para B = stale sem SELECT do Arquivo, MOVE
+//      nem COPY em B (a mensagem de B fica); uidValidity sem box = invalid; de volta a A, o Desfazer volta.
+//  64. (1.7, verificação motor-2) Desfazer (Lixeira → Entrada) pedido no meio de uma fatia do esvaziar: a soma dos
+//      deleted = N − 1 e a mensagem volta à Entrada.
+//  65. (1.7, seg-2) Apagar de vez com a UIDVALIDITY e a caixa da lista: Lixeira recriada (UIDVALIDITY 7 → 8, UIDs de
+//      novo a partir de 1) = stale sem UID STORE nem EXPUNGE, as 2 novas ficam; caixa de outra conta = stale; uidValidity
+//      sem box ou box malformado = invalid; com as de agora, apaga; sem os dois, como na 1.6.0.
+//  66. (1.7, tela-2) Fatia do esvaziar que cai no 2º bloco: offline com detail.deleted = o que o 1º bloco tirou (2); o
+//      Continuar tira as outras 4 (soma = 6); log só com contagens.
+//  67. (1.7, revisão W3: delta-motor-1) O apagar pasta preso à caixa: o plano traz a caixa e as subpastas; o plano da
+//      caixa A executado com a conta já em B (mesmo caminho "Projetos" lá, com o mesmo tanto de mensagens e uma
+//      subpasta) = canceled "A conta mudou desde a confirmação." sem LIST das pastas, SELECT, MOVE, STORE nem DELETE em
+//      B ("Projetos" de B intacta); execução sem caixa, com caixa
+//      malformada ou sem o número de subpastas = invalid sem comando; mais subpastas agora do que o plano mostrou =
+//      canceled sem DELETE; com a caixa de agora, apaga; log só com o código.
 // Servidor IMAP falso: MOVE/UID MOVE, COPY/UID COPY, STORE/UID STORE, EXPUNGE/UID EXPUNGE, CREATE/RENAME/DELETE,
-// SUBSCRIBE; opções para recusas, atrasos e ganchos (onMove, onCopy, folderReplies, maxLine, hangSubscribe, searchNo).
+// SUBSCRIBE; opções para recusas, atrasos e ganchos (onMove, onCopy, folderReplies, maxLine, hangSubscribe, searchNo;
+// esvaziar: selectReadOnly, dropExpungeOnce, expungeNoop, throttleStoreOnce, onStore, storeDelayPerUid; mover: COPYUID
+// só com UIDPLUS e com a UIDVALIDITY do servidor, copyUidForge).
 // addrSearch = FROM/TO/CC/BCC avaliados como no Dovecot (contém); add() aceita from e attach 'alternative'|'pdf'.
 // Cada caso roda num try: uma exceção (versão antiga do motor) conta como falha do caso e os outros continuam.
 // As operações da tela vão como o main manda (screen(): prazo = agora + o que o main espera − 2 s; o main desiste no
@@ -212,7 +261,7 @@ const GMAIL_LIMIT = 'NO [UNAVAILABLE] Too many simultaneous connections. (Failur
 const DOVECOT_LIMIT = 'NO [UNAVAILABLE] Maximum number of connections from user+IP exceeded (mail_max_userip_connections=2)';
 const DOVECOT_TEMPFAIL = 'NO [UNAVAILABLE] Temporary authentication failure. [mail.palette.test:2026-12-05 10:00:00]';
 
-function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, maxConnections = 0, limitReply = GMAIL_LIMIT, loginReplies = {}, appendPlan = [], loginDelays = {}, extraFolders = [], statusDelay = 0, byeOnFetchUid = null, poisonUids = null, poisonMode = 'stream', refuseUidOnly = false, seqSearch = false, fetchReply = null, fetchReplyAll = false, byeOnSearch = false, caps = CAPS, listReturnBad = false, searchBad = null, permanentFlags = '(\\Seen \\Answered \\Flagged \\Deleted \\Draft \\*)', delimiter = '/', namespace = null, baseFolders = null, folderReplies = {}, onMove = null, dropMoveOnce = false, onCopy = null, maxLine = 0, hangSubscribe = false, searchNo = null, storeReply = null, dropKeywords = false, threadSearch = false, bodyPartNo = false, searchDelay = null, addrSearch = false, dropSearchOnce = null } = {}) {
+function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, maxConnections = 0, limitReply = GMAIL_LIMIT, loginReplies = {}, appendPlan = [], loginDelays = {}, extraFolders = [], statusDelay = 0, byeOnFetchUid = null, poisonUids = null, poisonMode = 'stream', refuseUidOnly = false, seqSearch = false, fetchReply = null, fetchReplyAll = false, byeOnSearch = false, caps = CAPS, listReturnBad = false, searchBad = null, permanentFlags = '(\\Seen \\Answered \\Flagged \\Deleted \\Draft \\*)', delimiter = '/', namespace = null, baseFolders = null, folderReplies = {}, onMove = null, dropMoveOnce = false, onCopy = null, maxLine = 0, hangSubscribe = false, searchNo = null, storeReply = null, dropKeywords = false, threadSearch = false, bodyPartNo = false, searchDelay = null, addrSearch = false, dropSearchOnce = null, selectReadOnly = false, dropExpungeOnce = false, expungeNoop = false, throttleStoreOnce = false, onStore = null, storeDelayPerUid = 0, copyUidForge = false } = {}) {
   const CAPS = namespace ? `${caps} NAMESPACE` : caps;
   const poisonSet = new Set(poisonUids || (poisonUid ? [poisonUid] : []));
   const folders = new Map();
@@ -224,9 +273,19 @@ function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, m
   // onMove(srv, pasta, n): depois de cada MOVE/UID MOVE (mensagem que chega durante o apagar); onCopy(srv, pasta): no
   // COPY/UID COPY, antes do OK (servidor sem MOVE); maxLine: linha maior = BAD (o limite de 64 KiB do Dovecot);
   // hangSubscribe: SUBSCRIBE fica sem resposta (as propriedades de srv com o mesmo nome valem também, mudadas no meio)
-  const srv = { folders, log: [], conns: new Set(), appends: 0, appendsDone: 0, fetchRefused: 0, refusedLogins: 0, byes: 0, moves: 0, copies: 0, subs: new Set(), server: null, port: 0, onCopy, maxLine, hangSubscribe };
+  // Esvaziar (1.7): uidValidity, selectReadOnly ([READ-ONLY] no SELECT), permanentFlags e expungeNoop (EXPUNGE responde
+  // OK sem apagar) mudam no meio; dropExpungeOnce derruba a conexão no 1º EXPUNGE (o STORE antes dele valeu);
+  // throttleStoreOnce = o 1º STORE de \Deleted volta NO [THROTTLED]; onStore(srv, pasta) roda antes do OK do UID STORE;
+  // storeDelayPerUid = o OK do UID STORE demora tantos ms por mensagem da faixa (bloco lento)
+  const srv = { folders, log: [], conns: new Set(), appends: 0, appendsDone: 0, fetchRefused: 0, refusedLogins: 0, byes: 0, moves: 0, copies: 0, subs: new Set(), server: null, port: 0, onCopy, maxLine, hangSubscribe, uidValidity: 7, selectReadOnly, permanentFlags, expungeNoop, onStore };
+  let dropExpungeArmed = dropExpungeOnce;
+  let throttleArmed = throttleStoreOnce;
   let dropMoveArmed = dropMoveOnce;
   let dropSearchArmed = dropSearchOnce; // regex: o 1º SEARCH que casa derruba a conexão (48)
+  // COPYUID (1.7): só com UIDPLUS nas capacidades, com a UIDVALIDITY do servidor (a mesma de todas as pastas aqui);
+  // copyUidForge = o servidor junta um par de uma UID que ninguém pediu (999 → 1000)
+  const copyUid = /\bUIDPLUS\b/.test(caps);
+  const copyUidOf = (msgs, newUids) => `${srv.uidValidity} ${msgs.map((y) => y.uid).join(',')}${copyUidForge ? ',999' : ''} ${newUids.join(',')}${copyUidForge ? ',1000' : ''}`;
   const atomName = (name) => (/[\s"\\()%*{]/.test(name) || name === '' ? quote(name) : name);
   const childrenOf = (name) => [...folders.keys()].filter((n) => n.startsWith(name + delimiter));
   // Resposta forçada de CREATE/RENAME/DELETE: folderReplies[cmd] = (nome) => 'NO …' | null | { delay: ms } (DELETE:
@@ -286,7 +345,7 @@ function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, m
       c.closed = true;
       if (c.pendingTimer) clearTimeout(c.pendingTimer); // APPEND que não respondeu: não grava (a conexão já era)
     });
-    const log = (cmd, line) => srv.log.push({ at: Date.now(), conn: c.id, cmd, line });
+    const log = (cmd, line, len) => srv.log.push({ at: Date.now(), conn: c.id, cmd, line, len });
     c.write(`* OK [CAPABILITY ${CAPS}] pronto`);
     let buf = Buffer.alloc(0);
     sock.on('data', (d) => {
@@ -470,7 +529,7 @@ function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, m
     const byUid = !!m[2];
     const cmd = `${byUid ? 'UID ' : ''}${m[3].toUpperCase()}`;
     const rest = m[4] || '';
-    log(cmd, cmd === 'LOGIN' ? 'LOGIN ***' : line.slice(tag.length + 1, 200));
+    log(cmd, cmd === 'LOGIN' ? 'LOGIN ***' : line.slice(tag.length + 1, 200), line.length);
     const f = c.selected ? folders.get(c.selected) : null;
     switch (cmd) {
       case 'CAPABILITY':
@@ -541,7 +600,7 @@ function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, m
             return;
           }
           const unseen = x.msgs.filter((y) => !y.flags.has('\\Seen')).length;
-          c.write(`* STATUS ${quote(x.name)} (MESSAGES ${x.msgs.length} UNSEEN ${unseen} UIDNEXT ${x.uidNext} UIDVALIDITY 7)`);
+          c.write(`* STATUS ${quote(x.name)} (MESSAGES ${x.msgs.length} UNSEEN ${unseen} UIDNEXT ${x.uidNext} UIDVALIDITY ${srv.uidValidity})`);
           c.write(`${tag} OK`);
         };
         if (statusDelay) setTimeout(reply, statusDelay);
@@ -559,12 +618,12 @@ function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, m
         c.selected = name;
         c.exists = x.msgs.length;
         c.write('* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)');
-        if (permanentFlags) c.write(`* OK [PERMANENTFLAGS ${permanentFlags}] ok`);
+        if (srv.permanentFlags) c.write(`* OK [PERMANENTFLAGS ${srv.permanentFlags}] ok`);
         c.write(`* ${x.msgs.length} EXISTS`);
         c.write('* 0 RECENT');
-        c.write('* OK [UIDVALIDITY 7] uv');
+        c.write(`* OK [UIDVALIDITY ${srv.uidValidity}] uv`);
         c.write(`* OK [UIDNEXT ${x.uidNext}] next`);
-        c.write(`${tag} OK [${cmd === 'SELECT' ? 'READ-WRITE' : 'READ-ONLY'}] ok`);
+        c.write(`${tag} OK [${cmd === 'SELECT' && !srv.selectReadOnly ? 'READ-WRITE' : 'READ-ONLY'}] ok`);
         return;
       }
       case 'IDLE':
@@ -705,16 +764,25 @@ function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, m
           c.write(`${tag} ${storeReply.reply}`);
           return;
         }
+        if (throttleArmed && /\\Deleted/i.test(rest)) {
+          throttleArmed = false;
+          srv.log.push({ at: Date.now(), conn: c.id, cmd: 'STORE-THROTTLED', line: rest.split(' ')[0] });
+          c.write(`${tag} NO [THROTTLED] Too many commands, slow down`);
+          return;
+        }
         const max = f.msgs.length ? f.msgs[f.msgs.length - 1].uid : 0;
         // dropKeywords: responde OK e não guarda palavra-chave nenhuma (servidor que ignora o que não conhece)
         const flags = sm[4].split(/\s+/).filter(Boolean).filter((fl) => !(dropKeywords && sm[2] !== '-' && !fl.startsWith('\\')));
-        for (const x of f.msgs.filter((y) => inSet(y.uid, sm[1], max))) {
+        const hit = f.msgs.filter((y) => inSet(y.uid, sm[1], max));
+        for (const x of hit) {
           if (sm[2] === '-') flags.forEach((fl) => x.flags.delete(fl));
           else if (sm[2] === '+') flags.forEach((fl) => x.flags.add(fl));
           else x.flags = new Set(flags);
           if (!sm[3]) c.write(`* ${f.msgs.indexOf(x) + 1} FETCH (UID ${x.uid} FLAGS ${flagList(x)})`);
         }
-        c.write(`${tag} OK`);
+        if (srv.onStore) srv.onStore(srv, c.selected);
+        if (storeDelayPerUid > 0) setTimeout(() => c.write(`${tag} OK`), Math.round(hit.length * storeDelayPerUid));
+        else c.write(`${tag} OK`);
         return;
       }
       case 'UID MOVE':
@@ -739,7 +807,7 @@ function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, m
           dest.msgs.push(copy);
           return copy.uid;
         });
-        if (moving.length) c.write(`* OK [COPYUID 7 ${moving.map((y) => y.uid).join(',')} ${newUids.join(',')}] movidas`);
+        if (moving.length && copyUid) c.write(`* OK [COPYUID ${copyUidOf(moving, newUids)}] movidas`);
         f.msgs = f.msgs.filter((y) => !moving.includes(y));
         for (const sq of seqs.sort((a, b) => b - a)) c.write(`* ${sq} EXPUNGE`);
         c.exists = f.msgs.length;
@@ -766,7 +834,7 @@ function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, m
         });
         srv.copies++;
         if (srv.onCopy) srv.onCopy(srv, c.selected);
-        c.write(`${tag} OK ${copying.length ? `[COPYUID 7 ${copying.map((y) => y.uid).join(',')} ${newUids.join(',')}] ` : ''}copiadas`);
+        c.write(`${tag} OK ${copying.length && copyUid ? `[COPYUID ${copyUidOf(copying, newUids)}] ` : ''}copiadas`);
         return;
       }
       case 'STORE': {
@@ -792,10 +860,21 @@ function createImapServer({ key, cert, poisonUid = null, dropFetchOnce = null, m
           c.write(`${tag} BAD`);
           return;
         }
+        if (dropExpungeArmed) {
+          dropExpungeArmed = false;
+          srv.log.push({ at: Date.now(), conn: c.id, cmd: 'EXPUNGE-DERRUBADO', line: '' });
+          c.sock.destroy();
+          return;
+        }
+        if (srv.expungeNoop) {
+          c.write(`${tag} OK`);
+          return;
+        }
         const only = byUid ? new Set(pick(f, rest.trim(), true)) : null;
-        const going = f.msgs.filter((x) => x.flags.has('\\Deleted') && (!only || only.has(x)));
-        const seqs = going.map((x) => f.msgs.indexOf(x) + 1);
-        f.msgs = f.msgs.filter((x) => !going.includes(x));
+        const going = new Set(f.msgs.filter((x) => x.flags.has('\\Deleted') && (!only || only.has(x))));
+        const seqs = [];
+        f.msgs.forEach((x, i) => going.has(x) && seqs.push(i + 1));
+        f.msgs = f.msgs.filter((x) => !going.has(x));
         for (const sq of seqs.sort((a, b) => b - a)) c.write(`* ${sq} EXPUNGE`);
         c.exists = f.msgs.length;
         c.write(`${tag} OK`);
@@ -971,7 +1050,8 @@ const { createEngine } = require(ENGINE_PATH);
 const pending = new Map();
 const events = [];
 let seq = 0;
-const newEngine = () =>
+// env: o do worker.js (process.env); o caso 53 cria um com PALETTE_MAIL_CACHE_TTL_MS
+const newEngine = (env = {}) =>
   createEngine({
     send: (msg) => {
       if (!msg || typeof msg !== 'object') return;
@@ -981,11 +1061,15 @@ const newEngine = () =>
         resolve({ ...msg, at: Date.now() });
       } else if (msg.type === 'event') events.push({ ...msg, at: Date.now() });
     },
-    env: {},
+    env,
   });
 // let: o caso 47 troca o motor por outro (como o main recria o utilityProcess que caiu)
 let engine = newEngine();
+// A configuração de cada conta (a do último configure): a caixa que o plano do apagar pasta mostraria (1.7, w4-caixa)
+const CONFIGS = new Map();
+const boxNow = (id) => (CONFIGS.has(id) ? boxFor(CONFIGS.get(id)) : null);
 function call(method, params = {}, timeout = 120000) {
+  if (method === 'configure' && params.config) CONFIGS.set(params.account, params.config);
   const id = ++seq;
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
@@ -1001,7 +1085,7 @@ function call(method, params = {}, timeout = 120000) {
 }
 // Operação da tela como o main manda (service.js, mail:call): prazo do motor = agora + o que o main espera − 2 s, e o
 // main desiste no tempo dele (aqui: { code: 'timeout' }). O teste vê o que a tela veria.
-const MAIN_TIMEOUTS = { open: 60000, list: 60000, search: 60000, folders: 60000, renameFolder: 60000, markFolderRead: 60000, deleteFolder: 180000, contactsSeed: 60000, thread: 60000 };
+const MAIN_TIMEOUTS = { open: 60000, list: 60000, search: 60000, folders: 60000, renameFolder: 60000, markFolderRead: 60000, deleteFolder: 180000, contactsSeed: 60000, thread: 60000, emptyFolder: 60000 };
 function screen(method, params) {
   const wait = MAIN_TIMEOUTS[method] || 30000;
   return call(method, { ...params, deadline: Date.now() + wait - 2000 }, wait);
@@ -2144,16 +2228,16 @@ async function folderCrudCase(cert) {
   logMark = imap.log.length;
   const plan = await screen('deleteFolder', { account: A, folder: 'Clientes Antigos', dryRun: true });
   check('plano (dryRun): trash, 3 mensagens, 2 subpastas, nada mexido', plan.ok && plan.value.mode === 'trash' && plan.value.messages === 3 && plan.value.subfolders === 2 && imap.log.slice(logMark).every((e) => !/^(MOVE|DELETE|UID MOVE)$/.test(e.cmd)), plan.ok ? plan.value : describe(plan));
-  const few = await screen('deleteFolder', { account: A, folder: 'Clientes Antigos', expect: 2, mode: 'trash' });
+  const few = await screen('deleteFolder', { account: A, folder: 'Clientes Antigos', subfolders: 2, box: boxNow(A), expect: 2, mode: 'trash' });
   check('expect menor que o servidor tem: canceled, nada apagado', !few.ok && few.error.code === 'canceled' && imap.folders.has('Clientes Antigos/2026') && imap.cmds('DELETE').length === 0, describe(few));
-  const noExpect = await screen('deleteFolder', { account: A, folder: 'Clientes Antigos', mode: 'trash' });
-  const noMode = await screen('deleteFolder', { account: A, folder: 'Clientes Antigos', expect: 3 });
-  const badMode = await screen('deleteFolder', { account: A, folder: 'Clientes Antigos', expect: 3, mode: 'lixo' });
+  const noExpect = await screen('deleteFolder', { account: A, folder: 'Clientes Antigos', subfolders: 2, box: boxNow(A), mode: 'trash' });
+  const noMode = await screen('deleteFolder', { account: A, folder: 'Clientes Antigos', subfolders: 2, box: boxNow(A), expect: 3 });
+  const badMode = await screen('deleteFolder', { account: A, folder: 'Clientes Antigos', subfolders: 2, box: boxNow(A), expect: 3, mode: 'lixo' });
   check('sem expect, sem modo ou modo desconhecido (e sem dryRun): invalid, nada apagado', [noExpect, noMode, badMode].every((r) => !r.ok && r.error.code === 'invalid') && imap.cmds('DELETE').length === 0 && imap.moves === 0, [noExpect, noMode, badMode].map(describe));
   mark = events.length;
   logMark = imap.log.length;
   const trashBefore = imap.folders.get('Trash').msgs.length;
-  res = await screen('deleteFolder', { account: A, folder: 'Clientes Antigos', expect: 3, mode: 'trash' });
+  res = await screen('deleteFolder', { account: A, folder: 'Clientes Antigos', subfolders: 2, box: boxNow(A), expect: 3, mode: 'trash' });
   const deletes = imap.log.slice(logMark).filter((e) => e.cmd === 'DELETE').map((e) => unquote(e.line.replace(/^DELETE\s+/i, '')));
   const unsubs = imap.log.slice(logMark).filter((e) => e.cmd === 'UNSUBSCRIBE').length;
   check(
@@ -2171,7 +2255,7 @@ async function folderCrudCase(cert) {
   res = await screen('createFolder', { account: A, name: 'Vazia', parent: null });
   const movesBefore = imap.moves;
   const emptyPlan = await screen('deleteFolder', { account: A, folder: 'Vazia', dryRun: true });
-  const emptyDel = await screen('deleteFolder', { account: A, folder: 'Vazia', expect: 0, mode: 'trash' });
+  const emptyDel = await screen('deleteFolder', { account: A, folder: 'Vazia', subfolders: 0, box: boxNow(A), expect: 0, mode: 'trash' });
   check('pasta vazia: plano com 0 e apaga sem MOVE', emptyPlan.ok && emptyPlan.value.messages === 0 && emptyDel.ok && !imap.folders.has('Vazia') && imap.moves === movesBefore, { plan: emptyPlan.ok ? emptyPlan.value : describe(emptyPlan), del: describe(emptyDel), moves: imap.moves });
 
   // Marcar tudo como lida
@@ -2237,7 +2321,7 @@ async function folderGmailCase(cert) {
   check('vigia online', await startAccount(A, accountConfig(cert, imap, null)), statesOf(A));
   const plan = await screen('deleteFolder', { account: A, folder: 'Rotulo', dryRun: true });
   check('plano: labels, 2 mensagens', plan.ok && plan.value.mode === 'labels' && plan.value.messages === 2, plan.ok ? plan.value : describe(plan));
-  const res = await screen('deleteFolder', { account: A, folder: 'Rotulo', expect: 2, mode: 'labels' });
+  const res = await screen('deleteFolder', { account: A, folder: 'Rotulo', subfolders: 0, box: boxNow(A), expect: 2, mode: 'labels' });
   check('apagar marcador: DELETE sem nenhum MOVE antes', res.ok && res.value.mode === 'labels' && imap.moves === 0 && imap.cmds('UID MOVE').length === 0 && !imap.folders.has('Rotulo') && imap.folders.get('[Gmail]/Trash').msgs.length === 0, describe(res));
   const creates = imap.cmds('CREATE').length;
   const a = await screen('createFolder', { account: A, name: 'X', parent: '[Gmail]' });
@@ -2267,10 +2351,10 @@ async function folderRaceCase(cert) {
   imap.add('Sempre', { subject: 'Velha', seen: true });
   const A = 'borda-pastas-corrida';
   check('vigia online', await startAccount(A, accountConfig(cert, imap, null)), statesOf(A));
-  let res = await screen('deleteFolder', { account: A, folder: 'Uma', expect: 1, mode: 'trash' });
+  let res = await screen('deleteFolder', { account: A, folder: 'Uma', subfolders: 0, box: boxNow(A), expect: 1, mode: 'trash' });
   check('chegou uma no meio: move de novo e apaga (2 na Lixeira)', res.ok && imap.moves === 2 && !imap.folders.has('Uma') && imap.folders.get('Trash').msgs.length === 2, { res: describe(res), moves: imap.moves });
   const deletes = imap.cmds('DELETE').length;
-  res = await screen('deleteFolder', { account: A, folder: 'Sempre', expect: 1, mode: 'trash' });
+  res = await screen('deleteFolder', { account: A, folder: 'Sempre', subfolders: 0, box: boxNow(A), expect: 1, mode: 'trash' });
   check('continua chegando: para sem DELETE (canceled) e a pasta fica', !res.ok && res.error.code === 'canceled' && imap.cmds('DELETE').length === deletes && imap.folders.has('Sempre'), describe(res));
   await call('forget', { account: A });
   imap.close();
@@ -2280,9 +2364,9 @@ async function folderRaceCase(cert) {
   drop.add('Queda', { subject: 'Velha', seen: true });
   const B = 'borda-pastas-queda';
   check('vigia online (queda no MOVE)', await startAccount(B, accountConfig(cert, drop, null)), statesOf(B));
-  res = await screen('deleteFolder', { account: B, folder: 'Queda', expect: 1, mode: 'trash' });
+  res = await screen('deleteFolder', { account: B, folder: 'Queda', subfolders: 0, box: boxNow(B), expect: 1, mode: 'trash' });
   check('queda no MOVE: erro de conexão e a pasta fica', !res.ok && res.error.code === 'offline' && drop.folders.has('Queda') && drop.cmds('DELETE').length === 0, describe(res));
-  res = await screen('deleteFolder', { account: B, folder: 'Queda', expect: 1, mode: 'trash' });
+  res = await screen('deleteFolder', { account: B, folder: 'Queda', subfolders: 0, box: boxNow(B), expect: 1, mode: 'trash' });
   check('tentar de novo conclui', res.ok && !drop.folders.has('Queda') && drop.folders.get('Trash').msgs.length === 1, describe(res));
   await call('forget', { account: B });
   drop.close();
@@ -2316,11 +2400,11 @@ async function folderReviewCase(cert) {
   let plan = await screen('deleteFolder', { account: A, folder: 'Velha', dryRun: true });
   const trashBox = a.folders.get('Trash');
   a.folders.delete('Trash');
-  let res = await screen('deleteFolder', { account: A, folder: 'Velha', expect: 2, mode: plan.ok ? plan.value.mode : 'trash' });
+  let res = await screen('deleteFolder', { account: A, folder: 'Velha', subfolders: 0, box: boxNow(A), expect: 2, mode: plan.ok ? plan.value.mode : 'trash' });
   check('a Lixeira sumiu depois do plano (trash): canceled com o motivo, nenhum DELETE, as 2 mensagens ficam', plan.ok && plan.value.mode === 'trash' && !res.ok && res.error.code === 'canceled' && /Lixeira não está mais disponível/.test(res.error.message) && a.cmds('DELETE').length === 0 && total(a, 'Um') + total(a, 'Dois') === 2 && logsOf(A).some((l) => /o modo mudou desde a confirmação \(trash → forever\)/.test(l)), describe(res));
   plan = await screen('deleteFolder', { account: A, folder: 'Velha', dryRun: true });
   a.folders.set('Trash', trashBox);
-  res = await screen('deleteFolder', { account: A, folder: 'Velha', expect: 2, mode: plan.ok ? plan.value.mode : 'forever' });
+  res = await screen('deleteFolder', { account: A, folder: 'Velha', subfolders: 0, box: boxNow(A), expect: 2, mode: plan.ok ? plan.value.mode : 'forever' });
   check('confirmado "para sempre" e a Lixeira voltou: canceled ("O servidor mudou"), nada apagado', plan.ok && plan.value.mode === 'forever' && !res.ok && res.error.code === 'canceled' && /mudou desde a confirmação/.test(res.error.message) && a.folders.has('Velha') && a.cmds('DELETE').length === 0, describe(res));
   await call('forget', { account: A });
   a.close();
@@ -2332,7 +2416,7 @@ async function folderReviewCase(cert) {
   const B = 'borda-revisao-vazia';
   check('vigia online (contada vazia)', await startAccount(B, accountConfig(cert, b, null)), statesOf(B));
   plan = await screen('deleteFolder', { account: B, folder: 'P', dryRun: true });
-  res = await screen('deleteFolder', { account: B, folder: 'P', expect: 1, mode: 'trash' });
+  res = await screen('deleteFolder', { account: B, folder: 'P', subfolders: 1, box: boxNow(B), expect: 1, mode: 'trash' });
   const trashB = b.folders.get('Trash').msgs.map((m) => m.subject);
   check('a que chegou na mãe (contada vazia) vai para a Lixeira antes do DELETE', plan.ok && plan.value.messages === 1 && res.ok && !b.folders.has('P') && trashB.includes('Chegou na mae') && trashB.includes('Na filha'), { res: describe(res), trashB });
   await call('forget', { account: B });
@@ -2357,7 +2441,7 @@ async function folderReviewCase(cert) {
   c.add('X', { subject: 'Velha 2', seen: true });
   const C = 'borda-revisao-semmove';
   check('vigia online (sem MOVE)', await startAccount(C, accountConfig(cert, c, null)), statesOf(C));
-  res = await screen('deleteFolder', { account: C, folder: 'X', expect: 2, mode: 'trash' });
+  res = await screen('deleteFolder', { account: C, folder: 'X', subfolders: 0, box: boxNow(C), expect: 2, mode: 'trash' });
   const trashC = c.folders.get('Trash').msgs.map((m) => m.subject);
   const storesC = c.cmds('UID STORE').map((e) => e.line);
   check('sem MOVE: tudo na Lixeira (a do meio do COPY também), STORE e EXPUNGE só por UID num intervalo fechado', res.ok && !c.folders.has('X') && trashC.includes('Chegou durante o COPY') && trashC.length === 3 && c.cmds('STORE').length === 0 && c.cmds('EXPUNGE').length === 0 && storesC.every((l) => /^UID STORE 1:\d+ /.test(l)), { res: describe(res), trashC, storesC });
@@ -2399,7 +2483,7 @@ async function folderReviewCase(cert) {
   const F = 'borda-revisao-meio';
   check('vigia online (erro no meio)', await startAccount(F, { ...accountConfig(cert, f, null), archive: 'Q/A' }), statesOf(F));
   mark = events.length;
-  res = await screen('deleteFolder', { account: F, folder: 'Q', expect: 0, mode: 'trash' });
+  res = await screen('deleteFolder', { account: F, folder: 'Q', subfolders: 2, box: boxNow(F), expect: 0, mode: 'trash' });
   const goneF = ['Q', 'Q/A', 'Q/B'].filter((x) => !f.folders.has(x));
   const movedF = !res.ok && res.error.detail && Array.isArray(res.error.detail.moved) ? res.error.detail.moved : null;
   const cfgF = await waitFor(() => eventsOf(F, 'config', mark).find((x) => x.data.archive === null), 3000);
@@ -2430,13 +2514,13 @@ async function folderReviewCase(cert) {
   check('vigia online (para sempre)', await startAccount(G, accountConfig(cert, g, null)), statesOf(G));
   plan = await screen('deleteFolder', { account: G, folder: 'Sem', dryRun: true });
   g.add('Sem', { subject: 'Depois do plano', seen: false });
-  res = await screen('deleteFolder', { account: G, folder: 'Sem', expect: plan.ok ? plan.value.messages : 2, mode: 'forever' });
+  res = await screen('deleteFolder', { account: G, folder: 'Sem', subfolders: 1, box: boxNow(G), expect: plan.ok ? plan.value.messages : 2, mode: 'forever' });
   check('para sempre: chegou depois do plano → canceled, nenhum DELETE, nada some', plan.ok && plan.value.mode === 'forever' && plan.value.messages === 2 && !res.ok && res.error.code === 'canceled' && g.cmds('DELETE').length === 0 && g.folders.get('Sem').msgs.length === 3, { plan: plan.ok ? plan.value : describe(plan), res: describe(res) });
   plan = await screen('deleteFolder', { account: G, folder: 'Sem', dryRun: true });
-  res = await screen('deleteFolder', { account: G, folder: 'Sem', expect: plan.ok ? plan.value.messages : 3, mode: 'forever' });
+  res = await screen('deleteFolder', { account: G, folder: 'Sem', subfolders: 1, box: boxNow(G), expect: plan.ok ? plan.value.messages : 3, mode: 'forever' });
   const movedG = !res.ok && res.error.detail ? res.error.detail.moved : null;
   check('para sempre: chegou entre a contagem e o DELETE → reconfere, canceled; a filha (vazia) saiu e vai em detail.moved', !res.ok && res.error.code === 'canceled' && g.folders.has('Sem') && !g.folders.has('Sem/Filha') && g.folders.get('Sem').msgs.length === 4 && JSON.stringify(movedG) === JSON.stringify([{ from: 'Sem/Filha', to: null }]), { res: describe(res), movedG });
-  res = await call('deleteFolder', { account: G, folder: 'Lenta', expect: 1, mode: 'forever', deadline: Date.now() + 9000 }, 20000);
+  res = await call('deleteFolder', { account: G, folder: 'Lenta', subfolders: 1, box: boxNow(G), expect: 1, mode: 'forever', deadline: Date.now() + 9000 }, 20000);
   check('prazo perto do fim entre uma pasta e outra: offline ("parte da pasta"), a mãe fica, a filha em detail.moved', !res.ok && res.error.code === 'offline' && /parte da pasta/.test(res.error.message) && g.folders.has('Lenta') && !g.folders.has('Lenta/F') && g.folders.get('Lenta').msgs.length === 1 && res.error.detail && JSON.stringify(res.error.detail.moved) === JSON.stringify([{ from: 'Lenta/F', to: null }]), describe(res));
   await call('forget', { account: G });
   g.close();
@@ -3341,7 +3425,7 @@ async function main() {
   unitChecks();
   // MAIL_EDGE_ONLY=2,5 roda só esses casos (depuração)
   const only = (process.env.MAIL_EDGE_ONLY || '').split(',').filter(Boolean);
-  const cases = [poisonCase, ownConnectionCase, connectionLimitCase, appendDropCase, answeredOrderCase, tempFailCase, copyLoginTempFailCase, copyAfterReconfigureCase, queuedCopyAfterReconfigureCase, reconfigureDuringSmtpCase, (c) => sameServerReconfigureCase(c, 'senha'), (c) => sameServerReconfigureCase(c, 'smtp'), byeCase, noListStatusCase, isolationCase, cursorFallbackCase, commandRefusalCase, rawNameCase, byeSearchCase, listStatusRefusedCase, searchPagingCase, unsupportedCase, attachmentsSearchCase, folderCrudCase, folderCourierCase, folderGmailCase, folderRaceCase, folderReviewCase, tagsStoreCase, tagsRefusedCase, contactsSeedCase, filterPagingCase, threadHeadersCase, threadRefusedCase, threadGmailCase, threadSlowSentCase, contactExactCase, attachmentShapesCase, threadCapCase, threadEmptySubjectCase, relatedNullCase, seedWindowCase, lowPriorityCase, tagKeywordsCase, signatureMimeCase, signatureTooBigCase, signatureRestartCase, findSentCase, stageForwardCase, smtpHintCase, gmailSystemCase, gmailRootElsewhereCase];
+  const cases = [poisonCase, ownConnectionCase, connectionLimitCase, appendDropCase, answeredOrderCase, tempFailCase, copyLoginTempFailCase, copyAfterReconfigureCase, queuedCopyAfterReconfigureCase, reconfigureDuringSmtpCase, (c) => sameServerReconfigureCase(c, 'senha'), (c) => sameServerReconfigureCase(c, 'smtp'), byeCase, noListStatusCase, isolationCase, cursorFallbackCase, commandRefusalCase, rawNameCase, byeSearchCase, listStatusRefusedCase, searchPagingCase, unsupportedCase, attachmentsSearchCase, folderCrudCase, folderCourierCase, folderGmailCase, folderRaceCase, folderReviewCase, tagsStoreCase, tagsRefusedCase, contactsSeedCase, filterPagingCase, threadHeadersCase, threadRefusedCase, threadGmailCase, threadSlowSentCase, contactExactCase, attachmentShapesCase, threadCapCase, threadEmptySubjectCase, relatedNullCase, seedWindowCase, lowPriorityCase, tagKeywordsCase, signatureMimeCase, signatureTooBigCase, signatureRestartCase, findSentCase, stageForwardCase, smtpHintCase, gmailSystemCase, gmailRootElsewhereCase, attachmentCacheCase, emptyUidplusCase, emptyNoUidplusCase, emptyBigCase, emptyRefusalsCase, moveMapCase, moveStaleCase, moveManyCase, moveGmailAllCase, emptyBoxCase, undoBoxCase, undoDuringEmptyCase, deleteForeverStaleCase, emptyMidFailCase, deleteFolderBoxCase];
   for (const [i, fn] of cases.entries()) {
     if (only.length && !only.includes(String(i + 1))) continue;
     // Um caso que quebra (versão antiga sem um comando, servidor falso que não responde…) não impede os outros
@@ -3353,7 +3437,7 @@ async function main() {
   }
   // Privacidade: nada de senha, assunto ou texto nos logs do motor
   const logs = events.filter((e) => e.name === 'log').map((e) => String(e.data && e.data.message));
-  const leaks = logs.filter((l) => /senha-de-teste|Envenenada|Cópia lenta|Cópia passageira|Cópia trocada|Cópia mesmo|Original|Texto do teste|Linha comprida|bruno@|fulano@|Temporary|Maximum number|Internal error|danificada|Orçamento|Relatórios|Etiqueta-|P&D|Pagina|Cursor \d|Tudo recusado|Busca \d|paginada|Sem etiqueta|Anexo gmail|Anexo \d|palette_|seis@|raiz@|Clientes|Projetos|Notas|Fantasma|Proibida|Rotulo|Lenta|Marcada|Chegou agora|Folha|Contas|Velha|Chegou na mae|Na filha|Chegou durante|Boletins|Arquivo 2026|Chegou no meio|Depois do plano|Grupo|Rot\b|Enviada-|Filtro-|Carla|Diego|erica@|carla@|diego@|Reuniao|Golpe|Outro assunto|Assunto mudou|quinta|conv\.test|1790000000000000001|mariana|joana|Para a Ana|Cco Ana|De Ana|Nome Ana|evil\.test|Golpista|Cadeia|Chamado|Alerta \d|ruido\.test|dest\d+@|Pessoa \d|Livre-44|Rodape-|Ana Souza|Financeiro|vincii\.test|Agendada-|Encaminhar-49|relatorio|notas de teste|notas\.txt|logo49|quota exceeded|Greylisted|User unknown|rate limit|@palette\.test>|Fornecedores|Prioridade/i.test(l));
+  const leaks = logs.filter((l) => /senha-de-teste|Envenenada|Cópia lenta|Cópia passageira|Cópia trocada|Cópia mesmo|Original|Texto do teste|Linha comprida|bruno@|fulano@|Temporary|Maximum number|Internal error|danificada|Orçamento|Relatórios|Etiqueta-|P&D|Pagina|Cursor \d|Tudo recusado|Busca \d|paginada|Sem etiqueta|Anexo gmail|Anexo \d|palette_|seis@|raiz@|Clientes|Projetos|Notas|Fantasma|Proibida|Rotulo|Lenta|Marcada|Chegou agora|Folha|Contas|Velha|Chegou na mae|Na filha|Chegou durante|Boletins|Arquivo 2026|Chegou no meio|Depois do plano|Grupo|Rot\b|Enviada-|Filtro-|Carla|Diego|erica@|carla@|diego@|Reuniao|Golpe|Outro assunto|Assunto mudou|quinta|conv\.test|1790000000000000001|mariana|joana|Para a Ana|Cco Ana|De Ana|Nome Ana|evil\.test|Golpista|Cadeia|Chamado|Alerta \d|ruido\.test|dest\d+@|Pessoa \d|Livre-44|Rodape-|Ana Souza|Financeiro|vincii\.test|Agendada-|Encaminhar-49|relatorio|notas de teste|notas\.txt|logo49|quota exceeded|Greylisted|User unknown|rate limit|@palette\.test>|Fornecedores|Prioridade|Cache-53|cache53|cache-53|Lixo|Velhas|Chegou depois|Ja apagada|Chegou no STORE|Entrada 5\d|Golpe 54|Golpe n|Nao existe|Mover-\d|Gmail-61|Caixa-62|Desfazer-63|Nova-65|Caixa-67|Projetos-67/i.test(l));
   check('logs do motor sem senha nem conteúdo', leaks.length === 0, leaks.slice(0, 3));
   const r = await call('shutdown', {}, 5000);
   check('shutdown', r.ok, describe(r));
@@ -3427,6 +3511,825 @@ async function gmailRootElsewhereCase(cert) {
   check('fora do Gmail: renomeia, cria dentro de "[Gmail]" e o apagar mostra o plano (RENAME e CREATE mandados)', b.ok && c.ok && d.ok && d.value.messages === 1 && dv.cmds('RENAME').length === 1 && dv.folders.has('[Gmail]/Favoritas') && dv.folders.has('[Gmail]/Antigas'), { b: describe(b), c: describe(c), d: d.ok ? d.value : describe(d) });
   await call('forget', { account: D });
   dv.close();
+}
+
+// ---------- 53. cache de anexos do motor (1.7) ----------
+
+/** Mensagem com um anexo de `bytes` (base64 em linhas de 76, como os clientes mandam) e o conteúdo dele. */
+function attachmentRaw(tag, bytes) {
+  const content = crypto.randomBytes(bytes);
+  const lines = [];
+  for (let i = 0; i < content.length; i += 57) lines.push(content.subarray(i, i + 57).toString('base64'));
+  const head = [
+    `Message-ID: <cache-${tag}@exemplo.com>`,
+    `Subject: Cache-${tag}`,
+    'From: Fulano <fulano@exemplo.com>',
+    'To: ana@palette.test',
+    'Date: Mon, 1 Dec 2026 10:00:00 +0000',
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/mixed; boundary="c53"',
+    '',
+    '--c53',
+    'Content-Type: text/plain; charset=utf-8',
+    '',
+    'Texto.',
+    '--c53',
+    `Content-Type: application/octet-stream; name="cache-${tag}.bin"`,
+    `Content-Disposition: attachment; filename="cache-${tag}.bin"`,
+    'Content-Transfer-Encoding: base64',
+    '',
+  ].join('\r\n');
+  return { content, raw: Buffer.from(`${head}\r\n${lines.join('\r\n')}\r\n--c53--\r\n`, 'latin1') };
+}
+
+async function attachmentCacheCase(cert) {
+  console.log('== 53. cache de anexos (1.7): no máximo 30 MB juntos e sai depois do prazo sem uso; dentro dele salva sem rede');
+  const MB = 1024 * 1024;
+  const v8 = require('node:v8');
+  v8.setFlagsFromString('--expose-gc');
+  const gc = require('node:vm').runInNewContext('gc');
+  const settleGc = async () => {
+    for (let i = 0; i < 3; i++) {
+      gc();
+      await delay(50);
+    }
+    return process.memoryUsage().external; // no Node do Electron os buffers contam em external (arrayBuffers fica 0)
+  };
+  const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+  const sourcesOf = (srv) => srv.log.filter((e) => (e.cmd === 'FETCH' || e.cmd === 'UID FETCH') && /BODY(?:\.PEEK)?\[\]/i.test(e.line)).length;
+  const attOf = (res) => (res.ok && Array.isArray(res.value.attachments) ? res.value.attachments.find((a) => !a.inline) || null : null);
+  let n = 0;
+  const save = async (account, uid, att) => {
+    const target = path.join(SCRATCH, `cache53-${++n}.bin`);
+    const r = await call('saveAttachment', { account, folder: 'INBOX', uid, id: att ? att.id : 'x', path: target, deadline: Date.now() + 178000 }, 180000);
+    return { r, target };
+  };
+  const savedAs = ({ r, target }, want) => r.ok && fs.existsSync(target) && sha(fs.readFileSync(target)) === sha(want.content);
+  const open = (account, uid) => screen('open', { account, folder: 'INBOX', uid, markSeen: false });
+
+  const imap = createImapServer({ ...cert });
+  await imap.listen();
+  const A = 'borda-cache-anexos';
+  check('vigia online', await startAccount(A, accountConfig(cert, imap, null)), statesOf(A));
+  const small = attachmentRaw('53a', 256 * 1024);
+  const big1 = attachmentRaw('53b', 18 * MB);
+  const big2 = attachmentRaw('53c', 18 * MB);
+  const mSmall = imap.add('INBOX', { subject: 'Cache-53a', raw: small.raw });
+  const mBig1 = imap.add('INBOX', { subject: 'Cache-53b', raw: big1.raw });
+  const mBig2 = imap.add('INBOX', { subject: 'Cache-53c', raw: big2.raw });
+  // Dentro do prazo: abrir e salvar duas vezes = a mensagem inteira vem uma vez
+  let mark = sourcesOf(imap);
+  const aSmall = attOf(await open(A, mSmall.uid));
+  const s1 = await save(A, mSmall.uid, aSmall);
+  const s2 = await save(A, mSmall.uid, aSmall);
+  check('abrir e salvar duas vezes dentro do prazo: a mensagem inteira vem do servidor uma vez só', !!aSmall && savedAs(s1, small) && savedAs(s2, small) && sourcesOf(imap) - mark === 1, { fetches: sourcesOf(imap) - mark, s1: describe(s1.r), s2: describe(s2.r) });
+  // Teto de 30 MB juntos: duas de 18 MB → a mais antiga sai (com o teto de 80 MB as duas ficavam)
+  const aBig1 = attOf(await open(A, mBig1.uid));
+  const aBig2 = attOf(await open(A, mBig2.uid));
+  mark = sourcesOf(imap);
+  const s3 = await save(A, mBig2.uid, aBig2);
+  check('a mais recente de 18 MB continua no cache: salvar não baixa de novo', !!aBig2 && savedAs(s3, big2) && sourcesOf(imap) - mark === 0, { fetches: sourcesOf(imap) - mark, s3: describe(s3.r) });
+  mark = sourcesOf(imap);
+  const s4 = await save(A, mBig1.uid, aBig1);
+  check('duas de 18 MB passam de 30 MB: a mais antiga saiu do cache e salvar baixa de novo', !!aBig1 && savedAs(s4, big1) && sourcesOf(imap) - mark === 1, { fetches: sourcesOf(imap) - mark, s4: describe(s4.r) });
+  // Sem rede dentro do prazo: o que a tela mostrava ainda salva (o cache vale com a conexão fora do ar)
+  await open(A, mSmall.uid);
+  const markState = events.length;
+  imap.close();
+  const s5 = await save(A, mSmall.uid, aSmall);
+  check('sem rede (servidor derrubado), dentro do prazo: salvar continua funcionando pelo cache', savedAs(s5, small), { s5: describe(s5.r), states: statesOf(A, markState) });
+  await call('forget', { account: A });
+
+  // Prazo curto num motor novo (como o main recria o utilityProcess): passado o prazo sem uso, salvar baixa de novo e
+  // a memória dos anexos volta sozinha (a varredura tira a entrada; o GC devolve os buffers)
+  const prev = engine;
+  const down = await call('shutdown', {}, 5000);
+  engine = newEngine({ PALETTE_MAIL_CACHE_TTL_MS: '300' });
+  try {
+    const imap2 = createImapServer({ ...cert });
+    await imap2.listen();
+    const B = 'borda-cache-prazo';
+    check('motor com PALETTE_MAIL_CACHE_TTL_MS=300: vigia online', down.ok && prev !== engine && (await startAccount(B, accountConfig(cert, imap2, null))), statesOf(B));
+    const mid = attachmentRaw('53d', 12 * MB);
+    const mMid = imap2.add('INBOX', { subject: 'Cache-53d', raw: mid.raw });
+    const before = await settleGc();
+    const aMid = attOf(await open(B, mMid.uid));
+    const loaded = await settleGc();
+    await delay(1200);
+    const after = await settleGc();
+    mark = sourcesOf(imap2);
+    const s6 = await save(B, mMid.uid, aMid);
+    check('passado o prazo sem uso: salvar baixa a mensagem de novo', !!aMid && savedAs(s6, mid) && sourcesOf(imap2) - mark === 1, { fetches: sourcesOf(imap2) - mark, s6: describe(s6.r) });
+    const mb = (x) => Math.round(x / MB);
+    check('... e o cache soltou a memória sozinho (os 12 MB voltam sem ninguém pedir)', loaded - before >= 10 * MB && after - before < 4 * MB, { antes: mb(before), aberta: mb(loaded), depois: mb(after) });
+    await call('forget', { account: B });
+    imap2.close();
+  } finally {
+    await call('shutdown', {}, 5000);
+    engine = newEngine();
+  }
+}
+
+// ---------- 54–57. Esvaziar a Lixeira e o Spam (1.7) ----------
+const EMPTY_BASE = [['INBOX', null], ['Sent', '\\Sent'], ['Trash', '\\Trash'], ['Junk', '\\Junk'], ['Archive', '\\Archive']];
+// box (1.7, revisão W2): a caixa do plano vai em toda fatia
+const emptyScope = (plan) => ({ expect: plan.messages, maxUid: plan.maxUid, uidValidity: plan.uidValidity, box: plan.box });
+const lines = (srv, cmd, from = 0) => srv.log.slice(from).filter((e) => e.cmd === cmd).map((e) => e.line);
+
+async function emptyUidplusCase(cert) {
+  console.log('== 54. esvaziar (1.7) com UIDPLUS: plano, só a Lixeira e o Spam, faixa fechada até o maior UID do plano, recusas');
+  const imap = createImapServer({ ...cert, baseFolders: EMPTY_BASE, extraFolders: ['Clientes', 'Trash/Velhas'] });
+  await imap.listen();
+  for (let i = 1; i <= 5; i++) imap.add('Trash', { subject: `Lixo ${i}`, seen: i % 2 === 0 });
+  imap.add('Junk', { subject: 'Golpe 54' });
+  imap.add('INBOX', { subject: 'Entrada 54' });
+  const A = 'borda-esvaziar';
+  check('vigia online', await startAccount(A, accountConfig(cert, imap, null)), statesOf(A));
+  const mark = events.length;
+  const plan = await screen('emptyFolder', { account: A, folder: 'Trash', dryRun: true });
+  const pv = plan.ok ? plan.value : null;
+  check('plano da Lixeira: trash, 5 mensagens, maior UID 5, UIDVALIDITY em texto, UIDPLUS, pode apagar, 1 subpasta', !!pv && pv.kind === 'trash' && pv.messages === 5 && pv.maxUid === 5 && pv.uidValidity === '7' && pv.uidplus === true && pv.canDelete === true && pv.subfolders === 1, pv || describe(plan));
+  const junkPlan = await screen('emptyFolder', { account: A, folder: 'Junk', dryRun: true });
+  check('plano do Spam: junk, 1 mensagem, maior UID 1', junkPlan.ok && junkPlan.value.kind === 'junk' && junkPlan.value.messages === 1 && junkPlan.value.maxUid === 1 && junkPlan.value.subfolders === 0, junkPlan.ok ? junkPlan.value : describe(junkPlan));
+  // Fora da Lixeira e do Spam: invalid, sem SELECT nem STORE (nem no plano, nem na execução); pasta que não existe: not-found
+  const selects = imap.cmds('SELECT').length;
+  const stores = imap.cmds('UID STORE').length;
+  const others = [];
+  for (const folder of ['INBOX', 'Clientes', 'Archive', 'Trash/Velhas']) {
+    const a = await screen('emptyFolder', { account: A, folder, dryRun: true });
+    const b = await screen('emptyFolder', { account: A, folder, expect: 1, maxUid: 1, uidValidity: '7', box: pv && pv.box });
+    others.push({ folder, plan: a.ok ? 'ok' : a.error.code, run: b.ok ? 'ok' : b.error.code, text: a.ok ? '' : a.error.message });
+  }
+  const missing = await screen('emptyFolder', { account: A, folder: 'Nao existe', dryRun: true });
+  check('Entrada, pasta comum, Arquivo e subpasta da Lixeira: invalid ("Só a Lixeira e o Spam…"), sem SELECT nem STORE; a que não existe: not-found', others.every((o) => o.plan === 'invalid' && o.run === 'invalid' && o.text === 'Só a Lixeira e o Spam podem ser esvaziados.') && !missing.ok && missing.error.code === 'not-found' && imap.cmds('SELECT').length === selects && imap.cmds('UID STORE').length === stores, { others, missing: describe(missing) });
+  // Pedidos incompletos: invalid antes de tudo
+  const bad = [
+    await screen('emptyFolder', { account: A, folder: 'Trash', expect: 5, maxUid: 5, box: pv && pv.box }),
+    await screen('emptyFolder', { account: A, folder: 'Trash', expect: 5, maxUid: 5, uidValidity: 7, box: pv && pv.box }),
+    await screen('emptyFolder', { account: A, folder: 'Trash', expect: -1, maxUid: 5, uidValidity: '7', box: pv && pv.box }),
+    await screen('emptyFolder', { account: A, folder: 'Trash', expect: 5, maxUid: 0, uidValidity: '7', box: pv && pv.box }),
+    await screen('emptyFolder', { account: A, folder: 'Trash', expect: 5, maxUid: 5, uidValidity: '7x', box: pv && pv.box }),
+  ];
+  check('sem uidValidity, uidValidity número, expect negativo, maxUid 0 ou uidValidity com letra: invalid, sem STORE', bad.every((r) => !r.ok && r.error.code === 'invalid') && imap.cmds('UID STORE').length === stores, bad.map(describe));
+  // Chegam duas depois do plano: a 6 e a 7 já marcada \Deleted por "outro programa"
+  imap.add('Trash', { subject: 'Chegou depois' });
+  imap.add('Trash', { subject: 'Ja apagada', flags: ['\\Deleted'] });
+  // UIDVALIDITY trocada (a Lixeira foi recriada): canceled, sem STORE. A Entrada é aberta antes, para a Lixeira ser
+  // selecionada de novo (o SELECT é que traz a UIDVALIDITY nova)
+  imap.uidValidity = 8;
+  await screen('list', { account: A, folder: 'INBOX', limit: 5 });
+  const changed = await screen('emptyFolder', { account: A, folder: 'Trash', ...emptyScope(pv) });
+  check('UIDVALIDITY trocada desde o plano: canceled ("A Lixeira mudou…"), nenhum STORE', !changed.ok && changed.error.code === 'canceled' && /^A Lixeira mudou no servidor desde a confirmação/.test(changed.error.message) && imap.cmds('UID STORE').length === stores, describe(changed));
+  imap.uidValidity = 7;
+  await screen('list', { account: A, folder: 'INBOX', limit: 5 });
+  const fewer = await screen('emptyFolder', { account: A, folder: 'Trash', expect: 4, maxUid: 5, uidValidity: '7', box: pv && pv.box });
+  check('expect 4 com 5 no escopo: canceled ("Chegaram mensagens novas…"), nenhum STORE', !fewer.ok && fewer.error.code === 'canceled' && /^Chegaram mensagens novas/.test(fewer.error.message) && imap.cmds('UID STORE').length === stores, describe(fewer));
+  const logMark = imap.log.length;
+  const late = await call('emptyFolder', { account: A, folder: 'Trash', ...emptyScope(pv), deadline: Date.now() - 1000 });
+  const lateCmds = imap.log.slice(logMark).filter((e) => e.cmd !== 'IDLE' && e.cmd !== 'NOOP');
+  check('prazo vencido: recusa sem nenhum comando no servidor', !late.ok && late.error.code === 'offline' && lateCmds.length === 0, { res: describe(late), cmds: lateCmds.map((e) => e.cmd) });
+  // A execução: só 1:5 (as que o plano mostrou); a 6 e a 7 ficam, mesmo a 7 já marcada
+  const runMark = imap.log.length;
+  const run = await screen('emptyFolder', { account: A, folder: 'Trash', ...emptyScope(pv) });
+  const rv = run.ok ? run.value : null;
+  const left = imap.folders.get('Trash').msgs.map((m) => m.uid);
+  check('execução: deleted 5, remaining 0, newer 2, done; ficam a 6 e a 7', !!rv && rv.kind === 'trash' && rv.deleted === 5 && rv.remaining === 0 && rv.newer === 2 && rv.done === true && left.join(',') === '6,7', { rv, left });
+  check('comandos exatos: UID STORE 1:5 +FLAGS.SILENT (\\Deleted) e UID EXPUNGE 1:5, nenhum EXPUNGE sem UID', lines(imap, 'UID STORE', runMark).join('|') === 'UID STORE 1:5 +FLAGS.SILENT (\\Deleted)' && lines(imap, 'UID EXPUNGE', runMark).join('|') === 'UID EXPUNGE 1:5' && lines(imap, 'EXPUNGE', runMark).length === 0, { store: lines(imap, 'UID STORE', runMark), expunge: lines(imap, 'UID EXPUNGE', runMark), plain: lines(imap, 'EXPUNGE', runMark) });
+  check('evento changed da Lixeira', !!(await waitFor(() => eventsOf(A, 'changed', mark).some((e) => e.data && e.data.folder === 'Trash'), 3000)));
+  // Spam com o escopo acima das existentes (maxUid 9): o bloco é a faixa da lista (só a 1), e a que chega marcada no
+  // meio do STORE (UID 2) fica — o EXPUNGE é só da faixa
+  const spamMark = imap.log.length;
+  imap.onStore = (srv, folder) => {
+    if (folder !== 'Junk') return;
+    imap.onStore = null;
+    srv.add('Junk', { subject: 'Chegou no STORE', flags: ['\\Deleted'] });
+  };
+  const spam = await screen('emptyFolder', { account: A, folder: 'Junk', expect: 1, maxUid: 9, uidValidity: '7', box: junkPlan.ok ? junkPlan.value.box : null });
+  const spamLeft = imap.folders.get('Junk').msgs.map((m) => m.uid);
+  check('Spam: a faixa vem da lista (UID STORE 1, UID EXPUNGE 1); a que chegou marcada no meio fica (remaining 1)', spam.ok && spam.value.kind === 'junk' && spam.value.deleted === 1 && spam.value.remaining === 1 && spam.value.done === false && spamLeft.join(',') === '2' && lines(imap, 'UID EXPUNGE', spamMark).join('|') === 'UID EXPUNGE 1', { res: spam.ok ? spam.value : describe(spam), spamLeft, expunge: lines(imap, 'UID EXPUNGE', spamMark) });
+  const logs = logsOf(A, mark);
+  check('log do esvaziar só com códigos e contagens (plano tipo=trash mensagens=5 uidplus=sim; apagadas=5 restantes=0 novas=2), sem caminho', logs.includes('esvaziar: plano tipo=trash mensagens=5 uidplus=sim') && logs.some((l) => /^esvaziar: tipo=trash apagadas=5 restantes=0 novas=2 blocos=1 em \d+ ms$/.test(l)) && logs.includes('esvaziar: canceled (uidvalidity)') && logs.includes('esvaziar: canceled (expect)') && !logs.some((l) => /esvaziar/.test(l) && /Trash|Junk|Velhas|Clientes|Lixo|Golpe/.test(l)), logs.filter((l) => /esvaziar/.test(l)));
+  await call('forget', { account: A });
+  imap.close();
+}
+
+async function emptyNoUidplusCase(cert) {
+  console.log('== 55. esvaziar (1.7) sem UIDPLUS: EXPUNGE comum, que leva também a \\Deleted de fora do escopo (documentado)');
+  const imap = createImapServer({ ...cert, caps: 'IMAP4rev1 IDLE MOVE', baseFolders: EMPTY_BASE });
+  await imap.listen();
+  for (let i = 1; i <= 5; i++) imap.add('Trash', { subject: `Lixo ${i}` });
+  const A = 'borda-esvaziar-sem-uidplus';
+  check('vigia online', await startAccount(A, accountConfig(cert, imap, null)), statesOf(A));
+  const mark = events.length;
+  const plan = await screen('emptyFolder', { account: A, folder: 'Trash', dryRun: true });
+  check('plano: uidplus false, 5 mensagens, maior UID 5', plan.ok && plan.value.uidplus === false && plan.value.messages === 5 && plan.value.maxUid === 5, plan.ok ? plan.value : describe(plan));
+  imap.add('Trash', { subject: 'Chegou depois' });
+  imap.add('Trash', { subject: 'Ja apagada', flags: ['\\Deleted'] });
+  const runMark = imap.log.length;
+  const run = plan.ok ? await screen('emptyFolder', { account: A, folder: 'Trash', ...emptyScope(plan.value) }) : plan;
+  const left = imap.folders.get('Trash').msgs.map((m) => m.uid);
+  check('EXPUNGE comum (sem UID EXPUNGE): a 7, já \\Deleted, sai junto; a 6 fica (deleted 5, newer 1)', run.ok && run.value.deleted === 5 && run.value.remaining === 0 && run.value.newer === 1 && run.value.done === true && left.join(',') === '6' && lines(imap, 'EXPUNGE', runMark).length === 1 && lines(imap, 'UID EXPUNGE', runMark).length === 0 && lines(imap, 'UID STORE', runMark).join('|') === 'UID STORE 1:5 +FLAGS.SILENT (\\Deleted)', { res: run.ok ? run.value : describe(run), left });
+  check('log diz uidplus=não', logsOf(A, mark).includes('esvaziar: plano tipo=trash mensagens=5 uidplus=não'), logsOf(A, mark).filter((l) => /esvaziar/.test(l)));
+  await call('forget', { account: A });
+  imap.close();
+}
+
+async function emptyBigCase(cert) {
+  console.log('== 56. esvaziar (1.7) 30 000 mensagens: linhas curtas, fatias que voltam com o progresso, faixas dentro do escopo');
+  const { nextEmptyChunk } = require(ENGINE_PATH);
+  check('bloco adaptativo: dobra abaixo de 1 s, cai pela metade acima de 4 s, entre 250 e 20 000', typeof nextEmptyChunk === 'function' && nextEmptyChunk(2000, 500) === 4000 && nextEmptyChunk(2000, 2500) === 2000 && nextEmptyChunk(2000, 5000) === 1000 && nextEmptyChunk(16000, 100) === 20000 && nextEmptyChunk(20000, 100) === 20000 && nextEmptyChunk(300, 9000) === 250 && nextEmptyChunk(100, 2000) === 250, typeof nextEmptyChunk === 'function' ? [nextEmptyChunk(2000, 500), nextEmptyChunk(2000, 5000), nextEmptyChunk(16000, 100), nextEmptyChunk(300, 9000)] : 'sem nextEmptyChunk');
+  const TOTAL = 30000;
+  const prev = engine;
+  const down = await call('shutdown', {}, 5000);
+  engine = newEngine({ PALETTE_MAIL_EMPTY_CHUNK: '5000', PALETTE_MAIL_EMPTY_SLICE_MS: '1' });
+  try {
+    const imap = createImapServer({ ...cert, baseFolders: EMPTY_BASE, maxLine: 64 * 1024 });
+    await imap.listen();
+    for (let i = 1; i <= TOTAL; i++) imap.add('Trash', { subject: `Lixo ${i}`, seen: true });
+    const A = 'borda-esvaziar-grande';
+    check('motor com bloco de 5000 e fatia curta: vigia online', down.ok && prev !== engine && (await startAccount(A, accountConfig(cert, imap, null))), statesOf(A));
+    const plan = await screen('emptyFolder', { account: A, folder: 'Trash', dryRun: true });
+    check('plano: 30 000, maior UID 30 000', plan.ok && plan.value.messages === TOTAL && plan.value.maxUid === TOTAL, plan.ok ? plan.value : describe(plan));
+    const runMark = imap.log.length;
+    const rounds = [];
+    for (let i = 0; plan.ok && i < 20; i++) {
+      const r = await screen('emptyFolder', { account: A, folder: 'Trash', ...emptyScope(plan.value) });
+      rounds.push(r.ok ? { deleted: r.value.deleted, remaining: r.value.remaining, done: r.value.done } : { error: describe(r) });
+      if (!r.ok || r.value.done || !r.value.deleted) break;
+    }
+    const first = rounds[0] || {};
+    const last = rounds[rounds.length - 1] || {};
+    check('a 1ª fatia volta done:false com o progresso (5000 apagadas, 25 000 restantes); as seguintes terminam', first.done === false && first.deleted === 5000 && first.remaining === TOTAL - 5000 && last.done === true && last.remaining === 0 && rounds.length === 6 && rounds.reduce((n, r) => n + (r.deleted || 0), 0) === TOTAL, rounds);
+    const cmdLines = imap.log.slice(runMark).filter((e) => e.cmd === 'UID STORE' || e.cmd === 'UID EXPUNGE');
+    const ranges = cmdLines.map((e) => /^UID (?:STORE|EXPUNGE) (\d+)(?::(\d+))?/.exec(e.line)).filter(Boolean).map((m) => [Number(m[1]), Number(m[2] || m[1])]);
+    check('toda linha de STORE/EXPUNGE abaixo de 100 bytes (nenhuma linha longa recusada) e toda faixa dentro de 1:30000', cmdLines.length === 12 && cmdLines.every((e) => e.len < 100) && ranges.length === 12 && ranges.every(([a, b]) => a >= 1 && b <= TOTAL && a <= b) && imap.cmds('LINHA-LONGA').length === 0, { linhas: cmdLines.length, maior: Math.max(0, ...cmdLines.map((e) => e.len)), ranges: ranges.slice(0, 4) });
+    check('no fim a Lixeira está vazia no servidor', imap.folders.get('Trash').msgs.length === 0, imap.folders.get('Trash').msgs.length);
+    await call('forget', { account: A });
+    imap.close();
+  } finally {
+    await call('shutdown', {}, 5000);
+    engine = newEngine();
+  }
+}
+
+async function emptyRefusalsCase(cert) {
+  console.log('== 57. esvaziar (1.7): só leitura, sem \\Deleted, NOPERM, [THROTTLED], queda no EXPUNGE, EXPUNGE que não apaga, Gmail e a fila da conta');
+  // Só leitura e PERMANENTFLAGS sem \Deleted: o plano diz canDelete false e a execução recusa sem STORE
+  const ro = createImapServer({ ...cert, baseFolders: EMPTY_BASE, selectReadOnly: true });
+  await ro.listen();
+  ro.add('Trash', { subject: 'Lixo ro' });
+  ro.add('Trash', { subject: 'Lixo ro 2' });
+  const A = 'borda-esvaziar-recusas';
+  check('vigia online', await startAccount(A, accountConfig(cert, ro, null)), statesOf(A));
+  let plan = await screen('emptyFolder', { account: A, folder: 'Trash', dryRun: true });
+  let run = plan.ok ? await screen('emptyFolder', { account: A, folder: 'Trash', ...emptyScope(plan.value) }) : plan;
+  check('[READ-ONLY] no SELECT: plano canDelete false; execução protocol ("só para leitura"), sem STORE', plan.ok && plan.value.canDelete === false && !run.ok && run.error.code === 'protocol' && run.error.message === 'O servidor abriu esta pasta só para leitura; não dá para apagar nela.' && ro.cmds('UID STORE').length === 0, { plan: plan.ok ? plan.value : describe(plan), run: describe(run) });
+  ro.selectReadOnly = false;
+  ro.permanentFlags = '(\\Seen \\Answered \\Flagged \\Draft)';
+  await screen('list', { account: A, folder: 'INBOX', limit: 5 });
+  plan = await screen('emptyFolder', { account: A, folder: 'Trash', dryRun: true });
+  run = plan.ok ? await screen('emptyFolder', { account: A, folder: 'Trash', ...emptyScope(plan.value) }) : plan;
+  check('PERMANENTFLAGS sem \\Deleted: plano canDelete false; execução unsupported ("não deixa apagar"), sem STORE', plan.ok && plan.value.canDelete === false && !run.ok && run.error.code === 'unsupported' && run.error.message === 'Este servidor não deixa apagar mensagens nesta pasta.' && ro.cmds('UID STORE').length === 0, { plan: plan.ok ? plan.value : describe(plan), run: describe(run) });
+  await call('forget', { account: A });
+  ro.close();
+
+  // STORE recusado com [NOPERM]: "Sem permissão…" e nenhum EXPUNGE
+  const noperm = createImapServer({ ...cert, baseFolders: EMPTY_BASE, storeReply: { re: /\\Deleted/, reply: 'NO [NOPERM] Permission denied' } });
+  await noperm.listen();
+  noperm.add('Trash', { subject: 'Lixo np' });
+  const B = 'borda-esvaziar-noperm';
+  check('vigia online (NOPERM)', await startAccount(B, accountConfig(cert, noperm, null)), statesOf(B));
+  plan = await screen('emptyFolder', { account: B, folder: 'Trash', dryRun: true });
+  run = plan.ok ? await screen('emptyFolder', { account: B, folder: 'Trash', ...emptyScope(plan.value) }) : plan;
+  check('STORE com NO [NOPERM]: "Sem permissão para mexer nesta pasta." e nenhum EXPUNGE', !run.ok && run.error.message === 'Sem permissão para mexer nesta pasta.' && noperm.cmds('UID EXPUNGE').length === 0 && noperm.cmds('EXPUNGE').length === 0 && noperm.folders.get('Trash').msgs.length === 1, describe(run));
+  await call('forget', { account: B });
+  noperm.close();
+
+  // [THROTTLED] uma vez: o mesmo bloco pela metade; o resto segue
+  const thr = createImapServer({ ...cert, baseFolders: EMPTY_BASE, throttleStoreOnce: true });
+  await thr.listen();
+  for (let i = 1; i <= 6; i++) thr.add('Trash', { subject: `Lixo t${i}` });
+  const C = 'borda-esvaziar-throttled';
+  check('vigia online (THROTTLED)', await startAccount(C, accountConfig(cert, thr, null)), statesOf(C));
+  plan = await screen('emptyFolder', { account: C, folder: 'Trash', dryRun: true });
+  run = plan.ok ? await screen('emptyFolder', { account: C, folder: 'Trash', ...emptyScope(plan.value) }) : plan;
+  const thrStores = lines(thr, 'UID STORE');
+  check('[THROTTLED] no bloco 1:6: repete 1:3 e segue com 4:6 (deleted 6, done)', run.ok && run.value.deleted === 6 && run.value.done === true && thr.cmds('STORE-THROTTLED').map((e) => e.line).join() === '1:6' && thrStores.join('|') === 'UID STORE 1:6 +FLAGS.SILENT (\\Deleted)|UID STORE 1:3 +FLAGS.SILENT (\\Deleted)|UID STORE 4:6 +FLAGS.SILENT (\\Deleted)', { res: run.ok ? run.value : describe(run), thrStores });
+  await call('forget', { account: C });
+  thr.close();
+
+  // Queda no UID EXPUNGE: offline; a 2ª chamada com o mesmo escopo termina, e a que chegou depois fica
+  const drop = createImapServer({ ...cert, baseFolders: EMPTY_BASE, dropExpungeOnce: true });
+  await drop.listen();
+  for (let i = 1; i <= 3; i++) drop.add('Trash', { subject: `Lixo d${i}` });
+  const D = 'borda-esvaziar-queda';
+  check('vigia online (queda)', await startAccount(D, accountConfig(cert, drop, null)), statesOf(D));
+  plan = await screen('emptyFolder', { account: D, folder: 'Trash', dryRun: true });
+  run = plan.ok ? await screen('emptyFolder', { account: D, folder: 'Trash', ...emptyScope(plan.value) }) : plan;
+  const marked = drop.folders.get('Trash').msgs.filter((m) => m.flags.has('\\Deleted')).length;
+  check('queda no UID EXPUNGE: offline, nada apagado (as 3 ficaram marcadas)', !run.ok && run.error.code === 'offline' && drop.cmds('EXPUNGE-DERRUBADO').length === 1 && drop.folders.get('Trash').msgs.length === 3 && marked === 3, { res: describe(run), marked });
+  drop.add('Trash', { subject: 'Chegou depois' });
+  const again = plan.ok ? await screen('emptyFolder', { account: D, folder: 'Trash', ...emptyScope(plan.value) }) : plan;
+  check('Continuar (mesmo escopo): as 3 saem, a que chegou depois fica (newer 1, done)', again.ok && again.value.deleted === 3 && again.value.remaining === 0 && again.value.newer === 1 && again.value.done === true && drop.folders.get('Trash').msgs.map((m) => m.uid).join() === '4', again.ok ? again.value : describe(again));
+  await call('forget', { account: D });
+  drop.close();
+
+  // EXPUNGE que responde OK e não apaga: a conferência diz o que sobrou (nunca "esvaziada")
+  const noop = createImapServer({ ...cert, baseFolders: EMPTY_BASE, expungeNoop: true });
+  await noop.listen();
+  noop.add('Junk', { subject: 'Golpe n1' });
+  noop.add('Junk', { subject: 'Golpe n2' });
+  const E = 'borda-esvaziar-expunge-noop';
+  check('vigia online (EXPUNGE que não apaga)', await startAccount(E, accountConfig(cert, noop, null)), statesOf(E));
+  plan = await screen('emptyFolder', { account: E, folder: 'Junk', dryRun: true });
+  run = plan.ok ? await screen('emptyFolder', { account: E, folder: 'Junk', ...emptyScope(plan.value) }) : plan;
+  check('EXPUNGE que não apaga: deleted 0, remaining 2, done false', run.ok && run.value.deleted === 0 && run.value.remaining === 2 && run.value.done === false, run.ok ? run.value : describe(run));
+  await call('forget', { account: E });
+  noop.close();
+
+  // Gmail: [Gmail]/Trash e [Gmail]/Spam entram; [Gmail]/All Mail (\All) não
+  const gm = createImapServer({
+    ...cert,
+    caps: `${CAPS} X-GM-EXT-1`,
+    baseFolders: [['INBOX', null], ['[Gmail]', null, ['\\Noselect']], ['[Gmail]/Sent Mail', '\\Sent'], ['[Gmail]/Trash', '\\Trash'], ['[Gmail]/Spam', '\\Junk'], ['[Gmail]/All Mail', '\\All']],
+  });
+  await gm.listen();
+  gm.add('[Gmail]/Trash', { subject: 'Lixo g1' });
+  gm.add('[Gmail]/All Mail', { subject: 'Lixo g1' });
+  const G = 'borda-esvaziar-gmail';
+  check('vigia online (Gmail)', await startAccount(G, accountConfig(cert, gm, null)), statesOf(G));
+  const gt = await screen('emptyFolder', { account: G, folder: '[Gmail]/Trash', dryRun: true });
+  const gs = await screen('emptyFolder', { account: G, folder: '[Gmail]/Spam', dryRun: true });
+  const ga = await screen('emptyFolder', { account: G, folder: '[Gmail]/All Mail', dryRun: true });
+  const gr = gt.ok ? await screen('emptyFolder', { account: G, folder: '[Gmail]/Trash', ...emptyScope(gt.value) }) : gt;
+  check('Gmail: [Gmail]/Trash (trash) e [Gmail]/Spam (junk) entram; [Gmail]/All Mail é invalid; a Lixeira esvazia e Todos fica', gt.ok && gt.value.kind === 'trash' && gs.ok && gs.value.kind === 'junk' && gs.value.messages === 0 && gs.value.maxUid === 0 && !ga.ok && ga.error.code === 'invalid' && gr.ok && gr.value.done === true && gm.folders.get('[Gmail]/Trash').msgs.length === 0 && gm.folders.get('[Gmail]/All Mail').msgs.length === 1, { gt: gt.ok ? gt.value : describe(gt), gs: gs.ok ? gs.value : describe(gs), ga: describe(ga), gr: gr.ok ? gr.value : describe(gr) });
+  await call('forget', { account: G });
+  gm.close();
+
+  // A fila da conta: abrir uma mensagem no meio de um esvaziamento grande volta antes do fim da fatia seguinte (cada
+  // fatia é uma operação da fila; o bloco lento do servidor faz o esvaziamento levar várias fatias)
+  const prev = engine;
+  const down = await call('shutdown', {}, 5000);
+  engine = newEngine({ PALETTE_MAIL_EMPTY_SLICE_MS: '1200' });
+  try {
+    const TOTAL = 30000;
+    const slow = createImapServer({ ...cert, baseFolders: EMPTY_BASE, storeDelayPerUid: 0.15 });
+    await slow.listen();
+    for (let i = 1; i <= TOTAL; i++) slow.add('Trash', { subject: `Lixo ${i}`, seen: true });
+    const inbox = slow.add('INBOX', { subject: 'Entrada 57' });
+    const Q = 'borda-esvaziar-fila';
+    check('motor com fatia de 1,2 s: vigia online', down.ok && prev !== engine && (await startAccount(Q, accountConfig(cert, slow, null))), statesOf(Q));
+    const qplan = await screen('emptyFolder', { account: Q, folder: 'Trash', dryRun: true });
+    const t0 = Date.now();
+    const ends = [];
+    let opened = null;
+    const loop = (async () => {
+      for (let i = 0; qplan.ok && i < 30; i++) {
+        const r = await screen('emptyFolder', { account: Q, folder: 'Trash', ...emptyScope(qplan.value) });
+        ends.push({ ms: Date.now() - t0, deleted: r.ok ? r.value.deleted : null, error: r.ok ? null : describe(r) });
+        if (!r.ok || r.value.done || !r.value.deleted) break;
+      }
+    })();
+    // No meio da 1ª fatia (o 1º STORE já foi): a tela abre uma mensagem da Entrada
+    await waitFor(() => slow.cmds('UID STORE').length >= 1, 10000, 20);
+    const openStart = Date.now() - t0;
+    opened = await screen('open', { account: Q, folder: 'INBOX', uid: inbox.uid, markSeen: false });
+    const openMs = Date.now() - t0;
+    await loop;
+    const sizes = lines(slow, 'UID STORE').map((l) => /^UID STORE (\d+):(\d+)/.exec(l)).filter(Boolean).map((m) => Number(m[2]) - Number(m[1]) + 1);
+    check('abrir no meio volta depois da fatia em curso e antes do fim da seguinte', opened.ok && ends.length >= 2 && openMs <= ends[0].ms + 1500 && openMs < ends[1].ms && ends[ends.length - 1].error === null, { openStart, openMs, ends, open: describe(opened) });
+    check('os blocos crescem com o servidor rápido (2000 → 4000 → 8000) e param quando passam de 1 s', sizes.slice(0, 3).join() === '2000,4000,8000' && sizes.slice(3).every((n) => n <= 8000) && slow.folders.get('Trash').msgs.length === 0, { sizes, left: slow.folders.get('Trash').msgs.length });
+    await call('forget', { account: Q });
+    slow.close();
+  } finally {
+    await call('shutdown', {}, 5000);
+    engine = newEngine();
+  }
+}
+
+// ---------- 58–61. Mover com o mapa de UIDs (1.7): o "Desfazer" ----------
+const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+const subjectsOf = (srv, folder) => srv.folders.get(folder).msgs.map((m) => m.subject);
+const moveLines = (srv, from = 0) => srv.log.slice(from).filter((e) => /^(UID )?(MOVE|COPY|EXPUNGE|STORE)$/.test(e.cmd)).map((e) => e.cmd);
+
+async function moveMapCase(cert) {
+  console.log('== 58. mover (1.7): com UIDPLUS devolve o mapa (só das pedidas) e a UIDVALIDITY do destino; o "Desfazer" volta pelo mapa; sem UIDPLUS, map null');
+  const imap = createImapServer({ ...cert });
+  await imap.listen();
+  for (let i = 1; i <= 4; i++) imap.add('INBOX', { subject: `Mover-58 ${i}` });
+  imap.add('Archive', { subject: 'Mover-58 antiga' });
+  const A = 'borda-mover-mapa';
+  check('vigia online', await startAccount(A, accountConfig(cert, imap, null)), statesOf(A));
+  const mark = events.length;
+  let res = await screen('move', { account: A, folder: 'INBOX', uids: [3, 1, 2], to: 'archive' });
+  const v = res.ok ? res.value : null;
+  check('3 para o Arquivo: { to, uidValidity: "7", map: [[1,2],[2,3],[3,4]] } (ordem da origem, destino com as UIDs novas)', !!v && v.to === 'Archive' && v.uidValidity === '7' && JSON.stringify(v.map) === '[[1,2],[2,3],[3,4]]' && JSON.stringify(Object.keys(v).sort()) === '["box","map","to","uidValidity"]' && /^[0-9a-f]{16}$/.test(v.box), res.ok ? v : describe(res));
+  // O "Desfazer": do destino, com as UIDs do mapa, de volta à pasta de origem, com a UIDVALIDITY que o mover devolveu
+  res = v && Array.isArray(v.map) ? await screen('move', { account: A, folder: v.to, uids: v.map.map((pair) => pair[1]), to: { folder: 'INBOX' }, uidValidity: v.uidValidity, box: v.box }) : res;
+  const back = res.ok ? res.value : null;
+  check('Desfazer: de volta à Entrada com UIDs novas (5, 6, 7) e o mapa da volta', !!back && back.to === 'INBOX' && back.uidValidity === '7' && JSON.stringify(back.map) === '[[2,5],[3,6],[4,7]]' && subjectsOf(imap, 'INBOX').join('|') === 'Mover-58 4|Mover-58 1|Mover-58 2|Mover-58 3' && subjectsOf(imap, 'Archive').join('|') === 'Mover-58 antiga', { back: back || describe(res), inbox: subjectsOf(imap, 'INBOX') });
+  // UID que não existe mais: só as que estão lá entram no mapa; nenhuma = [] (UIDPLUS, nada saiu) sem UIDVALIDITY
+  res = await screen('move', { account: A, folder: 'INBOX', uids: [5, 99], to: 'archive' });
+  check('uma das UIDs não existe mais: o mapa só tem a que saiu', res.ok && JSON.stringify(res.value.map) === '[[5,5]]' && res.value.uidValidity === '7', res.ok ? res.value : describe(res));
+  res = await screen('move', { account: A, folder: 'INBOX', uids: [5, 99], to: 'archive' });
+  check('nenhuma existe mais: map [] e uidValidity null (o servidor tem UIDPLUS e nada saiu)', res.ok && Array.isArray(res.value.map) && res.value.map.length === 0 && res.value.uidValidity === null, res.ok ? res.value : describe(res));
+  check('log sem assunto', !logsOf(A, mark).some((l) => /Mover-58/.test(l)), logsOf(A, mark));
+  await call('forget', { account: A });
+  imap.close();
+
+  // Servidor que junta ao COPYUID um par que ninguém pediu (999 → 1000): fica de fora do mapa
+  const forge = createImapServer({ ...cert, copyUidForge: true });
+  await forge.listen();
+  forge.add('INBOX', { subject: 'Mover-58 forjada' });
+  const F = 'borda-mover-forjado';
+  check('vigia online (COPYUID com par a mais)', await startAccount(F, accountConfig(cert, forge, null)), statesOf(F));
+  res = await screen('move', { account: F, folder: 'INBOX', uids: [1], to: 'archive' });
+  check('COPYUID com uma UID que não foi pedida: o mapa só tem a pedida', res.ok && JSON.stringify(res.value.map) === '[[1,1]]', res.ok ? res.value : describe(res));
+  await call('forget', { account: F });
+  forge.close();
+
+  // Sem UIDPLUS (nem COPYUID): map null e uidValidity null — a tela não oferece o "Desfazer"
+  const plain = createImapServer({ ...cert, caps: 'IMAP4rev1 IDLE MOVE' });
+  await plain.listen();
+  plain.add('INBOX', { subject: 'Mover-58 sem uidplus' });
+  const B = 'borda-mover-sem-uidplus';
+  check('vigia online (sem UIDPLUS)', await startAccount(B, accountConfig(cert, plain, null)), statesOf(B));
+  res = await screen('move', { account: B, folder: 'INBOX', uids: [1], to: 'archive' });
+  check('sem UIDPLUS: { to, uidValidity: null, map: null } e a mensagem foi', res.ok && res.value.to === 'Archive' && res.value.map === null && res.value.uidValidity === null && subjectsOf(plain, 'Archive').length === 1, res.ok ? res.value : describe(res));
+  await call('forget', { account: B });
+  plain.close();
+}
+
+async function moveStaleCase(cert) {
+  console.log('== 59. mover (1.7) com uidValidity: a de agora = move; diferente = stale sem UID MOVE no fio; tipos errados = invalid');
+  const imap = createImapServer({ ...cert });
+  await imap.listen();
+  for (let i = 1; i <= 2; i++) imap.add('INBOX', { subject: `Mover-59 ${i}` });
+  const A = 'borda-mover-stale';
+  check('vigia online', await startAccount(A, accountConfig(cert, imap, null)), statesOf(A));
+  let res = await screen('move', { account: A, folder: 'INBOX', uids: [1, 2], to: 'archive' });
+  const v = res.ok ? res.value : null;
+  check('mover: o mapa e a UIDVALIDITY', !!v && Array.isArray(v.map) && v.map.length === 2 && v.uidValidity === '7', v || describe(res));
+  // O Arquivo foi recriado (UIDVALIDITY nova): a Entrada abre antes, para o Arquivo ser selecionado de novo (o SELECT é
+  // que traz a UIDVALIDITY)
+  imap.uidValidity = 8;
+  await screen('list', { account: A, folder: 'INBOX', limit: 10 });
+  let from = imap.log.length;
+  res = await screen('move', { account: A, folder: 'Archive', uids: [1, 2], to: { folder: 'INBOX' }, uidValidity: '7', box: v && v.box });
+  check('UIDVALIDITY diferente: stale ("Não dá mais para desfazer: a pasta mudou no servidor."), nenhum MOVE/COPY/STORE/EXPUNGE no fio, as duas ficam', !res.ok && res.error.code === 'stale' && res.error.message === 'Não dá mais para desfazer: a pasta mudou no servidor.' && moveLines(imap, from).length === 0 && subjectsOf(imap, 'Archive').length === 2, { res: describe(res), cmds: moveLines(imap, from) });
+  from = imap.log.length;
+  const bad = [
+    await screen('move', { account: A, folder: 'Archive', uids: [1], to: { folder: 'INBOX' }, uidValidity: 8, box: v && v.box }),
+    await screen('move', { account: A, folder: 'Archive', uids: [1], to: { folder: 'INBOX' }, uidValidity: '8a', box: v && v.box }),
+    await screen('move', { account: A, folder: 'Archive', uids: [1], to: { folder: 'INBOX' }, uidValidity: '1'.repeat(21), box: v && v.box }),
+    await screen('move', { account: A, folder: 'Archive', uids: [1], to: { folder: 'INBOX' }, uidValidity: '', box: v && v.box }),
+  ];
+  check('uidValidity número, com letra, com 21 dígitos ou vazia: invalid e nada no fio', bad.every((r) => !r.ok && r.error.code === 'invalid') && moveLines(imap, from).length === 0, bad.map(describe));
+  res = await screen('move', { account: A, folder: 'Archive', uids: [1, 2], to: { folder: 'INBOX' }, uidValidity: '8', box: v && v.box });
+  check('com a UIDVALIDITY de agora: volta', res.ok && res.value.to === 'INBOX' && Array.isArray(res.value.map) && res.value.map.length === 2 && subjectsOf(imap, 'INBOX').length === 2 && subjectsOf(imap, 'Archive').length === 0, res.ok ? res.value : describe(res));
+  res = await screen('move', { account: A, folder: 'INBOX', uids: [3, 4], to: 'archive', uidValidity: null });
+  check('uidValidity null = sem conferência (como antes)', res.ok && Array.isArray(res.value.map) && res.value.map.length === 2, res.ok ? res.value : describe(res));
+  await call('forget', { account: A });
+  imap.close();
+}
+
+async function moveManyCase(cert) {
+  console.log('== 60. mover (1.7): 500 UIDs num comando só, com o mapa inteiro; 501 recusadas antes do servidor');
+  const imap = createImapServer({ ...cert });
+  await imap.listen();
+  for (let i = 1; i <= 501; i++) imap.add('INBOX', { subject: `Mover-60 ${i}`, seen: true });
+  const A = 'borda-mover-500';
+  check('vigia online', await startAccount(A, accountConfig(cert, imap, null)), statesOf(A));
+  let from = imap.log.length;
+  let res = await screen('move', { account: A, folder: 'INBOX', uids: range(1, 501), to: 'archive' });
+  check('501 UIDs: invalid sem comando no servidor', !res.ok && res.error.code === 'invalid' && moveLines(imap, from).length === 0, describe(res));
+  from = imap.log.length;
+  res = await screen('move', { account: A, folder: 'INBOX', uids: range(1, 500), to: 'archive' });
+  const pairs = res.ok && Array.isArray(res.value.map) ? res.value.map : [];
+  check('500 UIDs: um UID MOVE só e o mapa com os 500 pares (1→1 … 500→500)', res.ok && moveLines(imap, from).join() === 'UID MOVE' && pairs.length === 500 && pairs.every(([a, b], i) => a === i + 1 && b === i + 1) && imap.folders.get('INBOX').msgs.length === 1, { res: res.ok ? { to: res.value.to, n: pairs.length } : describe(res), cmds: moveLines(imap, from) });
+  await call('forget', { account: A });
+  imap.close();
+}
+
+async function moveGmailAllCase(cert) {
+  console.log('== 61. mover (1.7) no Gmail (X-GM-EXT-1): saindo de "Todos os e-mails" (\\All) vai por UID COPY, sem MOVE nem EXPUNGE nela; de outra pasta, UID MOVE; sem X-GM-EXT-1, \\All é pasta como as outras');
+  const GMAIL = [['INBOX', null], ['[Gmail]', null, ['\\Noselect']], ['[Gmail]/Sent Mail', '\\Sent'], ['[Gmail]/Trash', '\\Trash'], ['[Gmail]/Spam', '\\Junk'], ['[Gmail]/All Mail', '\\All']];
+  const gm = createImapServer({ ...cert, caps: `${CAPS} X-GM-EXT-1`, baseFolders: GMAIL, extraFolders: ['Clientes'] });
+  await gm.listen();
+  for (let i = 1; i <= 3; i++) gm.add('[Gmail]/All Mail', { subject: `Gmail-61 ${i}` });
+  gm.add('INBOX', { subject: 'Gmail-61 entrada' });
+  const G = 'borda-mover-gmail';
+  check('vigia online (Gmail)', await startAccount(G, accountConfig(cert, gm, null)), statesOf(G));
+  let from = gm.log.length;
+  let res = await screen('move', { account: G, folder: '[Gmail]/All Mail', uids: [1], to: 'trash' });
+  check('Todos → Lixeira: UID COPY (no Gmail, copiar para a Lixeira = mandar para ela), nenhum MOVE, STORE nem EXPUNGE; o mapa vem do COPYUID', res.ok && res.value.to === '[Gmail]/Trash' && JSON.stringify(res.value.map) === '[[1,1]]' && moveLines(gm, from).join() === 'UID COPY' && subjectsOf(gm, '[Gmail]/All Mail').length === 3, { res: res.ok ? res.value : describe(res), cmds: moveLines(gm, from) });
+  from = gm.log.length;
+  res = await screen('move', { account: G, folder: '[Gmail]/All Mail', uids: [2], to: { folder: 'Clientes' } });
+  check('Todos → marcador comum: UID COPY (põe o marcador; a mensagem fica em Todos)', res.ok && res.value.to === 'Clientes' && moveLines(gm, from).join() === 'UID COPY' && subjectsOf(gm, 'Clientes').join() === 'Gmail-61 2', { res: res.ok ? res.value : describe(res), cmds: moveLines(gm, from) });
+  // Arquivar da Entrada (sem \Archive: vai para Todos) continua UID MOVE; o "Desfazer" (Todos → Entrada) vai por COPY
+  from = gm.log.length;
+  res = await screen('move', { account: G, folder: 'INBOX', uids: [1], to: 'archive' });
+  const arch = res.ok ? res.value : null;
+  check('Entrada → arquivar (Todos): UID MOVE, como na 1.6.0', !!arch && arch.to === '[Gmail]/All Mail' && moveLines(gm, from).join() === 'UID MOVE' && Array.isArray(arch.map) && arch.map.length === 1, { res: arch || describe(res), cmds: moveLines(gm, from) });
+  from = gm.log.length;
+  res = arch ? await screen('move', { account: G, folder: arch.to, uids: [Array.isArray(arch.map) && arch.map[0] ? arch.map[0][1] : 1], to: { folder: 'INBOX' }, ...(arch.uidValidity ? { uidValidity: arch.uidValidity, box: arch.box } : {}) }) : res;
+  check('Desfazer do arquivar (Todos → Entrada): UID COPY (devolve o marcador da Entrada), sem EXPUNGE em Todos', res.ok && res.value.to === 'INBOX' && moveLines(gm, from).join() === 'UID COPY' && subjectsOf(gm, 'INBOX').includes('Gmail-61 entrada') && subjectsOf(gm, '[Gmail]/All Mail').includes('Gmail-61 entrada'), { res: res.ok ? res.value : describe(res), cmds: moveLines(gm, from) });
+  from = gm.log.length;
+  res = await screen('move', { account: G, folder: 'Clientes', uids: [1], to: 'trash' });
+  check('de um marcador comum para a Lixeira: UID MOVE', res.ok && moveLines(gm, from).join() === 'UID MOVE', { res: describe(res), cmds: moveLines(gm, from) });
+  await call('forget', { account: G });
+  gm.close();
+
+  // Dovecot com uma pasta virtual \All e sem X-GM-EXT-1: sair dela é MOVE (a regra é do Gmail)
+  const dv = createImapServer({ ...cert, baseFolders: [['INBOX', null], ['Trash', '\\Trash'], ['Todas', '\\All']] });
+  await dv.listen();
+  dv.add('Todas', { subject: 'Gmail-61 dovecot' });
+  const D = 'borda-mover-all-sem-gmail';
+  check('vigia online (\\All sem X-GM-EXT-1)', await startAccount(D, accountConfig(cert, dv, null)), statesOf(D));
+  from = dv.log.length;
+  res = await screen('move', { account: D, folder: 'Todas', uids: [1], to: 'trash' });
+  check('sem X-GM-EXT-1: sair da \\All é UID MOVE', res.ok && moveLines(dv, from).join() === 'UID MOVE' && subjectsOf(dv, 'Todas').length === 0, { res: describe(res), cmds: moveLines(dv, from) });
+  await call('forget', { account: D });
+  dv.close();
+}
+
+// ---------- 62–66. A caixa (box), o apagar de vez com UIDVALIDITY e a contagem da fatia que caiu (revisão W2, 1.7) ----------
+// A fórmula da caixa, copiada (o main tem a mesma em service.js, boxOf): sha256 de "host em minúsculas|porta|usuário"
+const boxFor = (cfg) => crypto.createHash('sha256').update(`${String(cfg.imap.host).trim().toLowerCase()}|${Number(cfg.imap.port)}|${String(cfg.imap.user || cfg.email).trim()}`).digest('hex').slice(0, 16);
+async function reconfigure(id, cfg) {
+  const mark = events.length;
+  const r = await call('configure', { account: id, config: cfg, secret: { password: 'senha-de-teste' } });
+  const online = await waitFor(() => eventsOf(id, 'state', mark).find((e) => e.data.state === 'online'), 15000);
+  return r.ok && !!online;
+}
+const sinceCmds = (srv, from, re) => srv.log.slice(from).filter((e) => re.test(e.cmd)).map((e) => `${e.cmd} ${e.line}`);
+
+async function emptyBoxCase(cert) {
+  console.log('== 62. esvaziar (1.7, motor-1/seg-1): o plano feito na caixa A não apaga a Lixeira da caixa B (mesma UIDVALIDITY): canceled sem comando; a caixa vem na lista, na busca, na mensagem e no mover');
+  const a = createImapServer({ ...cert, baseFolders: EMPTY_BASE });
+  const b = createImapServer({ ...cert, baseFolders: EMPTY_BASE });
+  await a.listen();
+  await b.listen();
+  for (let i = 1; i <= 3; i++) a.add('Trash', { subject: `Caixa-62 A ${i}` });
+  a.add('INBOX', { subject: 'Caixa-62 entrada' });
+  for (let i = 1; i <= 5; i++) b.add('Trash', { subject: `Caixa-62 B ${i}` });
+  const X = 'borda-caixa-esvaziar';
+  const cfgA = accountConfig(cert, a, null);
+  const cfgB = accountConfig(cert, b, null);
+  check('vigia online em A', await startAccount(X, cfgA), statesOf(X));
+  const mark = events.length;
+  const plan = await screen('emptyFolder', { account: X, folder: 'Trash', dryRun: true });
+  const pv = plan.ok ? plan.value : null;
+  check('plano em A: 3, maior UID 3, UIDVALIDITY 7 e a caixa = sha256(host|porta|usuário) em 16 hex', !!pv && pv.messages === 3 && pv.maxUid === 3 && pv.uidValidity === '7' && pv.box === boxFor(cfgA), { pv: pv || describe(plan), want: boxFor(cfgA) });
+  const list = await screen('list', { account: X, folder: 'INBOX', limit: 10 });
+  const found = await screen('search', { account: X, folder: 'INBOX', query: 'Caixa-62', limit: 10 });
+  const opened = await screen('open', { account: X, folder: 'INBOX', uid: 1, markSeen: false });
+  check('a mesma caixa na lista, na busca e na mensagem aberta', !!pv && list.ok && list.value.box === pv.box && found.ok && found.value.box === pv.box && opened.ok && opened.value.box === pv.box, { list: list.ok ? list.value.box : describe(list), found: found.ok ? found.value.box : describe(found), opened: opened.ok ? opened.value.box : describe(opened) });
+  // Fatia sem caixa ou com caixa malformada: invalid, sem STORE em A
+  const storesA = a.cmds('UID STORE').length;
+  const bad = [
+    await screen('emptyFolder', { account: X, folder: 'Trash', expect: 3, maxUid: 3, uidValidity: '7' }),
+    await screen('emptyFolder', { account: X, folder: 'Trash', expect: 3, maxUid: 3, uidValidity: '7', box: boxFor(cfgA).toUpperCase() }),
+    await screen('emptyFolder', { account: X, folder: 'Trash', expect: 3, maxUid: 3, uidValidity: '7', box: boxFor(cfgA).slice(1) }),
+    await screen('emptyFolder', { account: X, folder: 'Trash', expect: 3, maxUid: 3, uidValidity: '7', box: 1234567890123456 }),
+  ];
+  check('fatia sem caixa, com maiúsculas, com 15 caracteres ou número: invalid, nenhum STORE', bad.every((r) => !r.ok && r.error.code === 'invalid') && a.cmds('UID STORE').length === storesA, bad.map(describe));
+  // A conta é editada para outro servidor (B): a tela ainda tem o plano de A
+  check('reconfigurada para B e online', await reconfigure(X, cfgB), statesOf(X, mark));
+  const fromB = b.log.length;
+  const run = pv ? await screen('emptyFolder', { account: X, folder: 'Trash', ...emptyScope(pv) }) : plan;
+  // O vigia de B (SELECT da Entrada, IDLE, LIST) pode estar no meio: conta só o que mexeria na Lixeira
+  const cmdsB = sinceCmds(b, fromB, /^(UID )?(STORE|EXPUNGE|MOVE|COPY)$|^(SELECT|EXAMINE)$/).filter((l) => !/^(SELECT|EXAMINE) /.test(l) || /Trash/.test(l));
+  check('a fatia de A com a conta em B: canceled "A conta mudou desde a confirmação.", nenhum SELECT da Lixeira, STORE nem EXPUNGE em B; as 5 de B ficam', !run.ok && run.error.code === 'canceled' && run.error.message === 'A conta mudou desde a confirmação.' && cmdsB.length === 0 && b.folders.get('Trash').msgs.length === 5, { run: describe(run), cmdsB, leftB: b.folders.get('Trash').msgs.length });
+  const planB = await screen('emptyFolder', { account: X, folder: 'Trash', dryRun: true });
+  check('o plano em B tem outra caixa (a porta é outra)', planB.ok && !!pv && planB.value.box === boxFor(cfgB) && planB.value.box !== pv.box, planB.ok ? planB.value : describe(planB));
+  // De volta a A, com o motor recriado (como o main recria o utilityProcess que caiu): a caixa é a mesma e o plano vale
+  await call('forget', { account: X });
+  const down = await call('shutdown', {}, 5000);
+  engine = newEngine();
+  check('motor recriado e a conta de volta em A', down.ok && (await startAccount(X, cfgA)), statesOf(X));
+  const again = pv ? await screen('emptyFolder', { account: X, folder: 'Trash', ...emptyScope(pv) }) : plan;
+  check('com o motor novo, o plano de A vale: deleted 3, done', again.ok && again.value.deleted === 3 && again.value.done === true && a.folders.get('Trash').msgs.length === 0, again.ok ? again.value : describe(again));
+  const logs = logsOf(X, mark);
+  check('log: "esvaziar: canceled (caixa)", sem assunto nem caixa', logs.includes('esvaziar: canceled (caixa)') && !logs.some((l) => /Caixa-62|Trash/.test(l) || l.includes(boxFor(cfgA))), logs.filter((l) => /esvaziar|caixa/.test(l)));
+  await call('forget', { account: X });
+  a.close();
+  b.close();
+}
+
+async function undoBoxCase(cert) {
+  console.log('== 63. Desfazer (1.7, motor-1): o mapa da caixa A com a conta já em B = stale sem SELECT do Arquivo nem MOVE em B; de volta a A, desfaz');
+  const a = createImapServer({ ...cert });
+  const b = createImapServer({ ...cert });
+  await a.listen();
+  await b.listen();
+  a.add('INBOX', { subject: 'Desfazer-63 A' });
+  b.add('Archive', { subject: 'Desfazer-63 B' });
+  const X = 'borda-caixa-desfazer';
+  const cfgA = accountConfig(cert, a, null);
+  const cfgB = accountConfig(cert, b, null);
+  check('vigia online em A', await startAccount(X, cfgA), statesOf(X));
+  const mark = events.length;
+  const mv = await screen('move', { account: X, folder: 'INBOX', uids: [1], to: 'archive' });
+  const v = mv.ok ? mv.value : null;
+  check('mover em A: mapa [[1,1]], UIDVALIDITY 7 e a caixa de A', !!v && JSON.stringify(v.map) === '[[1,1]]' && v.uidValidity === '7' && v.box === boxFor(cfgA), v || describe(mv));
+  let from = a.log.length;
+  const noBox = await screen('move', { account: X, folder: 'Archive', uids: [1], to: { folder: 'INBOX' }, uidValidity: '7' });
+  const badBox = await screen('move', { account: X, folder: 'Archive', uids: [1], to: { folder: 'INBOX' }, uidValidity: '7', box: 'g'.repeat(16) });
+  check('uidValidity sem caixa, ou caixa malformada: invalid e nada no fio', !noBox.ok && noBox.error.code === 'invalid' && !badBox.ok && badBox.error.code === 'invalid' && moveLines(a, from).length === 0, { noBox: describe(noBox), badBox: describe(badBox) });
+  check('reconfigurada para B e online', await reconfigure(X, cfgB), statesOf(X, mark));
+  from = b.log.length;
+  const undo = v ? await screen('move', { account: X, folder: v.to, uids: v.map.map((pair) => pair[1]), to: { folder: 'INBOX' }, uidValidity: v.uidValidity, box: v.box }) : mv;
+  const cmdsB = sinceCmds(b, from, /^(UID )?(STORE|EXPUNGE|MOVE|COPY)$|^(SELECT|EXAMINE)$/).filter((l) => !/^(SELECT|EXAMINE) /.test(l) || /Archive/.test(l));
+  check('o Desfazer de A com a conta em B: stale ("…a conta mudou de servidor ou de usuário."), nenhum SELECT do Arquivo, MOVE nem COPY em B; a de B fica no Arquivo', !undo.ok && undo.error.code === 'stale' && undo.error.message === 'Não dá mais para desfazer: a conta mudou de servidor ou de usuário.' && cmdsB.length === 0 && subjectsOf(b, 'Archive').join() === 'Desfazer-63 B' && subjectsOf(b, 'INBOX').length === 0, { undo: describe(undo), cmdsB });
+  check('de volta a A e online', await reconfigure(X, cfgA), statesOf(X, mark));
+  const back = v ? await screen('move', { account: X, folder: v.to, uids: v.map.map((pair) => pair[1]), to: { folder: 'INBOX' }, uidValidity: v.uidValidity, box: v.box }) : mv;
+  check('com a conta de volta em A, o mesmo Desfazer volta a mensagem à Entrada', back.ok && back.value.to === 'INBOX' && subjectsOf(a, 'INBOX').join() === 'Desfazer-63 A' && subjectsOf(a, 'Archive').length === 0, back.ok ? back.value : describe(back));
+  const logs = logsOf(X, mark);
+  check('log: "mover: stale (caixa)", sem assunto', logs.includes('mover: stale (caixa)') && !logs.some((l) => /Desfazer-63/.test(l)), logs.filter((l) => /mover/.test(l)));
+  await call('forget', { account: X });
+  a.close();
+  b.close();
+}
+
+async function undoDuringEmptyCase(cert) {
+  console.log('== 64. Desfazer (Lixeira → Entrada) pedido no meio de uma fatia do esvaziar (bloco 1): a soma dos deleted = N − 1 e a mensagem volta');
+  const down = await call('shutdown', {}, 5000);
+  engine = newEngine({ PALETTE_MAIL_EMPTY_CHUNK: '1', PALETTE_MAIL_EMPTY_SLICE_MS: '1' });
+  try {
+    const imap = createImapServer({ ...cert, baseFolders: EMPTY_BASE });
+    await imap.listen();
+    for (let i = 1; i <= 6; i++) imap.add('Trash', { subject: `Lixo-64 ${i}` });
+    const A = 'borda-desfazer-no-esvaziar';
+    check('motor com bloco 1 e fatia curta: vigia online', down.ok && (await startAccount(A, accountConfig(cert, imap, null))), statesOf(A));
+    const plan = await screen('emptyFolder', { account: A, folder: 'Trash', dryRun: true });
+    check('plano: 6, maior UID 6', plan.ok && plan.value.messages === 6 && plan.value.maxUid === 6, plan.ok ? plan.value : describe(plan));
+    let undoP = null;
+    // No 1º STORE da Lixeira o usuário aperta ⌘Z: a UID 6 (a última do escopo) volta para a Entrada
+    imap.onStore = (srv, folder) => {
+      if (folder !== 'Trash' || undoP) return;
+      undoP = screen('move', { account: A, folder: 'Trash', uids: [6], to: { folder: 'INBOX' }, uidValidity: '7', box: plan.value.box });
+    };
+    const rounds = [];
+    for (let i = 0; plan.ok && i < 20; i++) {
+      const r = await screen('emptyFolder', { account: A, folder: 'Trash', ...emptyScope(plan.value) });
+      rounds.push(r.ok ? { deleted: r.value.deleted, remaining: r.value.remaining, done: r.value.done } : { error: describe(r) });
+      if (!r.ok || r.value.done || !r.value.deleted) break;
+    }
+    imap.onStore = null;
+    const undo = undoP ? await undoP : { ok: false, error: { code: 'none', message: 'não pedido' } };
+    const total = rounds.reduce((n, r) => n + (r.deleted || 0), 0);
+    check('o Desfazer voltou a UID 6 para a Entrada, a soma dos deleted é 5 (N − 1) e a Lixeira ficou vazia', undo.ok && subjectsOf(imap, 'INBOX').join() === 'Lixo-64 6' && total === 5 && imap.folders.get('Trash').msgs.length === 0 && rounds.every((r) => !r.error), { total, rounds, undo: undo.ok ? undo.value : describe(undo) });
+    await call('forget', { account: A });
+    imap.close();
+  } finally {
+    await call('shutdown', {}, 5000);
+    engine = newEngine();
+  }
+}
+
+async function deleteForeverStaleCase(cert) {
+  console.log('== 65. apagar de vez (1.7, seg-2) com a UIDVALIDITY e a caixa da lista: Lixeira recriada = stale sem STORE nem EXPUNGE, as novas ficam');
+  const imap = createImapServer({ ...cert, baseFolders: EMPTY_BASE });
+  await imap.listen();
+  for (let i = 1; i <= 4; i++) imap.add('Trash', { subject: `Velha-65 ${i}` });
+  const A = 'borda-apagar-de-vez';
+  const cfg = accountConfig(cert, imap, null);
+  check('vigia online', await startAccount(A, cfg), statesOf(A));
+  const mark = events.length;
+  const l = await screen('list', { account: A, folder: 'Trash', limit: 50 });
+  const lv = l.ok ? l.value : null;
+  const uids = lv ? lv.messages.map((m) => m.uid) : [];
+  check('lista da Lixeira: 4, UIDVALIDITY 7 e a caixa', !!lv && uids.length === 4 && lv.uidValidity === '7' && lv.box === boxFor(cfg), lv ? { uidValidity: lv.uidValidity, box: lv.box, uids } : describe(l));
+  // A Lixeira é recriada por outro programa: UIDVALIDITY 8 e as UIDs recomeçam (1 e 2 são outras mensagens)
+  imap.uidValidity = 8;
+  const t = imap.folders.get('Trash');
+  t.msgs = [];
+  t.uidNext = 1;
+  for (let i = 1; i <= 2; i++) imap.add('Trash', { subject: `Nova-65 ${i}` });
+  await screen('list', { account: A, folder: 'INBOX', limit: 5 });
+  let from = imap.log.length;
+  const stale = await screen('deleteForever', { account: A, folder: 'Trash', uids, uidValidity: lv ? lv.uidValidity : '7', box: lv ? lv.box : null });
+  let wire = sinceCmds(imap, from, /^(UID )?(STORE|EXPUNGE)$/);
+  check('UIDVALIDITY da lista (7) ≠ a de agora (8): stale "A pasta mudou no servidor…", nenhum STORE nem EXPUNGE; as 2 novas ficam', !stale.ok && stale.error.code === 'stale' && /^A pasta mudou no servidor/.test(stale.error.message) && wire.length === 0 && subjectsOf(imap, 'Trash').join('|') === 'Nova-65 1|Nova-65 2', { res: describe(stale), wire, left: subjectsOf(imap, 'Trash') });
+  from = imap.log.length;
+  const otherBox = await screen('deleteForever', { account: A, folder: 'Trash', uids: [1], uidValidity: '8', box: 'f'.repeat(16) });
+  const bad = [
+    await screen('deleteForever', { account: A, folder: 'Trash', uids: [1], uidValidity: '8' }),
+    await screen('deleteForever', { account: A, folder: 'Trash', uids: [1], uidValidity: '8', box: 'F'.repeat(16) }),
+    await screen('deleteForever', { account: A, folder: 'Trash', uids: [1], uidValidity: 8, box: lv ? lv.box : null }),
+  ];
+  wire = sinceCmds(imap, from, /^(UID )?(STORE|EXPUNGE)$|^SELECT$/);
+  check('caixa de outra conta: stale; uidValidity sem caixa, caixa malformada ou uidValidity número: invalid; nada no fio', !otherBox.ok && otherBox.error.code === 'stale' && bad.every((r) => !r.ok && r.error.code === 'invalid') && wire.length === 0 && subjectsOf(imap, 'Trash').length === 2, { otherBox: describe(otherBox), bad: bad.map(describe), wire });
+  const good = await screen('deleteForever', { account: A, folder: 'Trash', uids: [1], uidValidity: '8', box: lv ? lv.box : null });
+  check('com a UIDVALIDITY e a caixa de agora: apaga a 1', good.ok && subjectsOf(imap, 'Trash').join() === 'Nova-65 2', good.ok ? 'ok' : describe(good));
+  const plain = await screen('deleteForever', { account: A, folder: 'Trash', uids: [2] });
+  check('sem os dois: apaga como na 1.6.0', plain.ok && imap.folders.get('Trash').msgs.length === 0, plain.ok ? 'ok' : describe(plain));
+  const logs = logsOf(A, mark);
+  check('log: "apagar de vez: stale (uidvalidity)" e "(caixa)", sem assunto', logs.includes('apagar de vez: stale (uidvalidity)') && logs.includes('apagar de vez: stale (caixa)') && !logs.some((l2) => /Velha-65|Nova-65|Trash/.test(l2)), logs.filter((l2) => /apagar/.test(l2)));
+  await call('forget', { account: A });
+  imap.close();
+}
+
+async function emptyMidFailCase(cert) {
+  console.log('== 66. esvaziar (1.7, tela-2): a fatia cai no 2º bloco = offline com detail.deleted (o 1º bloco, 2); o Continuar tira as outras 4');
+  const down = await call('shutdown', {}, 5000);
+  engine = newEngine({ PALETTE_MAIL_EMPTY_CHUNK: '2' });
+  try {
+    const imap = createImapServer({ ...cert, baseFolders: EMPTY_BASE });
+    await imap.listen();
+    for (let i = 1; i <= 6; i++) imap.add('Trash', { subject: `Lixo-66 ${i}` });
+    const A = 'borda-esvaziar-queda';
+    check('motor com bloco 2: vigia online', down.ok && (await startAccount(A, accountConfig(cert, imap, null))), statesOf(A));
+    const mark = events.length;
+    const plan = await screen('emptyFolder', { account: A, folder: 'Trash', dryRun: true });
+    check('plano: 6, maior UID 6', plan.ok && plan.value.messages === 6 && plan.value.maxUid === 6, plan.ok ? plan.value : describe(plan));
+    // No 2º STORE da Lixeira (o bloco 3:4) a rede cai: o 1º bloco (1:2) já saiu
+    let stores = 0;
+    imap.onStore = (srv, folder) => {
+      if (folder !== 'Trash' || ++stores !== 2) return;
+      srv.onStore = null;
+      srv.log.push({ at: Date.now(), conn: 0, cmd: 'STORE-DERRUBADO', line: '' });
+      for (const c of srv.conns) c.sock.destroy();
+    };
+    const run = plan.ok ? await screen('emptyFolder', { account: A, folder: 'Trash', ...emptyScope(plan.value) }) : plan;
+    imap.onStore = null;
+    check('a fatia que caiu: offline com detail.deleted = 2 (o bloco 1:2), e as 4 do escopo continuam na Lixeira', !run.ok && run.error.code === 'offline' && run.error.detail && run.error.detail.deleted === 2 && imap.cmds('STORE-DERRUBADO').length === 1 && imap.folders.get('Trash').msgs.length === 4, { res: describe(run), detail: run.ok ? null : run.error.detail, left: imap.folders.get('Trash').msgs.length });
+    await waitFor(() => eventsOf(A, 'state', mark).some((e) => e.data.state === 'online'), 15000);
+    let rest = 0;
+    let last = null;
+    for (let i = 0; plan.ok && i < 10; i++) {
+      last = await screen('emptyFolder', { account: A, folder: 'Trash', ...emptyScope(plan.value) });
+      if (!last.ok) break;
+      rest += last.value.deleted;
+      if (last.value.done) break;
+    }
+    check('o Continuar (o mesmo escopo) tira as outras 4: soma com o detail.deleted = 6, Lixeira vazia', !!last && last.ok && last.value.done === true && rest === 4 && (run.ok ? 0 : (run.error.detail || {}).deleted || 0) + rest === 6 && imap.folders.get('Trash').msgs.length === 0, { last: last && (last.ok ? last.value : describe(last)), rest });
+    const logs = logsOf(A, mark);
+    check('log: "esvaziar: parou com offline depois de apagadas=2 blocos=1", sem assunto', logs.includes('esvaziar: parou com offline depois de apagadas=2 blocos=1') && !logs.some((l) => /Lixo-66|Trash/.test(l)), logs.filter((l) => /esvaziar/.test(l)));
+    await call('forget', { account: A });
+    imap.close();
+  } finally {
+    await call('shutdown', {}, 5000);
+    engine = newEngine();
+  }
+}
+
+async function deleteFolderBoxCase(cert) {
+  console.log('== 67. apagar pasta (1.7, delta-motor-1) preso à caixa: o plano de A executado em B = canceled sem comando; subpastas a mais = canceled');
+  const a = createImapServer({ ...cert, baseFolders: EMPTY_BASE, extraFolders: ['Projetos'] });
+  const b = createImapServer({ ...cert, baseFolders: EMPTY_BASE, extraFolders: ['Projetos', 'Projetos/Sub'] });
+  await a.listen();
+  await b.listen();
+  a.add('Projetos', { subject: 'Caixa-67 A' });
+  // B com o mesmo tanto de mensagens que o plano de A contou: sem a caixa, o plano de A apagaria a "Projetos" de B (e a
+  // subpasta, que ninguém viu)
+  b.add('Projetos', { subject: 'Caixa-67 B1' });
+  const X = 'borda-apagar-pasta-caixa';
+  const cfgA = accountConfig(cert, a, null);
+  const cfgB = accountConfig(cert, b, null);
+  check('online em A', await startAccount(X, cfgA), statesOf(X));
+  const mark = events.length;
+  const plan = await screen('deleteFolder', { account: X, folder: 'Projetos', dryRun: true });
+  check('plano em A: trash, 1 mensagem, 0 subpastas e a caixa de A', plan.ok && plan.value.mode === 'trash' && plan.value.messages === 1 && plan.value.subfolders === 0 && plan.value.box === boxFor(cfgA), plan.ok ? plan.value : describe(plan));
+  check('reconfigurada para B', await reconfigure(X, cfgB), statesOf(X));
+  let from = b.log.length;
+  const run = plan.ok ? await screen('deleteFolder', { account: X, folder: 'Projetos', expect: plan.value.messages, mode: plan.value.mode, subfolders: plan.value.subfolders, box: plan.value.box }) : plan;
+  // A conexão de trabalho nova com B faz o LIST "" "" do imapflow (o separador) ao conectar; nenhum outro LIST (o das
+  // pastas), SELECT, STATUS, MOVE, STORE nem DELETE
+  let wire = sinceCmds(b, from, /^(SELECT|EXAMINE|LIST|STATUS|(UID )?(MOVE|COPY|STORE|EXPUNGE)|DELETE|UNSUBSCRIBE)$/).filter((l) => !/^LIST LIST "" ""$/.test(l));
+  check('o plano de A executado com a conta em B: canceled "A conta mudou desde a confirmação.", nenhum comando em B (só o LIST "" "" da conexão), "Projetos" de B intacta', !run.ok && run.error.code === 'canceled' && run.error.message === 'A conta mudou desde a confirmação.' && wire.length === 0 && b.folders.has('Projetos') && b.folders.has('Projetos/Sub') && subjectsOf(b, 'Projetos').length === 1 && subjectsOf(b, 'Trash').length === 0, { res: describe(run), wire, bHasProjetos: b.folders.has('Projetos'), bTrash: subjectsOf(b, 'Trash') });
+  // Formato: sem caixa, caixa malformada, sem o número de subpastas (ou fora do formato) = invalid antes de qualquer comando
+  from = b.log.length;
+  const boxB = boxFor(cfgB);
+  const bad = [
+    await screen('deleteFolder', { account: X, folder: 'Projetos', expect: 1, mode: 'trash', subfolders: 1 }),
+    await screen('deleteFolder', { account: X, folder: 'Projetos', expect: 1, mode: 'trash', subfolders: 1, box: boxB.toUpperCase() }),
+    await screen('deleteFolder', { account: X, folder: 'Projetos', expect: 1, mode: 'trash', subfolders: 1, box: `${boxB}0` }),
+    await screen('deleteFolder', { account: X, folder: 'Projetos', expect: 1, mode: 'trash', box: boxB }),
+    await screen('deleteFolder', { account: X, folder: 'Projetos', expect: 1, mode: 'trash', subfolders: -1, box: boxB }),
+    await screen('deleteFolder', { account: X, folder: 'Projetos', expect: 1, mode: 'trash', subfolders: '1', box: boxB }),
+  ];
+  wire = sinceCmds(b, from, /^(SELECT|EXAMINE|LIST|STATUS|(UID )?(MOVE|COPY|STORE|EXPUNGE)|DELETE)$/).filter((l) => !/^LIST LIST "" ""$/.test(l));
+  check('execução sem caixa, caixa malformada, sem subpastas ou subpastas fora do formato: invalid, nenhum comando', bad.every((r) => !r.ok && r.error.code === 'invalid') && wire.length === 0 && b.folders.has('Projetos'), { bad: bad.map(describe), wire });
+  // O plano de B mostrou 0 subpastas; chega uma depois: canceled sem DELETE (o modal não mostrou essa)
+  b.folders.delete('Projetos/Sub');
+  const planB = await screen('deleteFolder', { account: X, folder: 'Projetos', dryRun: true });
+  check('plano em B: 1 mensagem, 0 subpastas e a caixa de B', planB.ok && planB.value.messages === 1 && planB.value.subfolders === 0 && planB.value.box === boxB, planB.ok ? planB.value : describe(planB));
+  await screen('createFolder', { account: X, name: 'Nova', parent: 'Projetos' });
+  from = b.log.length;
+  const more = planB.ok ? await screen('deleteFolder', { account: X, folder: 'Projetos', expect: planB.value.messages, mode: planB.value.mode, subfolders: planB.value.subfolders, box: planB.value.box }) : planB;
+  wire = sinceCmds(b, from, /^((UID )?(MOVE|COPY|STORE|EXPUNGE)|DELETE)$/);
+  check('uma subpasta a mais do que o plano mostrou: canceled sem MOVE nem DELETE, tudo fica', !more.ok && more.error.code === 'canceled' && wire.length === 0 && b.folders.has('Projetos') && b.folders.has('Projetos/Nova') && subjectsOf(b, 'Projetos').length === 1, { res: describe(more), wire });
+  // Com o plano de agora (a caixa de B e a subpasta nova), apaga
+  const planC = await screen('deleteFolder', { account: X, folder: 'Projetos', dryRun: true });
+  const good = planC.ok ? await screen('deleteFolder', { account: X, folder: 'Projetos', expect: planC.value.messages, mode: planC.value.mode, subfolders: planC.value.subfolders, box: planC.value.box }) : planC;
+  check('com a caixa de agora e o plano de agora: apaga (a mensagem na Lixeira de B, a pasta e a subpasta saem; a de A fica)', planC.ok && planC.value.subfolders === 1 && good.ok && !b.folders.has('Projetos') && !b.folders.has('Projetos/Nova') && subjectsOf(b, 'Trash').length === 1 && a.folders.has('Projetos'), { plan: planC.ok ? planC.value : describe(planC), res: describe(good) });
+  const logs = logsOf(X, mark);
+  check('log: "apagar pasta: canceled (caixa)" e "(subpastas)", sem nome nem assunto', logs.includes('apagar pasta: canceled (caixa)') && logs.includes('apagar pasta: canceled (subpastas)') && !logs.some((l) => /Caixa-67|Projetos|Nova/.test(l)), logs.filter((l) => /apagar pasta|pasta apagada/.test(l)));
+  await call('forget', { account: X });
+  a.close();
+  b.close();
 }
 
 const watchdog = setTimeout(() => {

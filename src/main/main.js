@@ -6,7 +6,7 @@
 //   Dev:    npm start        (electron .)
 //   Smoke:  npm run smoke    (PALETTE_SMOKE=<pasta> PALETTE_USER_DATA=<perfil> electron . — cria uma
 //           conta de teste, tira screenshots, grava smoke.json e sai)
-const { app, BrowserWindow, ClipboardItem, Menu, Notification, clipboard, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, net, powerMonitor, screen, session, shell, systemPreferences } = require('electron');
+const { app, BrowserWindow, ClipboardItem, Menu, Notification, clipboard, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, net, powerMonitor, screen, session, shell, systemPreferences, webContents: allWebContents } = require('electron');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -18,6 +18,8 @@ const { createPicker } = require('./picker');
 const { createCallPopup } = require('./callpopup');
 const { createMailService, sanitizeMailConfig, connectionChanged, hasSeparateSmtp } = require('./mail/service');
 const { quitWarnCount } = require('./mail/scheduler');
+const { formatMemoryLine, checkMemoryLines, MEMORY_LINE_RE } = require('./memory');
+const { migrateSpellSettings } = require('./spell');
 const { APP_NAME, APP_ID, BG, ACCOUNT_COLORS, ACCOUNT_ICON_KEYS, DEFAULT_SPELL_LANGUAGES, SPELL_LANGUAGE_OPTIONS, SERVICES, MAX_NAME_LENGTH } = require('./constants');
 
 const isMac = process.platform === 'darwin';
@@ -43,7 +45,7 @@ const DEFAULTS = {
   accounts: [],
   activeId: null,
   bounds: null,
-  settings: { startAtLogin: false, closeToTray: true, spellLanguages: DEFAULT_SPELL_LANGUAGES, theme: 'dark', switchOnCall: true, askWhereToSave: true, alwaysOnTop: false, globalShortcut: false, fileDialog: 'palette', mailShowSubject: true, mailConversations: true, mailScheduleQuitWarn: true },
+  settings: { startAtLogin: false, closeToTray: true, spellLanguages: DEFAULT_SPELL_LANGUAGES, theme: 'dark', switchOnCall: true, askWhereToSave: true, alwaysOnTop: false, globalShortcut: false, fileDialog: 'palette', mailShowSubject: true, mailConversations: true, mailScheduleQuitWarn: true, mailFoldersCollapsed: false, hiddenThrottle: true },
   // Pastas para separar as contas (trabalho, pessoal…): { id, name, icon }; activeFolder null = todas
   folders: [],
   activeFolder: null,
@@ -52,6 +54,11 @@ const DEFAULTS = {
 if (process.env.PALETTE_USER_DATA) app.setPath('userData', path.resolve(process.env.PALETTE_USER_DATA));
 if (isWin) app.setAppUserModelId(APP_ID); // notificações do Windows exigem o mesmo id do atalho (electron-builder usa o appId)
 if (isLinux) app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer'); // compartilhar tela no Wayland
+// Conta escondida de verdade (1.7, settings.hiddenThrottle; src/main/hiding.js): a conta web fora da tela há 60 s fica
+// escondida para o Chromium (para de desenhar, prioridade de aba em segundo plano, memória liberada). Sem esta chave a
+// página escondida teria os timers alinhados a 1 s e, depois de 5 min, os encadeados 1 vez por minuto — o poll de 1 s
+// da ligação, o login e o vigia de carga parariam. Com ela os timers seguem no ritmo normal (como até a 1.6.0).
+app.commandLine.appendSwitch('disable-background-timer-throttling');
 
 // A loja é aberta antes do "ready" porque o seletor de arquivos do Linux é escolhido por linha de comando.
 // writtenBy (1.6.0): o agendador sabe se outra versão (a 1.5.x) usou o perfil depois — os agendados atrasados esperam a pessoa.
@@ -75,6 +82,13 @@ if (!store.get('foldersIntroduced')) {
   store.set('foldersIntroduced', true);
 }
 if (isLinux && !(store.get('settings') || {}).pickerIntroduced) store.set('settings', { ...store.get('settings'), fileDialog: 'palette', pickerIntroduced: true });
+// 1.7.0: o corretor vinha com português e inglês juntos (Windows/Linux) e as sugestões saíam misturadas, a primeira
+// muitas vezes em inglês. Quem ainda tem exatamente esse padrão antigo passa a só português, uma vez; a escolha feita
+// depois em Configurações continua valendo (regra em src/main/spell.js, testada por scripts/spell-test.js).
+{
+  const migrated = migrateSpellSettings(store.get('settings') || {});
+  if (migrated) store.set('settings', migrated);
+}
 const fileDialogMode = FILE_DIALOG_MODES.includes((store.get('settings') || {}).fileDialog) ? store.get('settings').fileDialog : 'palette';
 // "palette" (padrão no Linux): o Palette desenha o próprio seletor e entrega o arquivo ao WhatsApp pelo protocolo do
 // Chromium (src/main/picker.js), sem depender de GTK/portal; no macOS/Windows o seletor nativo é sempre usado.
@@ -202,6 +216,9 @@ function createWindow() {
     pickFiles: (spec) => picker.open(spec),
     pickSave: useOwnPicker || SMOKE_DIR ? (spec) => picker.save(spec) : null,
     interceptChooser: useOwnPicker || !!SMOKE_DIR, // no smoke, testa a entrega do arquivo mesmo no macOS
+    // Testes: PALETTE_HIDE_AFTER_MS encurta o "60 s fora da tela" e a 1ª liberação de memória (só no smoke e no
+    // diagnóstico do clique na notificação)
+    hideAfterMs: SMOKE_DIR || process.env.PALETTE_TEST_NOTIFY_CLICK ? Number(process.env.PALETTE_HIDE_AFTER_MS) || 0 : 0,
   });
   // E-mail: o motor sobe com a primeira conta de e-mail; anexar e salvar usam o seletor do Palette onde ele vale
   mail = createMailService({
@@ -600,6 +617,9 @@ function applySetting(key, value) {
     case 'mailScheduleQuitWarn':
       settings.mailScheduleQuitWarn = !!value;
       break;
+    case 'mailFoldersCollapsed':
+      settings.mailFoldersCollapsed = !!value; // painel de pastas recolhido (1.7), pela própria tela de e-mail
+      break;
     case 'alwaysOnTop':
       settings.alwaysOnTop = !!value;
       if (win && !win.isDestroyed()) win.setAlwaysOnTop(settings.alwaysOnTop);
@@ -632,7 +652,8 @@ function applySetting(key, value) {
   store.set('settings', settings);
   if (key === 'theme') applyTheme();
   if (key === 'alwaysOnTop') rebuildMenu();
-  if (key === 'mailConversations' && mail) mail.prefsChanged(); // as telas de e-mail abertas reagrupam a lista
+  // as telas de e-mail abertas reagrupam a lista / recolhem o painel de pastas
+  if ((key === 'mailConversations' || key === 'mailFoldersCollapsed') && mail) mail.prefsChanged(key);
   sendState();
   return fullState();
 }
@@ -978,6 +999,7 @@ function registerIpc() {
   ipcMain.on('wa:notified', (event, info) => {
     const id = manager.idOf(event.sender);
     const account = id && manager.find(id);
+    if (id) manager.noteMessage(id); // mensagem nova: a liberação de memória da conta escondida espera
     logCall(`notificação da página conta="${account ? account.name : '?'}" estado=${String(info || '').slice(0, 80)} ativa=${manager.activeId === id} janelaFocada=${!!win && !win.isDestroyed() && win.isFocused()}`);
   });
   ipcMain.on('wa:call-ended', (event) => {
@@ -986,6 +1008,11 @@ function registerIpc() {
     logCall(`toque fim conta=${id}`);
     manager.clearRinging(id);
     callPopup.hide(id);
+  });
+  // Ligação em curso na página (1.7): atendida e sem janela própria, a conta fica acordada (só da view principal)
+  ipcMain.on('wa:in-call', (event, on) => {
+    const id = manager.viewIdOf(event.sender);
+    if (id) manager.setInCall(id, on === true);
   });
   ipcMain.on('wa:login-state', (event, loggedIn) => {
     const id = manager.viewIdOf(event.sender);
@@ -1035,6 +1062,10 @@ function registerIpc() {
     const when = Number(ts) > 0 ? new Date(Number(ts)).toISOString() : '?';
     logCall(`o WhatsApp recarregou sozinho conta="${account.name}" motivo=${String(reason).slice(0, 40)} (${String(key).slice(0, 30)}) às ${when}`);
   });
+  // Linha "memória" do calls.log (1.7): a resposta de cada view ao pedido do main (só números)
+  ipcMain.on('wa:mem', (event, token, data) => manager.memoryReply(event.sender, token, data));
+  // Conta escondida de verdade (1.7): o preload liberou a memória (webFrame.clearCache) — só números
+  ipcMain.on('wa:trim-done', (event, token, data) => manager.trimDone(event.sender, token, data));
   // Clique numa notificação do WhatsApp: traz a janela e mostra a conta de origem
   ipcMain.on('wa:notification-click', (event) => {
     const id = manager.idOf(event.sender);
@@ -1050,7 +1081,10 @@ async function runSmoke(dir) {
   const shotErrors = [];
   const shot = async (name, wc) => {
     try {
-      fs.writeFileSync(path.join(dir, name), (await wc.capturePage()).toPNG());
+      // Com outra janela por cima não há quadro novo e o capturePage não volta (uma rodada parou 18 min aqui)
+      const image = await withTimeout(wc.capturePage(), 10000);
+      if (image === 'TIMEOUT') throw new Error('TIMEOUT (sem quadro)');
+      fs.writeFileSync(path.join(dir, name), image.toPNG());
     } catch (e) {
       shotErrors.push(`${name}: ${e.message}`);
     }
@@ -1059,7 +1093,11 @@ async function runSmoke(dir) {
   const probe = (code) => manager.activeWebContents().executeJavaScript(code, true).catch((e) => `erro: ${e.message}`);
   const closeModal = () => shellJs(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
   fs.mkdirSync(dir, { recursive: true });
-  const info = { steps: [] };
+  // A lista do que o resumo exige vai antes de tudo: uma etapa que nem rodou aparece como ausente
+  const info = { required: smokeRequired(), steps: [] };
+  // Todos os nomes de conta que passaram pela rodada: a linha "memória" não pode trazer nenhum
+  const seenNames = new Set();
+  manager.on('change', () => manager.accounts.forEach((a) => seenNames.add(a.name)));
   const mark = (name) => console.log('[smoke]', name);
   const step = async (name) => info.steps.push({ step: name, modalOpen: manager.modalOpen, ...(await shellJs(`({ modal: JSON.stringify(modal), contentKey, className: document.getElementById('content').className })`).catch((e) => ({ erro: e.message }))) });
 
@@ -1106,6 +1144,8 @@ async function runSmoke(dir) {
   await delay(8000); // o WhatsApp Web renderiza o QR code depois de carregar
   await step('whatsapp carregado');
   mark('whatsapp carregado');
+  // Corretor (1.7.0, só Windows/Linux): perfil novo = só português, ligado
+  info.spell = smokeSpell(wc);
 
   // 3. Gerenciador de contas: silenciar, renomear, segunda conta, alternar, reordenar, remover
   const first = manager.activeId;
@@ -1361,6 +1401,15 @@ async function runSmoke(dir) {
   await delay(200);
   info.manager.visibleViews = [...manager.entries.values()].filter(({ view }) => view.getVisible()).length;
   info.manager.childrenBeforeRemove = win.contentView.children.length;
+  // Memória (1.7): a linha com as duas contas do WhatsApp e quem é cada processo (os ~47 MB sem --palette-service)
+  mark('memória');
+  info.memory = await smokeMemory().catch((e) => ({ erro: e.message, checks: {} }));
+  // Conta escondida de verdade (1.7): a 2ª conta, fora da tela, para de desenhar e libera memória — e continua tocando,
+  // notificando e voltando à tela na hora
+  mark('conta escondida de verdade');
+  info.trueHide = await smokeTrueHide({ first, secondId: second.id, delay, shellJs, closeModal, fakeCall, popupClick: popupWc ? popupClick : null }).catch((e) => ({ erro: e.message, checks: {} }));
+  manager.select(first);
+  await delay(200);
   mark('remover segunda conta');
   await manager.remove(second.id);
   await delay(300);
@@ -1386,6 +1435,8 @@ async function runSmoke(dir) {
   await smokeTelegram({ result: info.telegram, first: manager.viewIdOf(wc), shellJs, delay, shot }).catch((e) => {
     info.telegram.erro = e.message;
   });
+  // Ligação em curso no Telegram (o cenário do achado main-1): conta junto com as da conta escondida
+  if (info.trueHide && info.trueHide.checks) info.trueHide.checks.trueHideInCallTg = !!(info.telegram.inCall && info.telegram.inCall.ok);
   await step('telegram testado');
   mark('outlook');
   info.outlook = {};
@@ -1427,6 +1478,20 @@ async function runSmoke(dir) {
   info.shell = await shellJs(`(() => ({ accounts: document.querySelectorAll('.acc').length, active: (document.querySelector('.acc.active') || {}).title || null, content: document.getElementById('content').className, modal: JSON.stringify(modal), modalLog }))()`).catch((e) => `erro: ${e.message}`);
   await shot('account.png', wc);
   await shot('shell.png', win.webContents);
+  // Linhas "memória" da rodada inteira (as do relógio, encurtado por PALETTE_MEM_LOG_MS, e a do passo acima)
+  await logMemory('smoke');
+  await delay(500);
+  if (!info.memory) info.memory = { checks: {} };
+  const callsLog = ['calls.log.1', 'calls.log'].map((name) => {
+    try {
+      return fs.readFileSync(path.join(app.getPath('userData'), name), 'utf8');
+    } catch {
+      return '';
+    }
+  }).join('\n');
+  info.memory.lines = checkMemoryLines(callsLog, [...seenNames]);
+  info.memory.timerLines = (callsLog.match(/ memória: motivo=(inicio|intervalo) /g) || []).length;
+  info.memory.checks = { ...(info.memory.checks || {}), memLine: info.memory.lines.ok && info.memory.timerLines > 0 };
   info.shotErrors = shotErrors;
   fs.writeFileSync(path.join(dir, 'smoke.json'), JSON.stringify(info, null, 2));
   console.log('[smoke]', JSON.stringify(info, null, 2));
@@ -1781,6 +1846,358 @@ async function smokeExtras({ result, dir, wc, shellJs, probe, delay }) {
   }
 }
 
+/**
+ * O que o resumo do smoke exige do app (1.7): ausente ou false reprova. Vai para o smoke.json (info.required) e é lido de
+ * lá pelo scripts/summary-app.js (Mac/dev, também chamado pelo npm run smoke) e pelo fim do scripts/linux-test/run-smoke.sh
+ * (contêiner, sem Node). O corretor só conta no Windows/Linux (no macOS ele é o do sistema).
+ */
+const SMOKE_REQUIRED = {
+  memory: ['memMeasured', 'memAccounts', 'memWorkers', 'memLine'],
+  trueHide: ['trueHideThrottled', 'trueHideTimers', 'trueHideTimerAlign', 'trueHideCall', 'trueHideNotify', 'trueHideBack', 'trueHideTrim', 'trueHideWake', 'trueHideInCall', 'trueHideInCallTg'],
+  spell: ['spellDefault'],
+};
+function smokeRequired() {
+  return { memory: [...SMOKE_REQUIRED.memory], trueHide: [...SMOKE_REQUIRED.trueHide], spell: isMac ? [] : [...SMOKE_REQUIRED.spell] };
+}
+
+/**
+ * trueHideBack (1.7, achados delta-app-3 e delta-app-4): a conta volta à tela. O tempo que conta é o de dentro da página
+ * (dois requestAnimationFrame em até BACK_FRAME_MS, medidos pelo performance.now() dela): é o que separa escondida de
+ * desenhando. A ida e a volta do executeJavaScript (select + IPC ao renderer que acabou de sair da prioridade baixa;
+ * no Mac a volta do IPC já custou até ~60 ms — entre 5 e 63 ms nas rodadas medidas — e não pode reprovar sozinha) só
+ * têm o teto largo BACK_WAIT_MS, que é o prazo da espera. Controle antes do select, com a conta
+ * escondida: na mesma janela, a mesma medida não chega (TIMEOUT). E a view já está visível logo depois do select, antes
+ * de qualquer espera (pega o setVisible atrasado ou esquecido: com o throttling desligado a página desenha mesmo
+ * invisível). Não prova que a janela já compõe a view.
+ */
+const BACK_FRAME_MS = 150;
+const BACK_WAIT_MS = 400;
+function trueHideBackOk(back) {
+  const b = back || {};
+  return b.hiddenBefore === true && b.control === 'TIMEOUT' && b.hiddenAfterControl === true && b.visibleAfterSelect === true && b.throttledAfterSelect === false && typeof b.frame === 'number' && b.frame >= 0 && b.frame <= BACK_FRAME_MS && typeof b.frameMs === 'number' && b.frameMs <= BACK_WAIT_MS;
+}
+
+/** Corretor (1.7.0): o que a sessão da conta tem num perfil novo — só pt-BR e ligado (Windows/Linux). */
+function smokeSpell(wc) {
+  const settings = store.get('settings') || {};
+  const result = { platform: process.platform, applies: !isMac, settingsLanguages: settings.spellLanguages, ptOnlyMark: settings.spellPtOnly === true, checks: {} };
+  try {
+    result.languages = wc.session.getSpellCheckerLanguages();
+    result.enabled = wc.session.isSpellCheckerEnabled();
+  } catch (e) {
+    result.erro = e.message;
+  }
+  // No macOS o corretor é o do sistema (setSpellCheckerLanguages não faz nada lá): só registra o que o Electron diz
+  if (!isMac) {
+    const only = (list) => Array.isArray(list) && list.length === 1 && list[0] === 'pt-BR';
+    result.checks.spellDefault = only(result.languages) && result.enabled === true && only(result.settingsLanguages) && result.ptOnlyMark;
+  }
+  return result;
+}
+
+/**
+ * Memória (1.7): mede agora e diz quem é cada processo (papel, tipo, MB, segundos desde a abertura) — no smoke.json,
+ * nunca no calls.log. Os processos de renderer sem página conhecida têm de ser os service workers (sw.*).
+ */
+async function smokeMemory() {
+  const result = { checks: {} };
+  // O worker do WhatsApp sobe alguns segundos depois da página: espera ele aparecer (até 20 s) antes de medir
+  for (let i = 0; i < 40; i++) {
+    const running = manager.accounts.some((a) => {
+      const entry = manager.entries.get(a.id);
+      return entry && Object.keys(entry.view.webContents.session.serviceWorkers.getAllRunning() || {}).length;
+    });
+    if (running) break;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  const measured = await logMemory('smoke');
+  if (!measured) return { erro: 'sem medida', checks: { memMeasured: false } };
+  result.line = measured.line;
+  const roles = new Map();
+  const browser = measured.metrics.find((m) => m.type === 'Browser');
+  if (browser) roles.set(browser.pid, 'main');
+  roles.set(measured.shellPid, 'barra');
+  if (measured.motor && measured.motor.pid) roles.set(measured.motor.pid, 'motor');
+  for (const a of measured.accounts) {
+    const tag = `${SERVICES[a.service].partition}#${a.pos}`;
+    if (a.pid) roles.set(a.pid, tag);
+    for (const pid of a.framePids) if (!roles.has(pid)) roles.set(pid, `iframe.${tag}`);
+  }
+  for (const w of measured.windowPids) if (!roles.has(w.pid)) roles.set(w.pid, w.owner ? `janela.${w.owner}` : 'janela');
+  const unknown = measured.metrics.filter((m) => m.type === 'Tab' && !roles.has(m.pid));
+  result.procs = measured.metrics.map((m) => ({
+    role: roles.get(m.pid) || (m.type === 'Tab' ? 'renderer sem página' : m.type === 'GPU' ? 'gpu' : String(m.serviceName || m.type).split('.')[0].toLowerCase()),
+    type: m.type,
+    service: m.serviceName || null,
+    mb: Math.round(m.memory.workingSetSize / 1024),
+    bornS: Math.round((m.creationTime - startedAt) / 1000),
+    sandboxed: m.sandboxed,
+  }));
+  // Bandeiras da linha de comando dos renderers (só se têm ou não; nada de valores): o worker nasce sem as da conta
+  if (process.platform !== 'win32') {
+    const { execFileSync } = require('node:child_process');
+    result.flags = measured.metrics
+      .filter((m) => m.type === 'Tab')
+      .map((m) => {
+        let cmd = '';
+        try {
+          cmd = execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(m.pid)], { encoding: 'utf8', timeout: 2000 }); // -ww: no Linux, sem terminal, o ps corta em 80 colunas
+        } catch {}
+        return { role: roles.get(m.pid) || 'renderer sem página', paletteService: cmd.includes('--palette-service='), enableSandbox: cmd.includes('--enable-sandbox'), seen: !!cmd };
+      });
+  }
+  result.workers = measured.workers; // serviço de cada service worker em processo próprio
+  result.unknownRenderers = unknown.length;
+  result.checks.memMeasured = true;
+  result.checks.memAccounts = measured.accounts.length === manager.accounts.length && measured.accounts.every((a) => a.pid && a.mem && Number.isFinite(a.mem.private) && a.mem.private > 0);
+  // Todo renderer sem página é um worker (contagem igual) — a linha os mostra como sw.wa
+  result.checks.memWorkers = unknown.length === measured.workers.length && (!unknown.length || / outros=\S*sw[.:]/.test(measured.line));
+  return result;
+}
+
+/**
+ * Conta escondida de verdade (1.7; PALETTE_HIDE_AFTER_MS encurta os 60 s). Conferências (todas no checks):
+ *   trueHideThrottled  a 2ª conta, mostrada e escondida, fica com o throttling ligado; a da tela não, nem com as
+ *                      Configurações abertas por cima
+ *   trueHideTimers     escondida por 90 s, o poll de 1 s do preload nunca passa de 2 s
+ *   trueHideTimerAlign e um setTimeout encadeado de 200 ms da página nunca passa de 700 ms (sem a chave
+ *                      --disable-background-timer-throttling ele vai a 1 s: o Chromium alinha os timers da página escondida)
+ *   trueHideCall       ligação na escondida: wa:incoming-call em até 2 s, acordada enquanto toca, Atender pela janelinha
+ *   trueHideNotify     notificação de um timer da página escondida chega no tempo (no Mac pelo caminho que lança antes do
+ *                      sistema: nada aparece na tela; no Linux pelo caminho real)
+ *   trueHideBack       voltar à tela (trueHideBackOk): a view já visível logo depois do select, throttling desligado e a
+ *                      página volta a desenhar — dois requestAnimationFrame em até 150 ms medidos dentro dela, com a ida e
+ *                      a volta do executeJavaScript até 400 ms do select; controle antes do select: escondida, a mesma
+ *                      medida não chega nos 400 ms. A captura fica só como informação (o capturePage tira foto boa de uma
+ *                      view escondida e parada: não prova que a conta voltou a desenhar na tela). Não prova que a janela
+ *                      já compõe a view
+ *   trueHideTrim       a 1ª liberação de memória (wa:trim → webFrame.clearCache) chega e vai ao calls.log sem nome; a de
+ *                      depois de acordar também
+ *   trueHideWake       chave desligada, som e janela aberta acordam na hora e não deixam esconder; voltam a esconder depois
+ *   trueHideInCall     ligação atendida que continua na página (interface do WhatsApp, sem janela própria) e sem som:
+ *                      fora da tela, a conta continua acordada depois do prazo + 2 s (motivo ligacao); terminada, volta a
+ *                      esconder. A do Telegram (popup do K aberto e, numa 2ª fase, fechado no X com a ligação seguindo:
+ *                      só body.is-calling) é a trueHideInCallTg, no smokeTelegram
+ */
+async function smokeTrueHide({ first, secondId, delay, shellJs, closeModal, fakeCall, popupClick }) {
+  const result = { checks: {} };
+  const N = manager.hideTiming.hideAfter;
+  result.hideAfterMs = N;
+  const waitFor = async (test, ms) => {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+      if (test()) return true;
+      await delay(200);
+    }
+    return !!test();
+  };
+  const hinfo = (id) => manager.hideInfo(id) || {};
+  const entry = manager.entries.get(secondId);
+  const swc = entry.view.webContents;
+  const sJs = (code) => swc.executeJavaScript(code, true).catch((e) => `erro: ${e.message}`);
+  const tag = manager.tagOf(secondId);
+  const logFile = path.join(app.getPath('userData'), 'calls.log');
+  const logFrom = fs.existsSync(logFile) ? fs.statSync(logFile).size : 0;
+  const logSince = () => {
+    try {
+      return fs.readFileSync(logFile, 'utf8').slice(logFrom);
+    } catch {
+      return '';
+    }
+  };
+  const hideAgain = () => waitFor(() => hinfo(secondId).trueHidden, N + 15000);
+  manager.select(first);
+  // 1. Esconde depois do prazo; a da tela nunca, nem com um diálogo da barra aberto
+  const t0 = Date.now();
+  result.hidden = await hideAgain();
+  result.hiddenAfterMs = Date.now() - t0;
+  result.second = hinfo(secondId);
+  result.first = hinfo(first);
+  await shellJs(`document.getElementById('settings').click()`);
+  await delay(N + 2500);
+  result.withModal = { modalOpen: manager.modalOpen, first: hinfo(first), second: hinfo(secondId) };
+  await closeModal();
+  await delay(300);
+  result.checks.trueHideThrottled = result.hidden && result.second.throttled === true && result.first.throttled === false && !result.first.trueHidden && result.withModal.modalOpen && result.withModal.first.throttled === false && result.withModal.second.throttled === true;
+
+  // 2. Timers da escondida por 90 s: o poll de 1 s (preload) e um setTimeout encadeado de 200 ms (página)
+  const since = Date.now();
+  await sJs(`(() => { const s = window.__paletteTimerTest = { max: 0, n: 0, last: performance.now(), stop: false }; const tick = () => { const now = performance.now(); const gap = now - s.last; s.last = now; s.n++; if (gap > s.max) s.max = gap; if (!s.stop) setTimeout(tick, 200); }; setTimeout(tick, 200); return true; })()`);
+  let stayedHidden = true;
+  for (let t = 0; t < 90000; t += 1000) {
+    await delay(1000);
+    if (!hinfo(secondId).throttled) stayedHidden = false;
+  }
+  const page = await sJs(`(() => { const s = window.__paletteTimerTest; s.stop = true; return { max: Math.round(s.max), n: s.n }; })()`);
+  const poll = await manager.requestMemory(secondId, { since, line: false });
+  result.timers = { stayedHidden, pollMaxMs: poll && poll.pollRecentMax, pollTicks: poll && poll.pollRecentN, pageMaxMs: page && page.max, pageTicks: page && page.n };
+  result.checks.trueHideTimers = stayedHidden && !!poll && poll.pollRecentN >= 80 && poll.pollRecentMax > 0 && poll.pollRecentMax <= 2000;
+  result.checks.trueHideTimerAlign = stayedHidden && !!page && page.n >= 300 && page.max < 700;
+
+  // 3. Ligação na escondida: o preload vê em até 2 s, a conta acorda enquanto toca e o Atender da janelinha funciona
+  result.call = { hiddenBefore: hinfo(secondId).trueHidden };
+  const acceptedBefore = Number(await sJs('window.__fakeAccepted || 0')) || 0;
+  let incomingAt = 0;
+  const onIncoming = (event) => {
+    if (!incomingAt && manager.viewIdOf(event.sender) === secondId) incomingAt = Date.now();
+  };
+  ipcMain.on('wa:incoming-call', onIncoming);
+  const callAt = Date.now();
+  if (fakeCall) await fakeCall();
+  await waitFor(() => incomingAt, 6000);
+  ipcMain.removeListener('wa:incoming-call', onIncoming);
+  result.call.latencyMs = incomingAt ? incomingAt - callAt : null;
+  await delay(300);
+  result.call.ringing = !!entry.ringing;
+  result.call.throttledWhileRinging = hinfo(secondId).throttled;
+  result.call.popupVisible = callPopup.isVisible();
+  if (popupClick && callPopup.isVisible()) await popupClick('#accept').catch(() => {});
+  await delay(1500);
+  result.call.accepted = (Number(await sJs('window.__fakeAccepted || 0')) || 0) === acceptedBefore + 1;
+  result.call.switched = manager.activeId === secondId;
+  result.checks.trueHideCall = result.call.hiddenBefore === true && result.call.latencyMs != null && result.call.latencyMs <= 2000 && result.call.ringing && result.call.throttledWhileRinging === false && result.call.accepted;
+  await delay(3000); // o mini player falso some 2,5 s depois do clique
+  manager.select(first);
+
+  // 4. Notificação de um timer da página escondida (WhatsApp recebendo mensagem): chega no tempo, como segundo plano
+  result.notify = { hiddenBefore: await hideAgain() };
+  let notified = null;
+  const onNotified = (event, data) => {
+    if (!notified && manager.idOf(event.sender) === secondId) notified = { at: Date.now(), data: String(data || '').slice(0, 80), hidden: hinfo(secondId).trueHidden };
+  };
+  ipcMain.on('wa:notified', onNotified);
+  // macOS: o Electron de desenvolvimento não pode mostrar notificação (o pedido de permissão ficaria pendente para o
+  // bundle): "actions" faz o construtor nativo lançar depois do aviso do Palette e antes de qualquer coisa ir ao sistema
+  const viaSystem = process.platform !== 'darwin';
+  const options = viaSystem ? `{ body: 'teste do smoke', silent: true }` : `{ body: 'teste do smoke', actions: [{ action: 'a', title: 'a' }] }`;
+  const scheduledAt = Date.now();
+  await sJs(`(() => { setTimeout(() => { try { window.__paletteSmokeNote = new Notification('Palette smoke', ${options}); window.__paletteSmokeNoteErr = null; } catch (e) { window.__paletteSmokeNoteErr = e.name; } }, 3000); return true; })()`);
+  await waitFor(() => notified, 9000);
+  ipcMain.removeListener('wa:notified', onNotified);
+  result.notify.viaSystem = viaSystem;
+  result.notify.delayMs = notified ? notified.at - scheduledAt : null;
+  result.notify.background = notified ? /"background":true/.test(notified.data) : null;
+  result.notify.hiddenWhenFired = notified ? notified.hidden : null;
+  result.notify.pageError = await sJs('window.__paletteSmokeNoteErr');
+  result.checks.trueHideNotify = result.notify.hiddenBefore && !!notified && result.notify.delayMs <= 5000 && result.notify.background === true && result.notify.hiddenWhenFired === true && (viaSystem || result.notify.pageError === 'TypeError');
+
+  // 5. Volta à tela: acorda antes de aparecer, a view já está visível logo depois do select e a página volta a desenhar —
+  // dois requestAnimationFrame em até 150 ms medidos dentro dela (frame), com a ida e a volta do executeJavaScript num
+  // teto largo de 400 ms (frameMs, do select). Controle antes do select: com a conta escondida, a mesma medida não chega
+  // na mesma janela (prova que ela distingue os dois casos). A captura não prova nada (sai boa de uma view escondida e
+  // parada): fica como informação. A regra é a trueHideBackOk
+  const RAF2 = `new Promise((resolve) => { const t0 = performance.now(); requestAnimationFrame(() => requestAnimationFrame(() => resolve(Math.round(performance.now() - t0)))); })`;
+  result.back = { hiddenBefore: hinfo(secondId).trueHidden, budgetMs: BACK_FRAME_MS, waitMs: BACK_WAIT_MS };
+  const controlAt = Date.now();
+  const control = await withTimeout(swc.executeJavaScript(RAF2, true).catch((e) => ({ erro: e.message })), BACK_WAIT_MS);
+  result.back.control = control === 'TIMEOUT' ? 'TIMEOUT' : { frame: control, ms: Date.now() - controlAt };
+  result.back.hiddenAfterControl = hinfo(secondId).trueHidden;
+  const backAt = Date.now();
+  manager.select(secondId);
+  // antes de qualquer espera: o setVisible(true) da conta que volta já aconteceu (atrasado ou esquecido = o cinza da moldura)
+  result.back.visibleAfterSelect = entry.view.getVisible();
+  result.back.throttledAfterSelect = hinfo(secondId).throttled;
+  const frame = await withTimeout(swc.executeJavaScript(RAF2, true).catch((e) => ({ erro: e.message })), Math.max(1, BACK_WAIT_MS - (Date.now() - backAt)));
+  result.back.frameMs = typeof frame === 'number' ? Date.now() - backAt : null;
+  result.back.frame = frame;
+  const shot = await withTimeout(swc.capturePage().then((image) => ({ blank: looksBlank(image), empty: image.isEmpty() }), (e) => ({ erro: e.message })), 2500);
+  result.back.captureMs = Date.now() - backAt;
+  result.back.capture = shot;
+  result.checks.trueHideBack = trueHideBackOk(result.back);
+  manager.select(first);
+
+  // 6. Liberação de memória: a 1ª depois do prazo (a notificação acima segura a janela de silêncio) e a de acordar
+  result.trim = { hiddenBefore: await hideAgain() };
+  const trimsBefore = hinfo(secondId).trims;
+  result.trim.first = await waitFor(() => hinfo(secondId).trims > trimsBefore, N + manager.hideTiming.quiet + 20000);
+  manager.trimAfterWake();
+  result.trim.wake = await waitFor(() => hinfo(secondId).trims > trimsBefore + 1, 6000);
+  await delay(400);
+  const trimLines = logSince().split('\n').filter((l) => l.includes(`memória: liberada ${tag} `));
+  result.trim.lines = trimLines.length;
+  result.trim.wakeLine = trimLines.some((l) => / motivo=acordou /.test(l));
+  result.trim.sample = (trimLines[0] || '').replace(/^\S+ /, '');
+  result.checks.trueHideTrim = result.trim.hiddenBefore && result.trim.first && result.trim.wake && trimLines.length >= 2 && result.trim.wakeLine && trimLines.every((l) => MEMORY_LINE_RE.test(l.replace(/^\S+ /, '')));
+
+  // 7. O que acorda a conta na hora e não a deixa esconder: a chave desligada, som tocando, janela aberta
+  const wake = {};
+  const holds = async (mutate, restore) => {
+    const hidden = await hideAgain();
+    mutate();
+    const now = hinfo(secondId).throttled === false;
+    await delay(N + 2000);
+    const kept = hinfo(secondId).throttled === false && !hinfo(secondId).trueHidden;
+    const reason = hinfo(secondId).keepAwake;
+    await restore();
+    const again = await hideAgain();
+    return { hidden, now, kept, reason, again, ok: hidden && now && kept && again };
+  };
+  const settings = () => store.get('settings');
+  wake.off = await holds(
+    () => {
+      store.set('settings', { ...settings(), hiddenThrottle: false });
+      manager.refreshHiding();
+    },
+    async () => {
+      store.set('settings', { ...settings(), hiddenThrottle: true });
+      manager.refreshHiding();
+    },
+  );
+  wake.audible = await holds(
+    () => swc.emit('audio-state-changed', { audible: true }),
+    async () => swc.emit('audio-state-changed', { audible: false }),
+  );
+  let child = null;
+  wake.popup = await holds(
+    () => {
+      sJs(`!!window.open('about:blank', '_blank', 'width=320,height=240')`);
+    },
+    async () => {
+      child = BrowserWindow.getAllWindows().find((w) => w !== win && w.webContents !== callPopup.webContents() && manager.idOf(w.webContents) === secondId);
+      if (child) child.close();
+      await delay(300);
+    },
+  );
+  // o window.open é assíncrono: o "acordou na hora" da janela se mede pelo motivo, não no mesmo tique
+  wake.popup.now = wake.popup.reason === 'janela';
+  wake.popup.closed = !!child;
+  wake.popup.ok = wake.popup.hidden && wake.popup.now && wake.popup.kept && wake.popup.again && wake.popup.closed;
+  result.wake = wake;
+  result.checks.trueHideWake = wake.off.ok && wake.off.reason === 'desligado' && wake.audible.ok && wake.audible.reason === 'som' && wake.popup.ok;
+
+  // 8. Ligação atendida que continua na página, sem janela própria (o mini player do WhatsApp) e sem som (a outra ponta
+  // calada: o Chromium desliga o "audible" ~2 s depois): fora da tela, a conta fica acordada; terminada, volta a esconder
+  const inCall = { hiddenBefore: await hideAgain(), atRest: hinfo(secondId).inCall === false };
+  // os data-testid "voip-" que a página de verdade tem fora de ligação (só os nomes: informação para conferir a regra)
+  inCall.pageVoip = await sJs(`[...document.querySelectorAll('[data-testid^="voip-"]')].slice(0, 12).map((e) => { const r = e.getBoundingClientRect(); return e.getAttribute('data-testid') + (r.width > 0 && r.height > 0 ? '' : ' (sem tamanho)'); })`);
+  // Mini player como o falso de cima; Aceitar troca para a ligação em curso (cabeçalho com o estado e Desligar), que fica
+  await sJs(`(() => { const d = document.createElement('div'); d.id = 'palette-fake-ongoing'; d.innerHTML = '<div data-testid="voip-call-header"><span data-testid="voip-call-header-name">Fulano</span><span data-testid="voip-call-participant-info-call-state-text">Ligação de voz recebida</span></div><button data-testid="voip-accept-call-button" aria-label="Aceitar">Aceitar</button><button data-testid="voip-reject-call-button" aria-label="Recusar">Recusar</button>'; d.querySelector('[data-testid="voip-accept-call-button"]').addEventListener('click', () => { window.__fakeOngoingAccepted = (window.__fakeOngoingAccepted || 0) + 1; setTimeout(() => { d.querySelectorAll('button').forEach((b) => b.remove()); d.querySelector('[data-testid="voip-call-participant-info-call-state-text"]').textContent = '0:05'; const end = document.createElement('button'); end.setAttribute('data-testid', 'voip-end-call-button'); end.setAttribute('aria-label', 'Desligar'); end.textContent = 'Desligar'; d.appendChild(end); }, 150); }); document.body.appendChild(d); return true; })()`);
+  inCall.ringing = await waitFor(() => !!entry.ringing, 6000);
+  inCall.popupVisible = callPopup.isVisible();
+  if (popupClick && callPopup.isVisible()) await popupClick('#accept').catch(() => {});
+  await waitFor(() => !entry.ringing && manager.activeId === secondId, 5000);
+  await delay(500);
+  inCall.accepted = Number(await sJs('window.__fakeOngoingAccepted || 0')) === 1;
+  inCall.switched = manager.activeId === secondId;
+  inCall.uiAfterAccept = await sJs(`!!document.querySelector('#palette-fake-ongoing [data-testid="voip-end-call-button"]') && !document.querySelector('#palette-fake-ongoing [data-testid="voip-accept-call-button"]')`);
+  // a pessoa vai para outra conta durante a ligação; ninguém fala
+  manager.select(first);
+  inCall.audible = !!entry.audible;
+  const awayAt = Date.now();
+  await delay(N + 2000);
+  inCall.during = { ...hinfo(secondId), awayMs: Date.now() - awayAt };
+  // a ligação termina: a interface some e a conta volta a esconder
+  await sJs(`(document.getElementById('palette-fake-ongoing') || { remove() {} }).remove(); true`);
+  inCall.again = await hideAgain();
+  inCall.after = hinfo(secondId);
+  const callLines = logSince().split('\n').filter((l) => l.includes(`ligação em curso ${tag} `));
+  inCall.logged = callLines.some((l) => / sim$/.test(l)) && callLines.some((l) => / não$/.test(l));
+  inCall.ok = inCall.hiddenBefore && inCall.atRest && inCall.ringing && inCall.accepted && inCall.switched && inCall.uiAfterAccept && !inCall.audible && inCall.during.trueHidden === false && inCall.during.throttled === false && inCall.during.keepAwake === 'ligacao' && inCall.during.inCall === true && inCall.again && inCall.after.inCall === false && inCall.logged;
+  result.inCall = inCall;
+  result.checks.trueHideInCall = inCall.ok;
+  return result;
+}
+
 async function smokeStuck({ result, first, delay }) {
   const logFile = path.join(app.getPath('userData'), 'calls.log');
   const logFrom = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').length : 0;
@@ -1907,6 +2324,54 @@ async function smokeTelegram({ result, first, shellJs, delay, shot }) {
     if (entry.ringing) rangAgain = true;
   }
   Object.assign(result.call, { accepted: (await tgJs('window.__tgAccepted')) === 1, switched: manager.activeId === tg.id, rangAgain, popupHidden: !callPopup.isVisible() });
+  // Ligação em curso (1.7, achados main-1 e delta-app-1): atendida, o popup do K continua na página (sem os botões de
+  // tocar) e o Telegram nunca abre janela; com a conta fora da tela e sem som (a outra ponta calada), ela continua
+  // acordada depois do prazo + 2 s (motivo ligacao), também com o popup fechado no X e a ligação seguindo (só
+  // body.is-calling), e volta a esconder quando a ligação termina
+  {
+    const N = manager.hideTiming.hideAfter;
+    const hinfo = () => manager.hideInfo(tg.id) || {};
+    const waitFor = async (test, ms) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (test()) return true;
+        await delay(200);
+      }
+      return !!test();
+    };
+    const inCall = {};
+    // o popup da ligação de cima já saiu e a trava do Atender (4,5 s sem o botão) soltou: senão a ligação nova não toca
+    await delay(2500);
+    await waitFor(() => !hinfo().inCall, 6000);
+    manager.select(first);
+    await delay(300);
+    inCall.atRest = hinfo().inCall === false;
+    await tgJs(`(() => { const p = document.createElement('div'); p.id = 'palette-fake-tgongoing'; p.className = 'popup popup-call no-overlay active'; p.innerHTML = '<div class="popup-container z-depth-1 call night two-button-rows" role="dialog"><div class="call-title" data-popup-title>Beltrano</div><div class="call-description" role="status">is calling you...</div><div class="call-button-container"><button class="call-button call-button-red">Decline</button></div><div class="call-button-container"><button class="call-button call-button-green">Accept</button></div></div>'; const box = p.firstChild; p.querySelector('.call-button-green').addEventListener('click', (e) => { window.__tgOngoingAccepted = (window.__tgOngoingAccepted || 0) + 1; const b = e.currentTarget; setTimeout(() => { box.classList.remove('two-button-rows'); b.disabled = true; p.querySelector('.call-description').textContent = '00:05'; }, 150); }); document.body.appendChild(p); return true; })()`);
+    inCall.ringing = await waitFor(() => !!entry.ringing, 6000);
+    const pwc = callPopup.webContents();
+    if (pwc && callPopup.isVisible()) await pwc.executeJavaScript(`document.getElementById('accept').click(); true`).catch(() => {});
+    await waitFor(() => !entry.ringing && manager.activeId === tg.id, 5000);
+    await delay(500);
+    inCall.accepted = (await tgJs('window.__tgOngoingAccepted || 0')) === 1;
+    inCall.popupStays = (await tgJs(`!!document.querySelector('#palette-fake-tgongoing.popup-call') && !document.querySelector('#palette-fake-tgongoing .two-button-rows')`)) === true;
+    manager.select(first);
+    inCall.audible = !!entry.audible;
+    await delay(N + 2000);
+    inCall.during = hinfo();
+    // 2ª fase (achado delta-app-1): a pessoa fecha o popup no X e a ligação segue — no Web K o fechar não desliga, e a
+    // faixa do topo deixa body.is-calling até a ligação terminar. A conta continua acordada depois do prazo + 2 s e
+    // volta a esconder quando a classe sai (a ligação terminou). Popup e classe trocam no mesmo passo, como no K
+    inCall.closedPopup = { swapped: (await tgJs(`(() => { (document.getElementById('palette-fake-tgongoing') || { remove() {} }).remove(); document.body.classList.add('is-calling'); return !document.querySelector('.popup-call') && document.body.classList.contains('is-calling'); })()`)) === true };
+    await delay(N + 2000);
+    Object.assign(inCall.closedPopup, hinfo());
+    await tgJs(`document.body.classList.remove('is-calling'); true`);
+    inCall.again = await waitFor(() => hinfo().trueHidden, N + 15000);
+    inCall.after = hinfo();
+    const closed = inCall.closedPopup;
+    inCall.closedPopup.ok = closed.swapped && closed.trueHidden === false && closed.throttled === false && closed.keepAwake === 'ligacao' && closed.inCall === true;
+    inCall.ok = inCall.atRest && inCall.ringing && inCall.accepted && inCall.popupStays && !inCall.audible && inCall.during.trueHidden === false && inCall.during.throttled === false && inCall.during.keepAwake === 'ligacao' && inCall.during.inCall === true && inCall.closedPopup.ok && inCall.again && inCall.after.inCall === false;
+    result.inCall = inCall;
+  }
   // Remover apaga a conta e a sessão do Telegram
   await manager.remove(tg.id);
   await delay(300);
@@ -2046,12 +2511,19 @@ function onIncomingCall(id, text, sender) {
 
 let systemSuspended = false;
 let hiddenAt = 0;
+let wakeTrimTimer = null;
 function onPowerEvent(name) {
   logCall(`sistema: ${{ suspend: 'dormiu', resume: 'acordou', 'lock-screen': 'tela bloqueada', 'unlock-screen': 'tela desbloqueada' }[name] || name}`);
   if (name === 'suspend') systemSuspended = true;
   if (name === 'resume') systemSuspended = false;
   // Acordou ou desbloqueou: as conexões IMAP de antes do sono costumam estar mortas sem o servidor ter avisado
   if ((name === 'resume' || name === 'unlock-screen') && mail) mail.reconnectAll(name === 'resume' ? 'acordou' : 'tela desbloqueada');
+  if (name === 'resume' || name === 'unlock-screen') scheduleWakeMemoryLog(name === 'resume' ? 'acordou' : 'desbloqueou');
+  // Acordou: 60 s depois, as contas escondidas de verdade liberam a memória (a noite costuma juntar muito na página)
+  if (name === 'resume' && manager) {
+    clearTimeout(wakeTrimTimer);
+    wakeTrimTimer = setTimeout(() => manager && manager.trimAfterWake(), manager.hideTiming.wake);
+  }
   if (name === 'unlock-screen') {
     // A tela volta: a conta na tela ganha uma superfície nova (caso tenha ficado sem repintar durante o sono)
     setTimeout(() => manager && manager.nudgeView(), 1500);
@@ -2105,6 +2577,90 @@ async function healthReport(reason) {
       logCall(`saúde (${reason}) conta="${account.name}" ativa=${active} inicialização=${entry.bootState || '?'} estado=${entry.loggedIn === true ? 'logada' : entry.loggedIn === false ? 'precisa entrar' : 'carregando'} carregada=${!!entry.loaded} carregandoAgora=${wc.isLoading()} desdeCarga=${since}s viewVisível=${entry.view.getVisible()} bounds=${b.width}x${b.height}/${cw}x${ch} modal=${manager.modalOpen} emBranco=${blank}`);
     }),
   );
+}
+
+// ---------- memória (1.7): uma linha "memória:" no calls.log ----------
+// Só números, a posição da conta na barra (wa#1, tg#3…) e códigos — nunca nome de conta (src/main/memory.js monta e o
+// smoke confere). A 1ª 5 min depois de abrir (o WhatsApp já carregou), depois a cada 30 min, e uma 60 s depois de
+// acordar ou desbloquear (a de acordar e a de desbloquear juntas viram uma). PALETTE_MEM_LOG_MS (só no smoke) encurta.
+const MEM_TEST_MS = SMOKE_DIR ? Number(process.env.PALETTE_MEM_LOG_MS) || 0 : 0;
+const MEM_FIRST_MS = MEM_TEST_MS || 5 * 60 * 1000;
+const MEM_EVERY_MS = MEM_TEST_MS || 30 * 60 * 1000;
+const MEM_WAKE_MS = MEM_TEST_MS || 60 * 1000;
+const startedAt = Date.now();
+let memLastLineAt = 0;
+let memBusy = null;
+let memWakeTimer = null;
+
+function startMemoryLog() {
+  setTimeout(() => {
+    logMemory('inicio');
+    setInterval(() => logMemory('intervalo'), MEM_EVERY_MS);
+  }, MEM_FIRST_MS);
+}
+
+function scheduleWakeMemoryLog(reason) {
+  clearTimeout(memWakeTimer);
+  memWakeTimer = setTimeout(() => logMemory(reason), MEM_WAKE_MS);
+}
+
+/** Mede e grava a linha; devolve também os detalhes (o smoke guarda os processos sem conta no smoke.json). */
+function logMemory(reason) {
+  if (!manager || !win || win.isDestroyed() || systemSuspended) return Promise.resolve(null);
+  if (memBusy) return memBusy;
+  memBusy = measureMemory(reason)
+    .then((result) => {
+      logCall(result.line);
+      return result;
+    })
+    .catch((e) => {
+      logCall(`memória: erro motivo=${String(reason).replace(/[^a-z0-9-]/g, '')} ${String(e && e.code ? e.code : 'interno').replace(/[^a-z0-9_-]/gi, '').slice(0, 20).toLowerCase()}`);
+      return null;
+    })
+    .finally(() => {
+      memBusy = null;
+    });
+  return memBusy;
+}
+
+async function measureMemory(reason) {
+  const since = memLastLineAt;
+  memLastLineAt = Date.now();
+  const [mainInfo, motor, accounts] = await Promise.all([
+    process.getProcessMemoryInfo().catch(() => null),
+    mail ? mail.memory().catch(() => null) : null,
+    manager.memorySnapshot({ since }),
+  ]);
+  const metrics = app.getAppMetrics();
+  // Quadros de todas as páginas (ids internos do Chromium): o que sobra nos workers é processo só de worker
+  const knownRph = new Set();
+  const windowPids = manager.popupProcesses();
+  const accountPids = new Set(accounts.map((a) => a.pid).filter(Boolean));
+  const popupPids = new Set(windowPids.map((w) => w.pid));
+  const shellPid = win.webContents.getOSProcessId();
+  for (const wc of allWebContents.getAllWebContents()) {
+    if (wc.isDestroyed()) continue;
+    try {
+      for (const frame of wc.mainFrame.framesInSubtree) knownRph.add(frame.processId);
+    } catch {}
+    const pid = wc.getOSProcessId();
+    if (pid && pid !== shellPid && !accountPids.has(pid) && !popupPids.has(pid)) windowPids.push({ pid, owner: null }); // janelinha de chamada, outras do app
+  }
+  const workers = manager.serviceWorkerProcesses(knownRph);
+  const line = formatMemoryLine({
+    reason,
+    uptimeMin: (Date.now() - startedAt) / 60000,
+    mainKB: mainInfo ? mainInfo.private : null,
+    motor,
+    metrics,
+    shellPid,
+    windowPids,
+    accounts,
+    workers,
+    a11y: app.isAccessibilitySupportEnabled(),
+    platform: process.platform,
+  });
+  return { line, metrics, accounts, workers, windowPids, shellPid, motor };
 }
 
 // Diagnóstico de chamadas e notificações: userData/calls.log (só eventos e nomes de conta; sem conteúdo de mensagem)
@@ -2347,6 +2903,7 @@ function main() {
 
     registerIpc();
     createWindow();
+    startMemoryLog();
 
     if (!isMac) {
       try {
@@ -2463,6 +3020,13 @@ function main() {
           setTimeout(resolve, 25000);
         });
         await wait(2500);
+        // 1.7: a notificação sai de uma conta escondida de verdade (fora da tela há 60 s, ou PALETTE_HIDE_AFTER_MS)
+        if (store.get('settings').hiddenThrottle !== false) {
+          const until = Date.now() + manager.hideTiming.hideAfter + 15000;
+          while (Date.now() < until && !(manager.hideInfo(second.id) || {}).trueHidden) await wait(250);
+        }
+        const hidden = manager.hideInfo(second.id) || {};
+        log('conta da notificação escondida de verdade:', hidden.trueHidden ? 'sim' : 'não', '| throttling:', hidden.throttled ? 'ligado' : 'desligado');
         let clicked = null;
         ipcMain.on('wa:notification-click', (event) => {
           clicked = manager.idOf(event.sender);

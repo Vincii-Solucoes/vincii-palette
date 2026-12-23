@@ -62,9 +62,13 @@ const LOGOUT_TIMEOUT = 1800;
 // Mensagem acima disso abre "truncada": cabeçalhos + texto (até 2 MB por parte) e anexos pela BODYSTRUCTURE
 const MAX_SOURCE = 30 * 1024 * 1024;
 const TRUNCATED_TEXT_MAX = 2 * 1024 * 1024;
-// Cache de anexos das mensagens abertas (para salvar e encaminhar sem baixar de novo)
+// Cache de anexos das mensagens abertas (para salvar e encaminhar sem baixar de novo): até 3 mensagens e 30 MB, e cada
+// uma sai depois de 5 min sem uso (1.7; antes eram 80 MB sem prazo: 38 MB ficavam parados até o próximo anexo). Os
+// 5 min deixam salvar sem rede o anexo de uma mensagem que acabou de ser lida.
 const CACHE_MAX_MESSAGES = 3;
-const CACHE_MAX_BYTES = 80 * 1024 * 1024;
+const CACHE_MAX_BYTES = 30 * 1024 * 1024;
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const CACHE_SWEEP_MS = 60 * 1000;
 const NEW_FETCH_MAX = 50;
 // Sugestões de endereços (1.6.0): os destinatários das últimas mensagens de Enviados, uma vez por conta
 const CONTACTS_SEED_MESSAGES = 300;
@@ -120,6 +124,17 @@ const SNIPPET_BYTES_HTML = 8192;
 const SNIPPET_MIN_LEFT = 10000;
 // Fila da conta: a conversa (thread) cede a vez a operações da tela que chegaram depois dela, até tantas vezes
 const LOW_DEFER_MAX = 4;
+// Esvaziar Lixeira e Spam (1.7): cada chamada é uma fatia de até EMPTY_SLICE_MS (a tela repete) — abrir uma mensagem no
+// meio espera no máximo o fim da fatia em curso. Blocos da lista de UIDs que miram 1–4 s: começam em EMPTY_CHUNK,
+// dobram abaixo de EMPTY_FAST_MS e caem pela metade acima de EMPTY_SLOW_MS, entre EMPTY_CHUNK_MIN e EMPTY_CHUNK_MAX.
+// Nenhum bloco começa com menos de EMPTY_MARGIN_MS até o prazo (o bloco e a conferência cabem)
+const EMPTY_SLICE_MS = 8000;
+const EMPTY_CHUNK = 2000;
+const EMPTY_CHUNK_MIN = 250;
+const EMPTY_CHUNK_MAX = 20000;
+const EMPTY_FAST_MS = 1000;
+const EMPTY_SLOW_MS = 4000;
+const EMPTY_MARGIN_MS = 10000;
 // O ID do IMAP leva só o nome do app (sem versão, sistema ou endereço de suporte)
 const CLIENT_INFO = { name: 'Palette', vendor: 'Vincii', version: false, 'support-url': false };
 
@@ -188,6 +203,24 @@ function hasCapability(client, cap) {
     }
   }
   return !!(client && client.capabilities && client.capabilities.has(cap));
+}
+
+/**
+ * Mapa de UIDs de um MOVE/COPY (1.7): os pares do COPYUID cuja origem foi pedida e cujo destino é uma UID válida (um
+ * servidor estranho não põe outras mensagens no "Desfazer"), em ordem; destino repetido fica só no 1º. Sem COPYUID: []
+ * com UIDPLUS (nada saiu) e null sem ele.
+ */
+function moveMap(r, uids, uidplus) {
+  if (!r || !(r.uidMap instanceof Map)) return uidplus ? [] : null;
+  const asked = new Set(uids);
+  const seen = new Set();
+  const out = [];
+  for (const [from, to] of r.uidMap) {
+    if (!asked.has(from) || !Number.isInteger(to) || to < 1 || to > 0xffffffff || seen.has(to)) continue;
+    seen.add(to);
+    out.push([from, to]);
+  }
+  return out.sort((a, b) => a[0] - b[0]);
 }
 
 /**
@@ -294,6 +327,29 @@ function fileError(err) {
   return null;
 }
 
+/** Tamanho do próximo bloco do esvaziar, pelo tempo (ms) que o bloco de `n` UIDs levou (pura; testada no edge-test). */
+function nextEmptyChunk(n, ms) {
+  const size = Number.isInteger(n) && n > 0 ? n : EMPTY_CHUNK;
+  if (ms < EMPTY_FAST_MS) return Math.min(EMPTY_CHUNK_MAX, Math.max(EMPTY_CHUNK_MIN, size * 2));
+  if (ms > EMPTY_SLOW_MS) return Math.max(EMPTY_CHUNK_MIN, Math.min(EMPTY_CHUNK_MAX, Math.floor(size / 2)));
+  return Math.min(EMPTY_CHUNK_MAX, Math.max(EMPTY_CHUNK_MIN, size));
+}
+
+/**
+ * Chave opaca da caixa (1.7): os 16 primeiros hex do sha256 de "host em minúsculas|porta|usuário IMAP (ou o e-mail)".
+ * Vai com a lista, a busca, a mensagem aberta, o plano do esvaziar e o resultado do mover; volta com o que age em UIDs
+ * já mostradas (a fatia do esvaziar, o "Desfazer", o apagar de vez): outra caixa = recusa antes do SELECT (a UIDVALIDITY
+ * só é única dentro de uma caixa). Só depende da configuração: vale com o motor recriado; senha e certificado não mudam
+ * a caixa. O main (service.js) tem a mesma conta, copiada (processos diferentes). Pura; testada no edge-test.
+ */
+function boxKey(config) {
+  const imap = (config && config.imap) || {};
+  const host = String(imap.host || '').trim().toLowerCase();
+  const user = String(imap.user == null ? '' : imap.user).trim();
+  const who = user || String((config && config.email) || '').trim();
+  return crypto.createHash('sha256').update(`${host}|${Number(imap.port)}|${who}`).digest('hex').slice(0, 16);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 
 function createEngine({ send, env = {} } = {}) {
@@ -301,7 +357,22 @@ function createEngine({ send, env = {} } = {}) {
   const accounts = new Map();
   const sinks = new WeakMap(); // cliente imapflow → { lastError } (último erro de comando que o imapflow só registrou)
   const yieldedClients = new WeakSet(); // conexões da cópia em Enviados fechadas para ceder a vaga à tela
-  const cache = new Map(); // chave → { account, folder, uid, uidValidity, attachments, bytes } (ordem = LRU)
+  const cache = new Map(); // chave → { account, folder, uid, uidValidity, attachments, bytes, usedAt } (ordem = LRU)
+  // PALETTE_MAIL_CACHE_TTL_MS (testes) só encurta o prazo do cache de anexos
+  const cacheTtl = (() => {
+    const v = Number(env && env.PALETTE_MAIL_CACHE_TTL_MS);
+    return Number.isSafeInteger(v) && v > 0 && v < CACHE_TTL_MS ? v : CACHE_TTL_MS;
+  })();
+  // PALETTE_MAIL_EMPTY_CHUNK / PALETTE_MAIL_EMPTY_SLICE_MS (testes): bloco fixo do esvaziar e fatia mais curta
+  const emptyChunkFixed = (() => {
+    const v = Number(env && env.PALETTE_MAIL_EMPTY_CHUNK);
+    return Number.isSafeInteger(v) && v > 0 && v <= EMPTY_CHUNK_MAX ? v : null;
+  })();
+  const emptySliceMs = (() => {
+    const v = Number(env && env.PALETTE_MAIL_EMPTY_SLICE_MS);
+    return Number.isSafeInteger(v) && v > 0 && v < EMPTY_SLICE_MS ? v : EMPTY_SLICE_MS;
+  })();
+  let cacheSweep = null;
   // Contexto assíncrono de cada conexão (vigia, trabalho, SMTP, teste): tudo que nasce dela (socket, timers, eventos)
   // herda { acc } ou { test }, e o uncaughtException do worker descobre de quem é o erro (contain)
   const als = new AsyncLocalStorage();
@@ -1246,6 +1317,49 @@ function createEngine({ send, env = {} } = {}) {
 
   // ---------- gerenciar pastas (1.6.0) ----------
 
+  // ---------- esvaziar Lixeira e Spam (1.7) ----------
+
+  /** A pasta é a Lixeira ou o Spam da conta (special trash|junk que abre) → { kind, folders }; senão recusa, sem SELECT. */
+  async function emptyEntry(acc, client, folder, fresh) {
+    const kindOf = (e) => (e && (e.special === 'trash' || e.special === 'junk') && !e.noselect && !e.unreachable ? e.special : null);
+    let folders = await getFolders(acc, client, { fresh });
+    let entry = folders.find((f) => f.path === folder);
+    if (!fresh && !kindOf(entry)) {
+      folders = await getFolders(acc, client, { fresh: true });
+      entry = folders.find((f) => f.path === folder);
+    }
+    if (!entry) throw mailError('not-found', 'A pasta não existe mais no servidor.');
+    const kind = kindOf(entry);
+    if (!kind) throw mailError('invalid', 'Só a Lixeira e o Spam podem ser esvaziados.');
+    return { kind, folders };
+  }
+
+  /** A pasta selecionada guarda \Deleted (a regra do canUseFlag do imapflow: sem isso ele descarta o flag calado). */
+  const canStoreDeleted = (mb) => !mb || !mb.permanentFlags || mb.permanentFlags.has('\\*') || mb.permanentFlags.has('\\Deleted');
+
+  /** Maior UID da pasta selecionada: FETCH * só de UID; se o servidor recusar a última (danificada), SEARCH MAX. */
+  async function lastUidOf(client) {
+    try {
+      const uid = await highestUid(client);
+      if (uid) return uid;
+    } catch (err) {
+      if (transientFailure(client, err)) throw err;
+    }
+    resetSink(client);
+    const r = await client.search({ all: true }, { uid: true, returnOptions: ['MAX'] });
+    if (Array.isArray(r)) return r.reduce((a, b) => (Number.isInteger(b) && b > a ? b : a), 0);
+    if (r && typeof r === 'object' && Number.isInteger(Number(r.max))) return Number(r.max);
+    throw commandFailure(client, 'O servidor recusou a busca.');
+  }
+
+  /** UIDs ≤ maxUid da pasta selecionada, ordenadas e sem repetição (UID SEARCH UID 1:maxUid). */
+  async function scopeUids(client, maxUid) {
+    resetSink(client);
+    const found = await client.search({ uid: `1:${maxUid}` }, { uid: true });
+    if (!Array.isArray(found)) throw commandFailure(client, 'O servidor não conseguiu procurar as mensagens da pasta.');
+    return [...new Set(found)].filter((u) => Number.isInteger(u) && u > 0 && u <= maxUid).sort((a, b) => a - b);
+  }
+
   /** Recusa do servidor num comando de pasta → frase da tabela (log só com códigos); rede/prazo seguem como vieram. */
   function folderRefusal(acc, label, err) {
     const e = mapFolderError(err);
@@ -1433,7 +1547,7 @@ function createEngine({ send, env = {} } = {}) {
     cache.delete(key);
     const bytes = attachments.reduce((n, a) => n + (a.content ? a.content.length : 0), 0);
     if (!attachments.length || bytes > CACHE_MAX_BYTES) return;
-    cache.set(key, { account, folder, uid, uidValidity, attachments, bytes });
+    cache.set(key, { account, folder, uid, uidValidity, attachments, bytes, usedAt: Date.now() });
     let total = 0;
     for (const v of cache.values()) total += v.bytes;
     for (const [k, v] of cache) {
@@ -1441,6 +1555,23 @@ function createEngine({ send, env = {} } = {}) {
       cache.delete(k);
       total -= v.bytes;
     }
+    if (!cacheSweep) {
+      // Varredura das que passaram do prazo sem uso; para sozinha com o cache vazio (unref: não segura o processo). Fora
+      // do contexto da conexão que pediu (als.exit): o timer não prende o cliente dela nem é atribuído a ela
+      cacheSweep = als.exit(() => setInterval(sweepCache, Math.min(CACHE_SWEEP_MS, cacheTtl)));
+      if (typeof cacheSweep.unref === 'function') cacheSweep.unref();
+    }
+  }
+
+  function sweepCache() {
+    const now = Date.now();
+    for (const [k, v] of cache) if (now - v.usedAt >= cacheTtl) cache.delete(k);
+    if (!cache.size) stopCacheSweep();
+  }
+
+  function stopCacheSweep() {
+    if (cacheSweep) clearInterval(cacheSweep);
+    cacheSweep = null;
   }
 
   /** Entrada do cache (marca como recente). uidValidity = null aceita qualquer (conexão fora do ar). */
@@ -1448,11 +1579,12 @@ function createEngine({ send, env = {} } = {}) {
     const key = cacheKey(account, folder, uid);
     const hit = cache.get(key);
     if (!hit) return null;
-    if (uidValidity !== null && hit.uidValidity !== uidValidity) {
+    if ((uidValidity !== null && hit.uidValidity !== uidValidity) || Date.now() - hit.usedAt >= cacheTtl) {
       cache.delete(key);
       return null;
     }
     cache.delete(key);
+    hit.usedAt = Date.now();
     cache.set(key, hit);
     return hit.attachments;
   }
@@ -1665,10 +1797,12 @@ function createEngine({ send, env = {} } = {}) {
           // um comando que permita (RFC 3501 §7.4.1) — o NOOP traz a pasta em dia antes de ler o total e a página
           const mb = client.mailbox;
           const wasOpen = !!(mb && (mb.path === folder || (isInbox(mb.path) && isInbox(folder))));
+          // A caixa desta conexão (1.7): a tela a devolve com o que age nas UIDs desta página (apagar de vez)
+          const box = boxKey(acc.config);
           const lock = await lockFolder(client, folder);
           try {
             if (wasOpen) await client.noop();
-            return await listPage(acc, client, folder, cursor, limit, until);
+            return { ...(await listPage(acc, client, folder, cursor, limit, until)), box };
           } finally {
             lock.release();
           }
@@ -1691,9 +1825,10 @@ function createEngine({ send, env = {} } = {}) {
         acc,
         'busca',
         async (client, until) => {
+          const box = boxKey(acc.config);
           const lock = await lockFolder(client, folder);
           try {
-            return await searchPage(acc, client, folder, { q, body, filters, cursor, limit, until });
+            return { ...(await searchPage(acc, client, folder, { q, body, filters, cursor, limit, until })), box };
           } finally {
             lock.release();
           }
@@ -1713,6 +1848,7 @@ function createEngine({ send, env = {} } = {}) {
         acc,
         'abrir',
         async (client) => {
+          const box = boxKey(acc.config);
           const lock = await lockFolder(client, folder);
           try {
             const uidValidity = String(client.mailbox.uidValidity || '0');
@@ -1736,7 +1872,7 @@ function createEngine({ send, env = {} } = {}) {
                 marked = true;
               }
             }
-            return { uidValidity, meta, source, truncated, seen, marked, flagged: flags.has('\\Flagged'), answered: flags.has('\\Answered'), canTag: canTagOf(client), tagKeywords: tagKeywordsOf(client) };
+            return { uidValidity, box, meta, source, truncated, seen, marked, flagged: flags.has('\\Flagged'), answered: flags.has('\\Answered'), canTag: canTagOf(client), tagKeywords: tagKeywordsOf(client) };
           } finally {
             lock.release();
           }
@@ -1789,6 +1925,9 @@ function createEngine({ send, env = {} } = {}) {
         canTag: got.canTag,
         tagKeywords: got.tagKeywords || null,
         truncated: body.truncated,
+        // A caixa e a UIDVALIDITY da pasta quando a mensagem foi aberta (1.7): o apagar de vez pelo leitor leva as duas
+        uidValidity: got.uidValidity,
+        box: got.box,
       };
     },
 
@@ -2223,13 +2362,33 @@ function createEngine({ send, env = {} } = {}) {
       return { files };
     },
 
+    /**
+     * Move { folder, uids (até 500), to, uidValidity?, box? } → { to, uidValidity, map, box } (1.7). box = a caixa
+     * (boxKey) em que o mover aconteceu; o "Desfazer" a manda de volta junto da uidValidity (obrigatória com ela): outra
+     * caixa = 'stale' antes de qualquer comando. map = [[origem, destino], …]
+     * do COPYUID (UIDPLUS), só das UIDs pedidas; [] = o servidor tem UIDPLUS e nada saiu (a UID não existia mais); null =
+     * sem UIDPLUS (a tela não oferece "Desfazer"). uidValidity = a do DESTINO (texto), a que o "Desfazer" manda de volta:
+     * com ela, a pasta de origem que mudou de UIDVALIDITY desde o mover é 'stale', sem comando (a mesma UID pode ser
+     * outra mensagem). Gmail (X-GM-EXT-1) saindo de "Todos os e-mails" (\All): COPY em vez de MOVE — lá a mensagem fica
+     * em "Todos" pela regra do próprio Gmail; o EXPUNGE do MOVE, conforme o ajuste da conta, a mandaria à Lixeira.
+     */
     async move(p) {
       const acc = need(p.account);
       const folder = V.folder(p.folder);
       const uids = V.uids(p.uids);
       const to = V.destination(p.to);
+      const expectValidity = p.uidValidity === undefined || p.uidValidity === null ? null : V.uidValidity(p.uidValidity);
+      // 1.7: o "Desfazer" (com uidValidity) leva também a caixa do mover; sem ela, o mapa pode ser de outra caixa
+      const expectBox = p.box === undefined || p.box === null ? null : V.box(p.box);
+      if (expectValidity !== null && expectBox === null) throw mailError('invalid', 'Pedido inválido.');
       const deadline = callerDeadline(p);
       const result = await withWork(acc, 'mover', async (client) => {
+        // Outra caixa (a conta trocou de servidor, porta ou usuário desde o mover): nenhum comando, nem o LIST
+        const box = boxKey(acc.config);
+        if (expectBox !== null && expectBox !== box) {
+          acc.log('mover: stale (caixa)');
+          throw mailError('stale', 'Não dá mais para desfazer: a conta mudou de servidor ou de usuário.');
+        }
         let folders = await getFolders(acc, client);
         let dest = null;
         let created = null;
@@ -2271,14 +2430,19 @@ function createEngine({ send, env = {} } = {}) {
           throw mailError('invalid', to.special === 'trash' ? 'A mensagem já está na Lixeira.' : 'A mensagem já está nessa pasta.');
         }
         const lock = await lockFolder(client, folder);
+        let r;
         try {
+          if (expectValidity !== null && String((client.mailbox && client.mailbox.uidValidity) || '0') !== expectValidity) {
+            throw mailError('stale', 'Não dá mais para desfazer: a pasta mudou no servidor.');
+          }
           resetSink(client);
-          const r = await client.messageMove(uids.join(','), dest, { uid: true });
+          const fromAll = hasCapability(client, 'X-GM-EXT-1') && findSpecial(folders, 'all') === folder;
+          r = fromAll ? await client.messageCopy(uids.join(','), dest, { uid: true }) : await client.messageMove(uids.join(','), dest, { uid: true });
           if (!r) throw commandFailure(client, 'O servidor não conseguiu mover a mensagem.');
         } finally {
           lock.release();
         }
-        return { dest, created };
+        return { dest, created, map: moveMap(r, uids, hasCapability(client, 'UIDPLUS')), uidValidity: r.uidValidity == null ? null : String(r.uidValidity), box };
       }, { deadline });
       if (result.created && acc.config.archive !== result.created) {
         acc.config.archive = result.created;
@@ -2288,17 +2452,33 @@ function createEngine({ send, env = {} } = {}) {
       emitChanged(acc, folder);
       emitChanged(acc, result.dest);
       if (isInbox(folder) || isInbox(result.dest)) scheduleUnread(acc);
-      return { to: result.dest };
+      return { to: result.dest, uidValidity: result.map && result.map.length && /^\d{1,20}$/.test(result.uidValidity || '') ? result.uidValidity : null, map: result.map, box: result.box };
     },
 
+    /**
+     * Apaga de vez { folder, uids, uidValidity?, box? } (STORE \Deleted + UID EXPUNGE). 1.7: com a UIDVALIDITY e a caixa
+     * da lista que a tela mostrou, outra caixa (antes do SELECT) ou outra UIDVALIDITY (depois dele) = 'stale' sem STORE
+     * nem EXPUNGE — a mesma UID pode ser outra mensagem. uidValidity sem box = pedido inválido.
+     */
     async deleteForever(p) {
       const acc = need(p.account);
       const folder = V.folder(p.folder);
       const uids = V.uids(p.uids);
+      const expectValidity = p.uidValidity === undefined || p.uidValidity === null ? null : V.uidValidity(p.uidValidity);
+      const expectBox = p.box === undefined || p.box === null ? null : V.box(p.box);
+      if (expectValidity !== null && expectBox === null) throw mailError('invalid', 'Pedido inválido.');
       const deadline = callerDeadline(p);
       await withWork(acc, 'apagar de vez', async (client) => {
+        if (expectBox !== null && expectBox !== boxKey(acc.config)) {
+          acc.log('apagar de vez: stale (caixa)');
+          throw mailError('stale', 'A conta mudou de servidor ou de usuário desde que a lista foi carregada.');
+        }
         const lock = await lockFolder(client, folder);
         try {
+          if (expectValidity !== null && String((client.mailbox && client.mailbox.uidValidity) || '0') !== expectValidity) {
+            acc.log('apagar de vez: stale (uidvalidity)');
+            throw mailError('stale', 'A pasta mudou no servidor desde que a lista foi carregada.');
+          }
           resetSink(client);
           if (!(await client.messageDelete(uids.join(','), { uid: true }))) throw commandFailure(client, 'O servidor não conseguiu apagar a mensagem.');
         } finally {
@@ -2435,11 +2615,14 @@ function createEngine({ send, env = {} } = {}) {
      * Apaga a pasta e as subpastas { folder, dryRun, expect, mode }. Plano: Gmail (X-GM-EXT-1 e "Todos os e-mails" na
      * lista) = só o marcador sai ('labels'; as mensagens continuam em Todos os e-mails; mover para a Lixeira tiraria da
      * Entrada as que também estão lá); com Lixeira fora da pasta = as mensagens vão para lá antes ('trash'); senão o
-     * DELETE as leva ('forever'). dryRun → { mode, messages, subfolders } sem mexer em nada; sem dryRun, expect = quantas
-     * mensagens o usuário confirmou (mais que isso = chegaram novas: cancela) e mode = o modo que ele viu (outro agora —
-     * a Lixeira sumiu ou deixou de ser \Trash — cancela: "para sempre" pede o nome digitado). Da mais funda para a raiz
-     * (o Dovecot não apaga pasta com filhas); no modo 'trash', cada pasta é esvaziada e conferida antes do DELETE (a que
-     * não esvazia fica). Tentar de novo continua de onde parou. Erro no meio leva em detail.moved o que já saiu.
+     * DELETE as leva ('forever'). dryRun → { mode, messages, subfolders, box } sem mexer em nada; sem dryRun, expect =
+     * quantas mensagens o usuário confirmou (mais que isso = chegaram novas: cancela), mode = o modo que ele viu (outro
+     * agora — a Lixeira sumiu ou deixou de ser \Trash — cancela: "para sempre" pede o nome digitado), subfolders = quantas
+     * subpastas ele viu (mais agora = cancela) e box = a caixa do plano (1.7, boxKey: a conta trocou de servidor, porta ou
+     * usuário desde a confirmação = 'canceled' antes de qualquer comando, nem o LIST — o mesmo caminho na outra caixa é
+     * outra pasta). Da mais funda para a raiz (o Dovecot não apaga pasta com filhas); no modo 'trash', cada pasta é
+     * esvaziada e conferida antes do DELETE (a que não esvazia fica). Tentar de novo continua de onde parou. Erro no meio
+     * leva em detail.moved o que já saiu.
      */
     async deleteFolder(p) {
       const acc = need(p.account);
@@ -2447,11 +2630,19 @@ function createEngine({ send, env = {} } = {}) {
       const dryRun = p.dryRun === true;
       const expect = dryRun ? null : V.count(p.expect);
       const confirmed = dryRun ? null : V.deleteMode(p.mode);
+      const expectSubfolders = dryRun ? null : V.count(p.subfolders);
+      const expectBox = dryRun ? null : V.box(p.box);
       const deadline = callerDeadline(p);
       const gone = [];
       let out;
       try {
         out = await withWork(acc, dryRun ? 'apagar pasta (plano)' : 'apagar pasta', async (client, until) => {
+          // A caixa desta conexão: vai no plano e a execução tem de vir com a mesma (nenhum comando antes da conferência)
+          const box = boxKey(acc.config);
+          if (!dryRun && expectBox !== box) {
+            acc.log('apagar pasta: canceled (caixa)');
+            throw mailError('canceled', 'A conta mudou desde a confirmação.');
+          }
           const folders = await getFolders(acc, client, { fresh: true });
           const entry = folders.find((f) => f.path === folder);
           if (!entry) throw mailError('not-found', 'A pasta não existe mais no servidor.');
@@ -2472,6 +2663,11 @@ function createEngine({ send, env = {} } = {}) {
             acc.log(`apagar pasta: o modo mudou desde a confirmação (${confirmed} → ${mode}); nada apagado`);
             throw mailError('canceled', mode === 'forever' ? 'A Lixeira não está mais disponível: as mensagens seriam apagadas para sempre. Confira e tente de novo.' : 'O servidor mudou desde a confirmação. Confira e tente de novo.');
           }
+          // Subpastas novas desde a confirmação (outro aparelho criou): sairiam sem ninguém ter visto
+          if (!dryRun && tree.length - 1 > expectSubfolders) {
+            acc.log('apagar pasta: canceled (subpastas)');
+            throw mailError('canceled', 'Esta pasta ganhou subpastas desde a confirmação. Confira e tente de novo.');
+          }
           const counts = new Map();
           for (const f of tree) {
             if (f.noselect) continue;
@@ -2481,7 +2677,7 @@ function createEngine({ send, env = {} } = {}) {
             counts.set(f.path, n);
           }
           const messages = [...counts.values()].reduce((a, b) => a + b, 0);
-          if (dryRun) return { mode, messages, subfolders: tree.length - 1 };
+          if (dryRun) return { mode, messages, subfolders: tree.length - 1, box };
           if (messages > expect) throw mailError('canceled', 'Chegaram mensagens novas nesta pasta. Confira e tente de novo.');
           let moved = 0;
           for (const f of tree) {
@@ -2541,6 +2737,156 @@ function createEngine({ send, env = {} } = {}) {
       emitChanged(acc, folder);
       if (isInbox(folder)) scheduleUnread(acc);
       return { count };
+    },
+
+    /**
+     * Esvaziar a Lixeira ou o Spam (1.7). Plano { folder, dryRun: true } → { kind: trash|junk, messages, maxUid,
+     * uidValidity, uidplus, canDelete, subfolders, box }; execução { folder, expect, maxUid, uidValidity, box } → { kind,
+     * deleted, remaining, newer, done }: uma fatia de até EMPTY_SLICE_MS (a tela repete enquanto sobrar), só nas UIDs ≤
+     * maxUid que o plano mostrou (a que chega depois tem UID maior e fica), em blocos `UID STORE a:b +FLAGS.SILENT
+     * (\Deleted)` + `UID EXPUNGE a:b` (sem UIDPLUS, o EXPUNGE comum: leva também as outras \Deleted da pasta — só Lixeira
+     * e Spam). box = a caixa do plano (boxKey): outra caixa (a conta trocou de servidor, porta ou usuário) = 'canceled'
+     * antes de qualquer comando. O que sobrou vem da conferência no fim (NOOP + SEARCH de novo), nunca da conta do que foi
+     * pedido. A fatia que falha depois de apagar blocos leva no erro detail.deleted (quantas ela já tirou: as UIDs dos
+     * blocos feitos). Log só com contagens.
+     */
+    async emptyFolder(p) {
+      const acc = need(p.account);
+      const folder = V.folder(p.folder);
+      const dryRun = p.dryRun === true;
+      const scope = dryRun ? null : { expect: V.count(p.expect), maxUid: V.uid(p.maxUid), uidValidity: V.uidValidity(p.uidValidity), box: V.box(p.box) };
+      const deadline = callerDeadline(p);
+      if (dryRun) {
+        const plan = await withWork(acc, 'esvaziar (plano)', async (client) => {
+          const box = boxKey(acc.config);
+          const { kind, folders } = await emptyEntry(acc, client, folder, true);
+          const lock = await lockFolder(client, folder);
+          try {
+            const mb = client.mailbox;
+            const messages = Number(mb.exists) || 0;
+            const maxUid = messages > 0 ? await lastUidOf(client) : 0;
+            if (messages > 0 && !maxUid) throw mailError('protocol', 'O servidor não informou as mensagens desta pasta. Tente de novo.');
+            return {
+              kind,
+              messages,
+              maxUid,
+              uidValidity: String(mb.uidValidity || '0'),
+              uidplus: hasCapability(client, 'UIDPLUS'),
+              canDelete: !mb.readOnly && canStoreDeleted(mb),
+              subfolders: Math.max(0, subtreeOf(folders, folder).length - 1),
+              box,
+            };
+          } finally {
+            lock.release();
+          }
+        }, { timeout: OP_TIMEOUT_LONG, retry: true, deadline });
+        acc.log(`esvaziar: plano tipo=${plan.kind} mensagens=${plan.messages} uidplus=${plan.uidplus ? 'sim' : 'não'}`);
+        return plan;
+      }
+      const t0 = Date.now();
+      let blocks = 0;
+      let cleared = 0; // UIDs dos blocos que o servidor aceitou nesta fatia (vai no erro: detail.deleted)
+      try {
+        const out = await withWork(acc, 'esvaziar', async (client, until) => {
+          // Outra caixa desde o plano (a conta trocou de servidor, porta ou usuário): nenhum comando, nem o LIST
+          if (scope.box !== boxKey(acc.config)) {
+            acc.log('esvaziar: canceled (caixa)');
+            throw mailError('canceled', 'A conta mudou desde a confirmação.');
+          }
+          const { kind } = await emptyEntry(acc, client, folder, false);
+          const lock = await lockFolder(client, folder);
+          try {
+            const mb = client.mailbox;
+            // Recusas antes de qualquer STORE
+            if (mb.readOnly) {
+              acc.log('esvaziar: protocol (read-only)');
+              throw mailError('protocol', 'O servidor abriu esta pasta só para leitura; não dá para apagar nela.');
+            }
+            if (!canStoreDeleted(mb)) {
+              acc.log('esvaziar: unsupported (permanentflags)');
+              throw mailError('unsupported', 'Este servidor não deixa apagar mensagens nesta pasta.');
+            }
+            if (String(mb.uidValidity || '0') !== scope.uidValidity) {
+              acc.log('esvaziar: canceled (uidvalidity)');
+              throw mailError('canceled', kind === 'trash' ? 'A Lixeira mudou no servidor desde a confirmação. Confira e tente de novo.' : 'O Spam mudou no servidor desde a confirmação. Confira e tente de novo.');
+            }
+            const before = await scopeUids(client, scope.maxUid);
+            if (before.length > scope.expect) {
+              acc.log('esvaziar: canceled (expect)');
+              throw mailError('canceled', 'Chegaram mensagens novas nesta pasta. Confira e tente de novo.');
+            }
+            const sliceEnd = Date.now() + emptySliceMs;
+            let chunk = emptyChunkFixed || acc.emptyChunk || EMPTY_CHUNK;
+            let throttledAt = -1;
+            let k = 0;
+            while (k < before.length) {
+              // Fim da fatia: o tempo dela, ou o prazo perto demais para mais um bloco e a conferência (o 1º bloco também)
+              if (Date.now() > until - EMPTY_MARGIN_MS) {
+                if (!blocks) throw tooSlow();
+                break;
+              }
+              if (blocks && Date.now() >= sliceEnd) break;
+              // Faixa fechada da lista ordenada: toda UID existente entre a primeira e a última está no bloco
+              const block = before.slice(k, k + chunk);
+              const first = block[0];
+              const last = block[block.length - 1];
+              const started = Date.now();
+              resetSink(client);
+              if (!(await client.messageDelete(first === last ? String(first) : `${first}:${last}`, { uid: true, silent: true }))) {
+                if (!client.usable) throw lostError();
+                const sink = sinks.get(client);
+                const err = sink && sink.lastError;
+                const rc = String((err && err.serverResponseCode) || '').toUpperCase();
+                // Limite do servidor ([THROTTLED], [LIMIT], "bandwidth" do Gmail): o mesmo bloco pela metade, uma vez
+                if (err && (rc === 'THROTTLED' || rc === 'LIMIT' || /bandwidth|throttl|too many/i.test(String(err.responseText || '')))) {
+                  if (throttledAt !== k && block.length > 1) {
+                    throttledAt = k;
+                    chunk = Math.max(1, Math.floor(block.length / 2));
+                    acc.log(`esvaziar: limite do servidor (${logCodes(err)}); bloco pela metade`);
+                    continue;
+                  }
+                  acc.log(`esvaziar: protocol (${logCodes(err)})`);
+                  throw mailError('protocol', 'O servidor pediu uma pausa. Espere alguns minutos e continue.');
+                }
+                const e = mapFolderError(err, 'O servidor não apagou as mensagens.') || commandFailure(client, 'O servidor não apagou as mensagens.');
+                acc.log(`esvaziar: ${e.code} (${err ? logCodes(err) : 'sem erro'})`);
+                throw e;
+              }
+              blocks++;
+              k += block.length;
+              cleared += block.length;
+              if (!emptyChunkFixed) chunk = nextEmptyChunk(chunk, Date.now() - started);
+            }
+            if (!emptyChunkFixed) acc.emptyChunk = chunk;
+            // Conferência: o que sobrou no escopo é a verdade (também se outro programa tirou alguma)
+            await client.noop();
+            const after = await scopeUids(client, scope.maxUid);
+            const left = new Set(after);
+            const remaining = after.length;
+            const exists = Number(client.mailbox && client.mailbox.exists) || 0;
+            // deleted = as do escopo que não estão mais lá (também as que outro programa tirou)
+            return { kind, deleted: before.filter((u) => !left.has(u)).length, remaining, newer: Math.max(0, exists - remaining), done: remaining === 0 };
+          } finally {
+            lock.release();
+          }
+        }, { timeout: OP_TIMEOUT_LONG, deadline });
+        acc.log(`esvaziar: tipo=${out.kind} apagadas=${out.deleted} restantes=${out.remaining} novas=${out.newer} blocos=${blocks} em ${Date.now() - t0} ms`);
+        return out;
+      } catch (err) {
+        // Parou no meio (queda, segunda pausa pedida, recusa, conferência que falhou): as que esta fatia já tirou vão no
+        // erro, para a tela contar "X de Y já saíram" certo (a fatia seguinte só conta as dela)
+        if (cleared > 0 && err instanceof MailError) {
+          err.detail = { ...(err.detail && typeof err.detail === 'object' ? err.detail : {}), deleted: cleared };
+          acc.log(`esvaziar: parou com ${err.code} depois de apagadas=${cleared} blocos=${blocks}`);
+        }
+        throw err;
+      } finally {
+        // Mesmo parando no meio: o que saiu sai do cache de anexos e a tela recarrega
+        if (blocks) {
+          purgeCache(acc.id, folder);
+          emitChanged(acc, folder);
+        }
+      }
     },
 
     async send(p) {
@@ -3694,6 +4040,7 @@ function createEngine({ send, env = {} } = {}) {
       for (const acc of all) closeAll(acc);
     });
     cache.clear();
+    stopCacheSweep();
   }
 
   // ---------- RPC ----------
@@ -3785,4 +4132,4 @@ function createEngine({ send, env = {} } = {}) {
   };
 }
 
-module.exports = { createEngine };
+module.exports = { createEngine, nextEmptyChunk, boxKey };

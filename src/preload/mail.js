@@ -3,7 +3,7 @@
 // tela — nada de ipcRenderer no window — e copia os parâmetros campo a campo (o main valida de novo e põe a conta).
 // Eventos do main ('state', 'open' de uma notificação…) podem chegar antes de a tela assinar: ficam guardados e são
 // entregues na ordem ao primeiro onEvent. Os avisos wa:* que o main manda a todas as views são ignorados (não há
-// ouvinte para eles aqui).
+// ouvinte para eles aqui), menos o wa:mem da linha "memória" do calls.log (1.7), que só leva números deste processo.
 const { contextBridge, ipcRenderer } = require('electron');
 
 const MAX_QUEUED = 200;
@@ -28,6 +28,19 @@ ipcRenderer.on('mail:event', (_event, name, data) => {
   }
   if (queued.length >= MAX_QUEUED) queued.shift();
   queued.push([name, data]);
+});
+
+ipcRenderer.on('wa:mem', (_event, token) => {
+  const reply = (data) => ipcRenderer.send('wa:mem', String(token), data);
+  Promise.resolve()
+    .then(() => process.getProcessMemoryInfo())
+    .then(
+      (info) => {
+        const heap = process.getHeapStatistics();
+        reply({ private: info.private, heapUsed: heap.usedHeapSize, heapTotal: heap.totalHeapSize, blink: process.getBlinkMemoryInfo().allocated });
+      },
+      () => reply(null),
+    );
 });
 
 const text = (value) => (typeof value === 'string' ? value : value == null ? '' : String(value));

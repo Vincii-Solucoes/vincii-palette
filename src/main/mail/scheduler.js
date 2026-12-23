@@ -566,7 +566,7 @@ function createScheduler(o) {
     if (prepared.error) return { ok: false, error: prepared.error };
     const m = prepared.params.message;
     if (!m.messageId) return fail('invalid', 'Pedido inválido.');
-    const stored = { to: m.to, cc: m.cc, bcc: m.bcc, subject: m.subject || '', text: m.text, inReplyTo: m.inReplyTo || null, references: m.references || [], replyTo: m.replyTo || null, messageId: m.messageId };
+    const stored = { to: m.to, cc: m.cc, bcc: m.bcc, subject: m.subject || '', text: m.text, inReplyTo: m.inReplyTo || null, references: m.references || [], replyTo: (editing && serverChanged(editing) ? null : m.replyTo) || null, messageId: m.messageId };
     // O job.json é lido até MAX_JOB_FILE na partida: o que passaria disso (texto longo em CJK/emoji) não é agendado
     if (Buffer.byteLength(JSON.stringify(stored)) > MAX_MESSAGE_BYTES) return fail('too-large', TEXT.bigText);
     const jobId = editing ? editing.id : crypto.randomUUID();
@@ -849,6 +849,14 @@ function createScheduler(o) {
     return !!(job.serverKey && key && key !== job.serverKey);
   }
 
+  /**
+   * O original da resposta (replyTo = pasta + UID, para o \Answered) é da caixa de antes: na nova a mesma UID é outra
+   * mensagem. Sai antes de o agendado passar a valer para o servidor de agora (quem chama grava o serverKey novo).
+   */
+  function dropStaleReply(job) {
+    if (serverChanged(job) && job.message.replyTo) job.message.replyTo = null;
+  }
+
   /** Os avisos já dados deste agendado (reagendado, regravado, enviado de novo pela pessoa: a próxima falha avisa). */
   function forgetNotices(id) {
     for (const key of waitNotified) if (key.startsWith(`${id}:`)) waitNotified.delete(key);
@@ -1069,6 +1077,7 @@ function createScheduler(o) {
             return fail('canceled', TEXT.server);
           }
         } else {
+          dropStaleReply(job);
           job.serverKey = o.serverKey(job.account) || job.serverKey; // a pessoa mandou enviar: vale a conta como está
           job.heldReason = null;
         }
@@ -1117,6 +1126,7 @@ function createScheduler(o) {
       job.state = 'retry';
       job.nextTry = null;
       job.heldReason = null;
+      dropStaleReply(job);
       job.serverKey = o.serverKey(job.account) || job.serverKey;
       job.firstTryAt = now();
       job.lastAttemptAt = now();
@@ -1152,7 +1162,7 @@ function createScheduler(o) {
       jobId: job.id,
       sendAt: job.sendAt,
       canceled: !!job.canceled,
-      message: { to: m.to, cc: m.cc, bcc: m.bcc, subject: m.subject, text: m.text, inReplyTo: m.inReplyTo, references: m.references, replyTo: m.replyTo, messageId: m.messageId },
+      message: { to: m.to, cc: m.cc, bcc: m.bcc, subject: m.subject, text: m.text, inReplyTo: m.inReplyTo, references: m.references, replyTo: serverChanged(job) ? null : m.replyTo, messageId: m.messageId },
       attachments,
       sigRev: job.sig.mode === 'snapshot' ? job.sig.rev : null,
       sigBlock,
@@ -1252,6 +1262,7 @@ function createScheduler(o) {
         if (job.state === 'uncertain' && p.anyway !== true) return fail('invalid', TEXT.confirm);
         const when = checkSendAt(p.sendAt);
         if (when.error) return { ok: false, error: when.error };
+        dropStaleReply(job);
         Object.assign(job, { sendAt: when.at, state: 'scheduled', attempts: 0, firstTryAt: null, lastAttemptAt: null, nextTry: null, lastError: null, lateBy: null, lateCause: null, heldReason: null, resent: 0, retries: 0, verify: false, wait: null, serverKey: o.serverKey(id) || job.serverKey });
         if (!save(job)) return fail('unknown', TEXT.write);
         forgetNotices(job.id);

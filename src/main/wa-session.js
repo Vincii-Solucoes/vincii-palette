@@ -6,6 +6,7 @@ const { app, desktopCapturer, systemPreferences } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { SERVICES, isService: isServiceKey } = require('./constants');
+const { spellEnabled, spellLanguagesFor } = require('./spell');
 
 // O WhatsApp Web recusa "navegadores não suportados": o UA padrão do Electron traz o nome do app e
 // "Electron/x.y". Enviamos o mesmo UA do Chrome da versão de Chromium embutida (o Chrome também
@@ -50,11 +51,16 @@ async function ensureMacMediaAccess(mediaTypes) {
 }
 
 function applySpellLanguages(ses, languages) {
-  if (process.platform === 'darwin') return; // macOS usa o corretor do sistema (detecta o idioma sozinho)
-  const available = new Set(ses.availableSpellCheckerLanguages);
-  const wanted = (languages || []).filter((l) => available.has(l));
+  // macOS usa o corretor do sistema: aceita palavras dos idiomas do sistema e sugere no idioma do app (o 1º do
+  // sistema que o app tem); setSpellCheckerLanguages não faz nada lá (conferido no Electron 44)
+  if (process.platform === 'darwin') return;
   try {
-    ses.setSpellCheckerLanguages(wanted.length ? wanted : ['en-US']);
+    // Nenhum idioma marcado em Configurações = corretor desligado (até a 1.6.0 caía para o inglês); a regra, testada sem
+    // Electron, está em src/main/spell.js
+    const enabled = spellEnabled(languages);
+    ses.setSpellCheckerEnabled(enabled);
+    if (!enabled) return;
+    ses.setSpellCheckerLanguages(spellLanguagesFor(languages, ses.availableSpellCheckerLanguages));
   } catch (e) {
     console.warn('[spell] não foi possível definir idiomas:', e.message);
   }

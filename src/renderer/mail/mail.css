@@ -115,6 +115,10 @@ button { font: inherit; color: inherit; }
 .btn.small { height: 30px; padding: 0 12px; font-size: 12px; border-radius: 9px; }
 .btn:disabled { opacity: 0.55; cursor: default; }
 .btn.busy { cursor: progress; }
+/* "Esvaziar" no cabeçalho da Lixeira e do Spam (1.7): compacto; com um esvaziamento em curso, apagado (o clique avisa) */
+.btn.small.empty-folder { gap: 6px; padding: 0 10px; }
+.btn.small.empty-folder .ico { width: 14px; height: 14px; }
+.btn.empty-folder[aria-disabled='true'] { opacity: 0.55; cursor: default; }
 
 .icon-btn {
   appearance: none;
@@ -206,7 +210,11 @@ textarea.input { resize: vertical; min-height: 96px; line-height: 1.5; }
   border-bottom: 1px solid var(--border);
   background: var(--bg-elevated);
 }
-#menu-btn { display: none; }
+/* ≡: à vista em qualquer largura (1.7); o pontinho aparece com o painel recolhido ou na janela estreita */
+#menu-btn { position: relative; }
+.menu-dot { position: absolute; top: 6px; right: 6px; width: 8px; height: 8px; border-radius: 50%; background: var(--teal); box-shadow: 0 0 0 2px var(--bg-elevated); pointer-events: none; }
+.menu-dot[data-tone="amber"] { background: var(--amber); }
+.menu-dot[hidden] { display: none; }
 .account { flex: none; width: 200px; display: flex; align-items: center; gap: 10px; min-width: 0; padding-left: 4px; }
 .acc-avatar {
   flex: none;
@@ -396,6 +404,39 @@ textarea.input { resize: vertical; min-height: 96px; line-height: 1.5; }
 .folders-error p { margin: 0 0 10px; }
 .folders-error .folders-error-detail { margin-top: -6px; color: var(--faint); font-size: 11.5px; line-height: 1.45; }
 #drawer-backdrop { position: absolute; inset: 0; z-index: 19; background: var(--backdrop); }
+/* Topo da gaveta do painel recolhido: "Pastas" + "Fixar ao lado" (na janela estreita e com o painel ao lado, não há) */
+.pane-head { display: none; align-items: center; justify-content: space-between; gap: 8px; min-height: 30px; margin: 0 0 6px; padding: 0 2px 0 10px; }
+.pane-head b { color: var(--heading); font-size: 13px; font-weight: 700; }
+.pane-pin { appearance: none; display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+.pane-pin .ico { width: 15px; height: 15px; }
+.pane-pin:hover { background: var(--hover); color: var(--heading); }
+/* Recolhido (1.7), só acima de 900 px: a mesma gaveta da janela estreita (copiada, para a estreita continuar só CSS).
+   O complemento exato do (max-width: 900px) da janela estreita e do matchMedia do mail.js: com o zoom da conta (⌘=) a
+   largura CSS pode ser 900,09 px, e um (min-width: 901px) deixava o painel ao lado com o JS achando que era gaveta. */
+@media not all and (max-width: 900px) {
+  body.folders-collapsed #folders-pane {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 20;
+    width: 248px;
+    box-shadow: var(--shadow);
+    transform: translateX(-102%);
+    transition: transform 0.18s ease-out;
+    visibility: hidden;
+  }
+  body.folders-collapsed.drawer-open #folders-pane { transform: none; visibility: visible; }
+  body.folders-collapsed .pane-head { display: flex; }
+  /* Recolher e mostrar: a margem leva o painel (e empurra lista e leitor) em 140 ms */
+  body.folders-collapsing #folders-pane { margin-left: -213px; }
+  body.folders-anim #folders-pane { transition: margin-left 0.14s ease-out; }
+  /* Painel ao lado: nunca há gaveta nem fundo escuro (a janela alargada com a gaveta aberta deixava o fundo cobrindo tudo) */
+  body:not(.folders-collapsed) #drawer-backdrop { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #folders-pane { transition: none !important; }
+}
 
 /* ---------- lista ---------- */
 #list-pane {
@@ -427,9 +468,13 @@ textarea.input { resize: vertical; min-height: 96px; line-height: 1.5; }
   padding: 11px 14px 11px 16px;
   border-bottom: 1px solid var(--border);
   cursor: default;
-  transition: background 0.1s;
+  /* 1.7: com milhares de linhas carregadas, marcar todas (⌘A, faixa) refazia o estilo de cada uma e começava uma
+     transição em cada linha (~200 ms com 5000). Fora da vista a linha não é desenhada (o tamanho guardado vale), e a
+     transição do fundo só vale na linha sob o ponteiro: a seleção em lote muda o fundo sem animar milhares. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 40px;
 }
-.msg:hover { background: var(--hover); }
+.msg:hover { background: var(--hover); transition: background 0.1s; }
 .msg-av {
   width: 34px;
   height: 34px;
@@ -462,6 +507,36 @@ textarea.input { resize: vertical; min-height: 96px; line-height: 1.5; }
 .msg-tags { flex: none; display: flex; align-items: center; gap: 4px; max-width: 45%; overflow: hidden; }
 .tag { --c: var(--c8); flex: none; max-width: 120px; padding: 0 7px; border-radius: 999px; background: color-mix(in srgb, var(--c) 16%, transparent); color: var(--c); font-size: 10.5px; font-weight: 600; line-height: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: isolate; }
 .msg-status { flex: none; padding: 0 7px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 10.5px; font-weight: 600; line-height: 17px; white-space: nowrap; }
+/* Seleção múltipla (1.7): a caixa fica por cima do avatar (a linha não muda de tamanho nem se mexe sob o ponteiro) e só
+   aparece no modo de seleção; fora dele, clicar no avatar abre, como antes */
+.msg-check {
+  position: absolute;
+  left: 16px;
+  top: 50%;
+  width: 34px;
+  height: 34px;
+  margin-top: -17px;
+  border: 2px solid var(--border-strong);
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--bg);
+  color: var(--on-teal);
+  opacity: 0;
+  pointer-events: none;
+}
+.msg-check .ico { width: 18px; height: 18px; opacity: 0; }
+.list.selecting .msg-check { opacity: 1; pointer-events: auto; cursor: pointer; }
+.list.selecting .msg:hover .msg-check { background: var(--hover); transition: background 0.1s, border-color 0.1s; }
+.list.selecting .msg.selected .msg-check { background: var(--teal); border-color: var(--teal); }
+.list.selecting .msg.selected .msg-check .ico { opacity: 1; }
+.msg[data-job] .msg-check, .msg.skeleton .msg-check { display: none; }
+/* o cursor do teclado no modo (a linha onde Espaço/x marcam), à parte das marcadas */
+.list:focus-within .msg.cursor { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--teal) 45%, transparent); }
+/* a linha de fora da seleção onde o menu da linha está aberto (ele age só nela) */
+.msg.menu-target, .list:focus-within .msg.menu-target { box-shadow: inset 0 0 0 2px var(--border-strong); }
+/* A pílula do arrasto da seleção ("3 conversas"): fora da tela, só para virar a imagem do arrasto */
+.drag-pill { position: fixed; top: -200px; left: -400px; z-index: -1; padding: 5px 12px; border-radius: 999px; background: var(--teal); color: var(--on-teal); font-size: 12.5px; font-weight: 700; white-space: nowrap; pointer-events: none; }
 .msg.skeleton { pointer-events: none; }
 .msg.skeleton .msg-main { gap: 8px; }
 .list-foot { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 48px; padding: 12px; color: var(--faint); font-size: 12px; }
@@ -472,6 +547,7 @@ textarea.input { resize: vertical; min-height: 96px; line-height: 1.5; }
 .list-state p { margin: 0 0 6px; font-size: 12.5px; line-height: 1.5; max-width: 280px; }
 .state-ico { width: 34px; height: 34px; margin-bottom: 6px; color: var(--faint); }
 .list-state.error .state-ico { color: var(--amber); }
+.list-state.busy .spinner { margin-top: 4px; }
 
 /* ---------- leitor ---------- */
 #reader { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--reader-bg); container-type: inline-size; }
@@ -479,6 +555,26 @@ textarea.input { resize: vertical; min-height: 96px; line-height: 1.5; }
 .reader-empty b { color: var(--heading); font-size: 15px; font-weight: 600; }
 .reader-empty p { margin: 0; font-size: 12.5px; max-width: 360px; line-height: 1.5; }
 .reader-empty .keys { margin-top: 14px; color: var(--faint); font-size: 11.5px; }
+.reader-empty .keys + .keys { margin-top: 2px; }
+/* Painel da seleção (1.7): o que está marcado, no lugar da mensagem */
+.sel-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.sel-summary { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 32px; text-align: center; color: var(--muted); }
+.sel-summary h2 { margin: 0; color: var(--heading); font-size: 17px; font-weight: 700; letter-spacing: -0.2px; }
+.sel-summary p { margin: 0; font-size: 12.5px; line-height: 1.5; max-width: 380px; }
+.sel-notes { display: flex; flex-direction: column; align-items: center; gap: 4px; margin-top: 6px; }
+.sel-notes:empty { display: none; }
+.sel-summary .sel-note { color: var(--text); }
+.sel-summary .keys { margin-top: 14px; color: var(--faint); font-size: 11.5px; }
+/* "Selecionar todas as carregadas" no cabeçalho da lista (role=checkbox: marcada, mista ou não) */
+.sel-all .sel-box { width: 16px; height: 16px; border: 2px solid var(--border-strong); border-radius: 4px; display: grid; place-items: center; color: var(--on-teal); }
+.icon-btn.small.sel-all .sel-box .ico { width: 12px; height: 12px; opacity: 0; }
+.sel-all[aria-checked='true'] .sel-box { background: var(--teal); border-color: var(--teal); }
+.icon-btn.small.sel-all[aria-checked='true'] .sel-box .ico { opacity: 1; }
+.sel-all[aria-checked='mixed'] .sel-box { border-color: var(--teal); }
+.icon-btn.small.sel-all[aria-checked='mixed'] .sel-box .ico { display: none; }
+.sel-all[aria-checked='mixed'] .sel-box::after { content: ''; width: 8px; height: 2px; border-radius: 1px; background: var(--teal); }
+/* Só para o leitor de tela (a região viva da seleção) */
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
 .reader-empty .btn { margin-top: 10px; }
 .reader-loading { padding: 28px 28px; display: flex; flex-direction: column; gap: 22px; }
 .sk-meta { display: flex; align-items: center; gap: 12px; }
@@ -601,6 +697,8 @@ textarea.input { resize: vertical; min-height: 96px; line-height: 1.5; }
 .body-wrap.html { background: #FFFFFF; box-shadow: 0 0 0 1px var(--border); }
 .body-wrap.text { margin-top: 0; }
 #body-frame { display: block; width: 100%; height: 100%; border: 0; background: transparent; }
+/* Guardião do corpo (1.7): iframe vazio que segura o processo do corpo entre mensagens; nunca aparece nem ocupa lugar */
+.body-keeper { display: none !important; }
 
 /* ---------- conversa no leitor (1.6.0): sanfona com um iframe só ---------- */
 .group-toggle.on { color: var(--teal-text); background: var(--teal-soft); }
@@ -882,6 +980,8 @@ select.input { appearance: auto; cursor: pointer; }
 .toast.error .ico { color: var(--red); }
 .toast.leaving { opacity: 0; transform: translateY(6px); }
 .toast-text { min-width: 0; }
+/* progresso de um lote da seleção (1.7): o número não muda a largura a cada pedaço */
+.toast.progress .toast-count { font-variant-numeric: tabular-nums; color: var(--muted); }
 /* aviso fixo: fica até fechar no X */
 .toast.sticky { padding-right: 6px; }
 .toast.error.sticky { border-color: color-mix(in srgb, var(--red) 45%, transparent); }
@@ -934,6 +1034,11 @@ body:has(#compose:not([hidden]):not(.min)) #toasts { bottom: auto; top: 68px; }
 .popmenu-item.check { align-items: center; }
 .popmenu-check { flex: none; width: 14px; height: 14px; color: var(--teal-text); visibility: hidden; }
 .popmenu-item[aria-checked='true'] .popmenu-check { visibility: visible; }
+/* Mista (1.7: só algumas das selecionadas têm a etiqueta): um traço no lugar do ✓ */
+.popmenu-check { position: relative; }
+.popmenu-item[aria-checked='mixed'] .popmenu-check { visibility: visible; }
+.popmenu-item[aria-checked='mixed'] .popmenu-check svg { display: none; }
+.popmenu-item[aria-checked='mixed'] .popmenu-check::after { content: ''; position: absolute; left: 2px; right: 2px; top: 50%; height: 2px; margin-top: -1px; border-radius: 1px; background: currentColor; }
 .popmenu-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--c, var(--c8)); }
 .popmenu-item bdi.lbl { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: isolate; }
 .reader-tags { display: flex; flex-wrap: wrap; gap: 5px; margin: -4px 0 10px; }
@@ -1006,7 +1111,6 @@ textarea.tpl-body { min-height: 150px; font-size: 13.5px; }
 /* ---------- janela estreita ---------- */
 /* Até 900 px: as pastas viram gaveta (botão de menu no topo) */
 @media (max-width: 900px) {
-  #menu-btn { display: inline-grid; }
   .account { width: auto; max-width: 180px; }
   .acc-text span { display: none; }
   #folders-pane {

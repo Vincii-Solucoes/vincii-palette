@@ -13,7 +13,7 @@
 <body>
   <div id="app">
     <header id="topbar">
-      <button id="menu-btn" class="icon-btn" type="button" title="Pastas" aria-label="Pastas" aria-expanded="false"></button>
+      <button id="menu-btn" class="icon-btn" type="button" title="Pastas" aria-label="Pastas" aria-expanded="false" aria-controls="folders-pane"></button>
       <div id="account" class="account">
         <span id="acc-avatar" class="acc-avatar" aria-hidden="true"></span>
         <div class="acc-text">
@@ -36,13 +36,18 @@
     <div id="smtp-banner" class="banner smtp" role="status" hidden></div>
     <div id="panes">
       <nav id="folders-pane" aria-label="Pastas">
+        <!-- Topo da gaveta só com o painel recolhido (1.7, acima de 900 px): volta o painel para o lado -->
+        <div class="pane-head">
+          <b>Pastas</b>
+          <button id="pane-pin" class="pane-pin" type="button" title="Fixar ao lado"><span class="ico-slot" aria-hidden="true"></span><span>Fixar ao lado</span></button>
+        </div>
         <div id="folders" class="folders"></div>
       </nav>
       <div id="drawer-backdrop" hidden></div>
       <section id="list-pane" aria-label="Mensagens">
         <div id="list-head" class="list-head"></div>
         <div id="filter-bar" class="filter-bar" role="toolbar" aria-label="Filtros"></div>
-        <div id="list" class="list" role="listbox" tabindex="0" aria-label="Mensagens"></div>
+        <div id="list" class="list" role="listbox" tabindex="0" aria-label="Mensagens" aria-multiselectable="true"></div>
       </section>
       <section id="reader" aria-label="Mensagem"></section>
     </div>
@@ -96,6 +101,7 @@
   </div>
   <div id="modal-root"></div>
   <div id="toasts" aria-live="polite"></div>
+  <div id="sel-status" class="sr-only" role="status" aria-live="polite"></div>
   <script src="sanitize.js"></script>
   <script src="threads.js"></script>
   <script src="mail.js"></script>
