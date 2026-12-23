@@ -4337,7 +4337,8 @@ function resolveRows(snap, progress = null) {
     const known = new Map();
     let failed = false;
     const label = `Preparando ${plural(multi.length, 'conversa', 'conversas')}…`;
-    for (let i = 0; i < multi.length; i++) {
+    // A conta que trocou de caixa no meio (1.7.1): quem chamou para e avisa; nem as outras conversas nem o aviso daqui
+    for (let i = 0; i < multi.length && state.boxEpoch === snap.boxEpoch; i++) {
       if (progress) progress.set(label, i, multi.length);
       try {
         const r = await call('thread', { folder: snap.folder, uids: multi[i].slice(0, 100), scope: 'folder' });
@@ -4351,7 +4352,7 @@ function resolveRows(snap, progress = null) {
       }
     }
     if (multi.length && progress) progress.set(label, multi.length, multi.length);
-    if (failed) toast(BATCH_THREAD_FAIL, { error: true });
+    if (failed && state.boxEpoch === snap.boxEpoch) toast(BATCH_THREAD_FAIL, { error: true });
     snap.resolved = { uids: Array.from(out), known, multi: multi.length };
     return snap.resolved;
   })();
@@ -6103,10 +6104,9 @@ function closeReader({ keepSelection = false } = {}) {
   openToken++;
   scheduleOpen.cancel();
   scheduleConvRefresh.cancel();
-  if (state.conv && state.conv.pending) {
-    clearTimeout(state.conv.pending);
-    state.conv.pending = null;
-  }
+  // A marca fica (1.7.1): a ação que já levava esta conversa (arquivar a última linha logo depois de abrir) ainda pede
+  // as outras mensagens dela ao motor (ensureThread)
+  if (state.conv && state.conv.pending) clearTimeout(state.conv.pending);
   revokeImages();
   state.openUid = null;
   state.openFolder = null;
@@ -6467,34 +6467,53 @@ function mergeMembers(c, messages, scope) {
  * mensagem, e esperando por ela, se ainda não veio — mesmo que a tela já tenha aberto a próxima).
  */
 async function convUids(c) {
+  const epoch = state.boxEpoch;
   ensureThread(c);
   const got = c.loading && c.folderPromise ? await c.folderPromise : null;
-  if (got ? !got.ok : c.error) toast('Não foi possível carregar a conversa inteira: a ação vale para as mensagens que aparecem.', { error: true });
+  if (state.boxEpoch === epoch && (got ? !got.ok : c.error)) toast('Não foi possível carregar a conversa inteira: a ação vale para as mensagens que aparecem.', { error: true });
   return uidList([...c.folderUids, ...(got ? got.uids : [])]);
 }
 
 /** Linha de várias mensagens sem a conversa aberta: pede ao motor as da conversa nesta pasta (falhou = as da lista). */
 async function threadUids(folder, uids) {
+  const epoch = state.boxEpoch;
   try {
     const r = await call('thread', { folder, uids: uidList(uids).slice(0, 100), scope: 'folder' });
     const got = (Array.isArray(r && r.messages) ? r.messages : []).filter((m) => m && m.folder === folder).map((m) => m.uid);
     return uidList([...uids, ...got]);
   } catch {
-    toast('Não foi possível carregar a conversa inteira: a ação vale para as mensagens que aparecem.', { error: true });
+    if (state.boxEpoch === epoch) toast('Não foi possível carregar a conversa inteira: a ação vale para as mensagens que aparecem.', { error: true });
     return uidList(uids);
   }
 }
 
+const CONV_BOX_GONE = 'A conta mudou de servidor ou de usuário. Nada foi feito na conversa.';
+/**
+ * O resolve() de uma conversa preso à caixa do gesto (1.7.1): a conta que mudou de servidor ou de usuário enquanto o
+ * motor procurava a conversa deixou estas UIDs na caixa de antes — na nova são outras mensagens, e o motor pode até ter
+ * refeito a busca nela. → as UIDs, ou [] com o aviso (nenhuma ação sai com a lista vazia).
+ */
+function inSameBox(find) {
+  const epoch = state.boxEpoch;
+  return async () => {
+    const uids = state.boxEpoch === epoch ? await find() : [];
+    if (state.boxEpoch === epoch) return uids;
+    toast(CONV_BOX_GONE, { error: true });
+    return [];
+  };
+}
+
 /**
  * Alvo de uma ação de conversa nesta pasta: a conversa aberta no leitor, ou a linha (uids = as da linha; sem elas, a
- * escolhida). → { folder, uids (as conhecidas já), conv, open, resolve() → todas desta pasta }.
+ * escolhida). → { folder, uids (as conhecidas já), conv, open, resolve() → todas desta pasta, ou [] se a conta mudou de
+ * caixa desde o gesto }.
  */
 function convTarget(hint = null) {
   const folder = openPath();
   const c = state.conv;
   const given = hint ? uidList(hint) : [];
   if (c && c.folder === folder && convView(c) && (!given.length || given.some((u) => c.folderUids.includes(u)))) {
-    return { folder, uids: uidList(c.folderUids), conv: true, open: true, resolve: () => convUids(c) };
+    return { folder, uids: uidList(c.folderUids), conv: true, open: true, resolve: inSameBox(() => convUids(c)) };
   }
   let uids = given;
   if (!uids.length) {
@@ -6503,7 +6522,7 @@ function convTarget(hint = null) {
     uids = row ? uidList(rowUids.get(row) || [uid]) : uid ? [uid] : [];
   }
   if (uids.length < 2 || !groupingHere()) return { folder, uids, conv: false, open: false, resolve: async () => uids };
-  return { folder, uids, conv: true, open: false, resolve: () => threadUids(folder, uids) };
+  return { folder, uids, conv: true, open: false, resolve: inSameBox(() => threadUids(folder, uids)) };
 }
 
 /** Move a conversa (a linha sai na hora; as que a lista não tem vêm do motor antes do MOVE). */
@@ -7409,6 +7428,11 @@ function onBoxChanged(before = null) {
   composeBoxGone();
   bodyCache.clear();
   scheduleListRefresh.cancel();
+  // Um menu aberto (linha, etiquetas, pasta) age no que a pessoa via na caixa de antes
+  closeMenu({ restore: false });
+  // Um arrasto em curso também: o soltar não vale mais
+  dragToken = null;
+  dragSnap = null;
   // Agendados não é da caixa (o agendador do main confere o servidor do agendado): fica como está
   if (!currentFolder()) return;
   clearSelection({ announce: false });
@@ -9513,7 +9537,7 @@ async function runJobAction(action) {
       s.busy = true;
       renderReader();
       const r = await jobAction(id, 'check');
-      if (r) toast(r.found === true ? 'Está em Enviados: a mensagem saiu.' : r.found === false ? 'Não está em Enviados.' : 'Não deu para conferir agora. Tente de novo mais tarde.', { error: r.found !== true });
+      if (r) toast(r.found === true ? 'Está em Enviados: a mensagem saiu.' : r.found === false ? 'Não está em Enviados.' : r.moved === true ? 'A conta mudou de servidor ou de usuário depois do envio: não dá para conferir por aqui.' : 'Não deu para conferir agora. Tente de novo mais tarde.', { error: r.found !== true });
       after();
       return;
     }

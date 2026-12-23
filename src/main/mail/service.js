@@ -1401,12 +1401,18 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
     return manager.activeId === id && !manager.modalOpen && !!win && !win.isDestroyed() && win.isVisible() && win.isFocused();
   };
 
-  /** Clique numa notificação: traz a conta para a tela e abre a mensagem (ou a Entrada, se agrupada). */
-  const openFromNotification = (id, data) => () => {
-    if (!isMailAccount(id)) return;
-    manager.select(id);
-    showAccount();
-    sendToView(id, 'open', data);
+  /**
+   * Clique numa notificação: traz a conta para a tela e abre a mensagem (ou a Entrada, se agrupada). A conta que trocou
+   * de caixa depois do aviso (1.7.1) abre só a Entrada: a mesma UID na caixa nova é outra mensagem, e abrir a marca como lida.
+   */
+  const openFromNotification = (id, data) => {
+    const box = boxOf(id);
+    return () => {
+      if (!isMailAccount(id)) return;
+      manager.select(id);
+      showAccount();
+      sendToView(id, 'open', data.uid && boxOf(id) !== box ? { folder: data.folder } : data);
+    };
   };
 
   // Smoke (1.7): o que a tela pediu ao motor, só o método e a contagem de UIDs (nada do conteúdo)

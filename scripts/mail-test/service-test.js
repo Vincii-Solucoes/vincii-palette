@@ -107,7 +107,8 @@
 //      chega com a frase e sem detail; o erro da fatia do esvaziar leva só detail.deleted inteiro (1 a 10 milhões) à
 //      tela como error.deleted (texto, fração, 0, negativo, acima do limite e o resto do detail ficam de fora); o
 //      mail:info traz box = sha256(host|porta|usuário) da conta, e editar o servidor manda o evento 'account' com a
-//      caixa nova (só o nome do remetente: a mesma caixa). (Roda antes da 7.)
+//      caixa nova (só o nome do remetente: a mesma caixa); o clique numa notificação de antes da troca de caixa abre só
+//      a Entrada (1.7.1). (Roda antes da 7.)
 //  24. O apagar pasta preso à caixa (1.7, revisão W3: delta-motor-1), com motor falso: o plano vai só com
 //      { folder, dryRun } (expect, modo, subpastas e caixa da tela ficam de fora) e volta com a caixa; a execução leva
 //      expect, modo, subpastas e caixa; sem caixa, caixa malformada (maiúsculas, 15, 17, número, null), sem subpastas ou
@@ -1780,8 +1781,10 @@ async function boxFixes() {
     return { ok: true, value: method === 'move' ? { to: 'INBOX', uidValidity: '7', map: [[2, 9]], box: BOX } : true };
   };
   const realFork = electron.utilityProcess.fork;
+  const procs = [];
   electron.utilityProcess.fork = () => {
     const proc = new EventEmitter();
+    procs.push(proc);
     proc.stdout = null;
     proc.stderr = null;
     proc.postMessage = (msg) => {
@@ -1878,6 +1881,30 @@ async function boxFixes() {
       sameAsEngine.push({ main: i2 && i2.box, engine: typeof boxKey === 'function' ? boxKey(JSON.parse(JSON.stringify(bManager.find('m1').mail))) : null });
     }
     check('a caixa do main é a do boxKey do motor (host com espaços e maiúsculas, usuário vazio ou null = o e-mail)', sameAsEngine.every((x) => typeof x.main === 'string' && x.main === x.engine) && new Set(sameAsEngine.map((x) => x.main)).size === 3, sameAsEngine);
+    // O clique numa notificação de antes da troca de caixa (1.7.1): só a Entrada; sem troca, a mensagem
+    const clicks = [];
+    const nManager = makeManager();
+    const nSvc = createMailService({ app, store: { get: () => ({}) }, manager: nManager, notify: (title, body, onClick) => { clicks.push(onClick); return { close: () => {} }; }, showAccount: () => {}, logCall: (line) => logs.push(String(line)), getWin: () => null, isSmoke: true });
+    const forkMark = procs.length;
+    handlers.clear();
+    nSvc.registerIpc(() => {});
+    await callOf('folders', {}); // sobe o motor falso dela
+    const nProc = procs[forkMark];
+    const news = (uid) => nProc.emit('message', { type: 'event', account: 'm1', name: 'new', data: { messages: [{ uid, from: { name: 'Ana', address: 'ana@exemplo.test' }, subject: 'Oi' }] } });
+    const opened = (fn) => {
+      const from = sent.length;
+      fn();
+      return JSON.stringify(sent.slice(from).filter(([name]) => name === 'open').map(([, data]) => data));
+    };
+    news(812);
+    await new Promise((res) => setTimeout(res, 50));
+    const same = clicks.length === 1 ? opened(clicks[0]) : null;
+    nManager.updateMail('m1', { displayName: 'Só o nome' });
+    const named = clicks.length === 1 ? opened(clicks[0]) : null;
+    nManager.updateMail('m1', { imap: { ...nManager.find('m1').mail.imap, user: 'outra' } });
+    const other = clicks.length === 1 ? opened(clicks[0]) : null;
+    await Promise.race([nSvc.shutdown(), new Promise((res) => setTimeout(res, 4000))]);
+    check('clique na notificação de e-mail novo: abre a mensagem; com a conta já em outra caixa, só a Entrada (a mesma UID é outra mensagem)', same === '[{"folder":"INBOX","uid":812}]' && named === same && other === '[{"folder":"INBOX"}]', { n: clicks.length, same, named, other });
     check('host e usuário editados: outra caixa, com o host em minúsculas (a mesma conta do motor)', !!userChanged && userChanged[1].box === formula({ host: 'imap.exemplo.test', port: 10, user: 'outra' }) && !!changed && userChanged[1].box !== changed[1].box, userChanged && userChanged[1].box);
   } finally {
     await Promise.race([bSvc.shutdown(), new Promise((r) => setTimeout(r, 4000))]);

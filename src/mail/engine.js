@@ -92,6 +92,8 @@ const FOLDER_STATUS_BUDGET = 8000;
 // sem permissão (códigos da RFC 5530 e o texto do Gmail "Account exceeded command or bandwidth limits")
 const COMMAND_REFUSAL_CODES = new Set(['UNAVAILABLE', 'LIMIT', 'INUSE', 'THROTTLED', 'OVERQUOTA', 'NONEXISTENT', 'TRYCREATE', 'NOPERM']);
 const COMMAND_REFUSAL_RE = /exceeded|bandwidth|throttl|try again later|rate limit/i;
+// Pedido que esperava a vez na fila quando a conta trocou de caixa (1.7.1): as UIDs e pastas dele são da caixa de antes
+const BOX_MOVED_TEXT = 'A conta mudou de servidor ou de usuário.';
 // O servidor encerrou a conexão (BYE) de novo na repetição da operação: não é a rede
 const BYE_TEXT = 'O servidor encerrou a conexão ao ler as mensagens desta pasta — pode haver uma mensagem danificada no servidor. Tente de novo mais tarde.';
 // 1º envio: procura o Message-ID em Enviados depois de 2 s, 3,5 s e 5 s (o servidor que grava sozinho já gravou)
@@ -1106,8 +1108,17 @@ function createEngine({ send, env = {} } = {}) {
    * low = prioridade baixa (a conversa): quando chega a vez dela e há operações da tela esperando atrás, ela volta para
    * o fim da fila (até LOW_DEFER_MAX vezes; o prazo continua contando desde a entrada) — abrir a mensagem seguinte com
    * j/k não espera a busca da conversa da anterior. A que já começou não é interrompida.
+   * box (1.7.1) = a caixa (boxKey) de quando o pedido foi feito: a conta que trocou de servidor, porta ou usuário
+   * enquanto ele esperava a vez = 'stale' sem comando nenhum (as mesmas UIDs e pastas na caixa nova são outras). Vai em
+   * tudo o que muda algo no servidor (abrir também: marca como lida) e no que copia anexos; a lista, a busca e a conversa
+   * não levam (a tela descarta o que é da caixa de antes), nem o que já confere a caixa do plano (esvaziar, apagar pasta).
    */
-  function withWork(acc, label, fn, { timeout = OP_TIMEOUT, retry = false, deadline = null, background = false, low = false } = {}) {
+  function withWork(acc, label, fn, { timeout = OP_TIMEOUT, retry = false, deadline = null, background = false, low = false, box = null } = {}) {
+    const checkBox = () => {
+      if (box === null || !acc.config || boxKey(acc.config) === box) return;
+      acc.log(`${label}: stale (caixa)`);
+      throw mailError('stale', BOX_MOVED_TEXT);
+    };
     const cap = Number.isFinite(deadline) ? deadline : Infinity;
     const startCap = cap - DEADLINE_START_MARGIN; // Infinity sem deadline
     const enqueuedAt = Date.now();
@@ -1136,12 +1147,19 @@ function createEngine({ send, env = {} } = {}) {
           acc.log(`${label}: prazo esgotado antes de começar`);
           throw tooSlow();
         }
+        checkBox();
         const client = await getWork(acc, startBy);
         if (Date.now() >= startBy) {
           // A conexão ficou pronta tarde: fica para a próxima operação, mas esta já não começa
           touchWork(acc, client);
           acc.log(`${label}: prazo esgotado antes de começar`);
           throw tooSlow();
+        }
+        try {
+          checkBox(); // trocou enquanto conectava
+        } catch (err) {
+          touchWork(acc, client);
+          throw err;
         }
         // Ocupada: o fechamento por tempo ocioso espera esta operação acabar
         const k = acc.work && acc.work.client === client ? acc.work : null;
@@ -1877,7 +1895,7 @@ function createEngine({ send, env = {} } = {}) {
             lock.release();
           }
         },
-        { timeout: OP_TIMEOUT_LONG, retry: true, deadline },
+        { timeout: OP_TIMEOUT_LONG, retry: true, deadline, box: boxKey(acc.config) },
       );
       if (got.marked && isInbox(folder)) scheduleUnread(acc);
       let body;
@@ -2099,12 +2117,12 @@ function createEngine({ send, env = {} } = {}) {
                 lock.release();
               }
             },
-            { timeout: OP_TIMEOUT_SAVE, deadline },
+            { timeout: OP_TIMEOUT_SAVE, deadline, box: boxKey(acc.config) },
           );
         }
         let attachments;
         try {
-          const got = await withWork(acc, 'anexo', (client) => fetchAttachments(acc, client, folder, uid, { tooLarge: () => mailError('not-found', 'Abra a mensagem de novo para salvar o anexo.') }), { timeout: OP_TIMEOUT_SAVE, retry: true, deadline });
+          const got = await withWork(acc, 'anexo', (client) => fetchAttachments(acc, client, folder, uid, { tooLarge: () => mailError('not-found', 'Abra a mensagem de novo para salvar o anexo.') }), { timeout: OP_TIMEOUT_SAVE, retry: true, deadline, box: boxKey(acc.config) });
           attachments = await attachmentsFrom(acc, folder, uid, got);
         } catch (err) {
           // Sem conexão agora: o que estava na tela ainda está no cache
@@ -2141,7 +2159,7 @@ function createEngine({ send, env = {} } = {}) {
         } finally {
           lock.release();
         }
-      }, { deadline });
+      }, { deadline, box: boxKey(acc.config) });
       emitChanged(acc, folder);
       if (isInbox(folder) && [...add, ...remove].includes('\\Seen')) scheduleUnread(acc);
       return true;
@@ -2188,7 +2206,7 @@ function createEngine({ send, env = {} } = {}) {
         } finally {
           lock.release();
         }
-      }, { deadline });
+      }, { deadline, box: boxKey(acc.config) });
       emitChanged(acc, folder);
       return true;
     },
@@ -2335,7 +2353,7 @@ function createEngine({ send, env = {} } = {}) {
       if (first === null) throw mailError('invalid', 'Pedido inválido.');
       const deadline = callerDeadline(p);
       const tooLarge = () => mailError('too-large', 'Os anexos passam de 25 MB (contando os do original).');
-      const got = await withWork(acc, 'encaminhar depois', (client) => fetchAttachments(acc, client, folder, uid, { tooLarge }), { timeout: OP_TIMEOUT_LONG, retry: true, deadline });
+      const got = await withWork(acc, 'encaminhar depois', (client) => fetchAttachments(acc, client, folder, uid, { tooLarge }), { timeout: OP_TIMEOUT_LONG, retry: true, deadline, box: boxKey(acc.config) });
       const original = (await attachmentsFrom(acc, folder, uid, got)).filter((a) => a && !a.inline && a.content);
       let total = 0;
       for (const a of original) total += a.content.length;
@@ -2443,7 +2461,8 @@ function createEngine({ send, env = {} } = {}) {
           lock.release();
         }
         return { dest, created, map: moveMap(r, uids, hasCapability(client, 'UIDPLUS')), uidValidity: r.uidValidity == null ? null : String(r.uidValidity), box };
-      }, { deadline });
+        // O "Desfazer" (com a caixa do mover) é recusado lá em cima, com o texto dele, também se esperava a vez na fila
+      }, { deadline, box: expectBox === null ? boxKey(acc.config) : null });
       if (result.created && acc.config.archive !== result.created) {
         acc.config.archive = result.created;
         event(acc.id, 'config', { archive: result.created });
@@ -2484,7 +2503,7 @@ function createEngine({ send, env = {} } = {}) {
         } finally {
           lock.release();
         }
-      }, { deadline });
+      }, { deadline, box: boxKey(acc.config) });
       purgeCache(acc.id, folder, uids);
       emitChanged(acc, folder);
       if (isInbox(folder)) scheduleUnread(acc);
@@ -2534,7 +2553,7 @@ function createEngine({ send, env = {} } = {}) {
         acc.recentCreates.delete(target);
         if (r.created === false && !justAsked) throw mailError('invalid', 'Já existe uma pasta com esse nome.');
         return { path: r.path, level };
-      }, { deadline });
+      }, { deadline, box: boxKey(acc.config) });
       acc.folderCache = null;
       acc.log(`pasta criada nível=${out.level}`);
       return { path: out.path };
@@ -2606,7 +2625,7 @@ function createEngine({ send, env = {} } = {}) {
         afterFolderChange(acc, plain);
         const subs = await moveSubscriptions(acc, client, moved, until);
         return { path: to, moved: plain, placed: !keepParent, subs };
-      }, { timeout: OP_TIMEOUT_LONG, deadline });
+      }, { timeout: OP_TIMEOUT_LONG, deadline, box: boxKey(acc.config) });
       if (out.moved.length) acc.log(`pasta renomeada subpastas=${out.moved.length - 1}${out.placed ? ' lugar=escolhido' : ''} assinaturas=${out.subs}`);
       return { path: out.path, from: folder, moved: out.moved.slice(0, 500) };
     },
@@ -2733,7 +2752,7 @@ function createEngine({ send, env = {} } = {}) {
         } finally {
           lock.release();
         }
-      }, { timeout: OP_TIMEOUT_LONG, deadline });
+      }, { timeout: OP_TIMEOUT_LONG, deadline, box: boxKey(acc.config) });
       emitChanged(acc, folder);
       if (isInbox(folder)) scheduleUnread(acc);
       return { count };
@@ -2953,6 +2972,11 @@ function createEngine({ send, env = {} } = {}) {
             timeout: OP_TIMEOUT_LONG,
             retry: true,
             deadline: deadline - SMTP_TIMEOUT,
+            box: boxKey(config),
+          }).catch((err) => {
+            // Na caixa nova a mesma pasta + UID é outra mensagem: os anexos dela nunca vão (1.7.1)
+            if (err instanceof MailError && err.code === 'stale') throw mailError('stale', 'A conta mudou de servidor ou de usuário antes de copiar os anexos do original. A mensagem não foi enviada.');
+            throw err;
           });
           const original = await attachmentsFrom(acc, msg.forward.folder, msg.forward.uid, got);
           for (const a of original) {
@@ -2998,7 +3022,7 @@ function createEngine({ send, env = {} } = {}) {
       // 4. \Answered no original: entra na fila da conexão de trabalho agora, antes de a resposta chegar à tela — assim
       // fica na frente de qualquer operação que a tela pedir depois (responder e já arquivar o original não perde a
       // marca). Não espera; falha só vai para o log.
-      if (msg.replyTo && acc.sentGen === sentGen) markAnswered(acc, msg.replyTo);
+      if (msg.replyTo && acc.sentGen === sentGen) markAnswered(acc, msg.replyTo, boxKey(config));
 
       // 5. Responde já: a cópia em Enviados roda depois, em segundo plano e numa conexão própria (falha da cópia vira o
       // evento 'sent-copy'; a tela não espera o APPEND de 30 MB para dizer que a mensagem saiu)
@@ -3661,8 +3685,11 @@ function createEngine({ send, env = {} } = {}) {
     }
   }
 
-  /** \Answered no original de uma resposta, na fila da conexão de trabalho (chamado sem esperar, logo depois do SMTP). */
-  function markAnswered(acc, replyTo) {
+  /**
+   * \Answered no original de uma resposta, na fila da conexão de trabalho (chamado sem esperar, logo depois do SMTP).
+   * box = a caixa do envio: a conta que trocou de caixa antes da vez da marca não a recebe (1.7.1).
+   */
+  function markAnswered(acc, replyTo, box) {
     withWork(acc, 'respondida', async (client) => {
       const lock = await lockFolder(client, replyTo.folder);
       try {
@@ -3671,7 +3698,7 @@ function createEngine({ send, env = {} } = {}) {
       } finally {
         lock.release();
       }
-    }).then(
+    }, { box }).then(
       () => emitChanged(acc, replyTo.folder),
       (err) => acc.log(`marcar como respondida falhou (${err instanceof MailError ? err.code : logCodes(err)})`),
     );

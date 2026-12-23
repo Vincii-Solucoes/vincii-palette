@@ -165,6 +165,10 @@
 //      B ("Projetos" de B intacta); execução sem caixa, com caixa
 //      malformada ou sem o número de subpastas = invalid sem comando; mais subpastas agora do que o plano mostrou =
 //      canceled sem DELETE; com a caixa de agora, apaga; log só com o código.
+//  68. (1.7.1) Pedidos que esperavam a vez na fila (uma busca lenta na frente) quando a conta troca de servidor ou de
+//      usuário (no mesmo servidor): abrir, marcar, etiquetar, mover, desfazer, apagar de vez, marcar a pasta como lida, criar e renomear pasta,
+//      encaminhar (no Enviar e no agendar) = 'stale' sem comando nenhum em B; a marca de respondida também não vai; o
+//      encaminhar não sai pelo SMTP; se só a senha muda, tudo roda na mesma caixa.
 // Servidor IMAP falso: MOVE/UID MOVE, COPY/UID COPY, STORE/UID STORE, EXPUNGE/UID EXPUNGE, CREATE/RENAME/DELETE,
 // SUBSCRIBE; opções para recusas, atrasos e ganchos (onMove, onCopy, folderReplies, maxLine, hangSubscribe, searchNo;
 // esvaziar: selectReadOnly, dropExpungeOnce, expungeNoop, throttleStoreOnce, onStore, storeDelayPerUid; mover: COPYUID
@@ -3414,6 +3418,87 @@ async function smtpHintCase(cert) {
   smtp.close();
 }
 
+async function queuedBoxCase(cert) {
+  console.log('== 68. pedidos que esperavam a vez na fila quando a conta muda de caixa (1.7.1): nada roda em B; só a senha muda = roda em A');
+  const rawOf = (tag) => ['Subject: Fila-68', 'From: Ana <ana@palette.test>', 'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary="b68"', '', '--b68', 'Content-Type: text/plain', '', 'oi', '--b68', `Content-Type: application/pdf; name="${tag}.pdf"`, `Content-Disposition: attachment; filename="${tag}.pdf"`, 'Content-Transfer-Encoding: base64', '', 'JVBERi0=', '--b68--', ''].join('\r\n');
+  const CHANGING = /^(?:UID )?(?:STORE|MOVE|COPY|EXPUNGE)$|^(?:CREATE|RENAME|DELETE|SUBSCRIBE)$/; // o APPEND da cópia em Enviados à parte
+  const changes = (imap) => imap.log.filter((e) => CHANGING.test(String(e.cmd))).map((e) => e.line || e.cmd);
+  /** Uma busca lenta segura a fila; os pedidos entram atrás dela e a conta muda antes da vez deles. */
+  const run = async (id, reconfigure) => {
+    const a = createImapServer({ ...cert, searchDelay: { folder: 'INBOX', ms: 2500 }, extraFolders: ['Notas-68', 'Destino-68'] });
+    const b = createImapServer({ ...cert, extraFolders: ['Notas-68', 'Destino-68'] });
+    const smtp = createSmtpServer(cert);
+    await a.listen();
+    await b.listen();
+    await smtp.listen();
+    for (let i = 0; i < 4; i++) {
+      a.add('INBOX', { subject: 'Fila-68 A', raw: rawOf('daCaixaA') });
+      b.add('INBOX', { subject: 'Fila-68 B', raw: rawOf('daCaixaB') });
+    }
+    check(`68 ${id}: online em A`, await startAccount(id, accountConfig(cert, a, smtp)), statesOf(id));
+    // O "Desfazer" leva a UIDVALIDITY e a caixa de A, como as que o mover devolve
+    const listed = await screen('list', { account: id, folder: 'INBOX', limit: 50 });
+    const { uidValidity: validity, box } = listed.value;
+    const mark = events.length;
+    const busy = screen('search', { account: id, folder: 'INBOX', query: 'abc', limit: 50 });
+    check(`68 ${id}: a busca segura a fila`, !!(await waitFor(() => searchesOf(a) >= 1, 5000, 20)));
+    const dir = path.join(SCRATCH, `fila-68-${id}`);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const P = { account: id, folder: 'INBOX', uids: [1] };
+    const until = () => Date.now() + 235000;
+    // A resposta sai já pelo SMTP; a marca de respondida é que espera a vez
+    const reply = await call('send', { account: id, message: message('Re: Fila-68', { replyTo: { folder: 'INBOX', uid: 2 } }), deadline: until() });
+    const asked = {
+      open: screen('open', { account: id, folder: 'INBOX', uid: 1 }),
+      setFlags: screen('setFlags', { ...P, add: ['\\Flagged'], remove: [] }),
+      setTags: screen('setTags', { ...P, add: ['palette_fila'], remove: [] }),
+      markFolderRead: screen('markFolderRead', { account: id, folder: 'INBOX' }),
+      createFolder: screen('createFolder', { account: id, name: 'Fila-68 nova', parent: null }),
+      renameFolder: screen('renameFolder', { account: id, folder: 'Notas-68', name: 'Notas-68 b' }),
+      forward: call('send', { account: id, message: message('Enc: Fila-68', { forward: { folder: 'INBOX', uid: 3 } }), deadline: until() }),
+      stageForward: call('stageForward', { account: id, folder: 'INBOX', uid: 3, first: 1, dir, maxBytes: 25 * 1024 * 1024, deadline: Date.now() + 58000 }, 60000),
+      move: screen('move', { ...P, to: { folder: 'Destino-68' } }),
+      deleteForever: screen('deleteForever', { ...P, uids: [2] }),
+      undo: screen('move', { ...P, uids: [4], to: { folder: 'Destino-68' }, uidValidity: validity, box }),
+    };
+    await delay(150);
+    const before = changes(a).length;
+    const conf = await reconfigure({ a, b, smtp });
+    const res = {};
+    for (const [k, p] of Object.entries(asked)) res[k] = await p;
+    await busy;
+    await delay(600); // a marca de respondida não tem resposta
+    return { a, b, smtp, mark, dir, reply, before, conf, res, sent: smtp.messages.map(String).join(''), logs: logsOf(id, mark), done: async () => {
+      await call('forget', { account: id });
+      a.close();
+      b.close();
+      smtp.close();
+    } };
+  };
+  const codes = (res) => Object.fromEntries(Object.entries(res).map(([k, r]) => [k, r.ok ? 'ok' : r.error.code]));
+  // (a) outro servidor; (b) só o usuário muda, no mesmo servidor (A): a caixa também é outra
+  for (const [what, id] of [['outro servidor', 'fila-servidor'], ['outro usuário no mesmo servidor', 'fila-usuario']]) {
+    const r = await run(id, ({ a, b, smtp }) => {
+      const cfg = accountConfig(cert, id === 'fila-usuario' ? a : b, smtp);
+      if (id === 'fila-usuario') cfg.imap.user = 'outra';
+      return call('configure', { account: id, config: cfg, secret: { password: 'senha-de-teste' } });
+    });
+    const c = codes(r.res);
+    check(`68 ${what}: os pedidos da fila são recusados com 'stale'`, r.conf.ok && r.reply.ok && r.before === 0 && Object.values(c).every((x) => x === 'stale'), { conf: describe(r.conf), reply: describe(r.reply), codes: c });
+    check(`68 ${what}: nada muda em nenhum dos dois servidores (nem a marca de respondida)`, changes(r.b).length === 0 && r.b.appends === 0 && changes(r.a).length === 0 && [r.a, r.b].every((x) => x.folders.get('INBOX').msgs.length === 4 && x.folders.get('INBOX').msgs.every((m) => m.flags.size === 0)) && r.b.folders.has('Notas-68'), { b: changes(r.b), a: changes(r.a) });
+    check(`68 ${what}: o encaminhar não sai (só a resposta foi ao SMTP) e diz que a mensagem não foi enviada; nenhum anexo de B é copiado`, r.smtp.accepted === 1 && !/daCaixa/.test(r.sent) && /A mensagem não foi enviada\.$/.test(r.res.forward.ok ? '' : r.res.forward.error.message) && fs.readdirSync(r.dir).length === 0, { accepted: r.smtp.accepted, forward: describe(r.res.forward), dir: fs.readdirSync(r.dir) });
+    check(`68 ${what}: o "Desfazer" que esperava a vez diz que não dá mais para desfazer`, !r.res.undo.ok && r.res.undo.error.message === 'Não dá mais para desfazer: a conta mudou de servidor ou de usuário.', describe(r.res.undo));
+    check(`68 ${what}: log só com o rótulo e o código`, r.logs.includes('mover: stale (caixa)') && r.logs.includes('marcar como respondida falhou (stale)') && !r.logs.some((l) => /Fila-68|Notas-68|daCaixa/.test(l)), r.logs.filter((l) => /stale/.test(l)));
+    await r.done();
+  }
+  // Controle: só a senha muda (a mesma caixa): os pedidos da fila rodam em A
+  const r = await run('fila-senha', ({ a, smtp }) => call('configure', { account: 'fila-senha', config: accountConfig(cert, a, smtp), secret: { password: 'outra-senha-de-teste' } }));
+  const c = codes(r.res);
+  const inbox = r.a.folders.get('INBOX').msgs;
+  check('68 (controle) só a senha muda: nenhum pedido vira stale; a estrela, o mover, a pasta nova, o renomear, a resposta e o encaminhar valem em A', r.conf.ok && !Object.values(c).includes('stale') && c.setFlags === 'ok' && c.move === 'ok' && c.createFolder === 'ok' && c.renameFolder === 'ok' && c.forward === 'ok' && c.stageForward === 'ok' && c.deleteForever === 'ok' && c.undo === 'ok' && inbox.map((m) => m.uid).join() === '3' && r.a.folders.get('Destino-68').msgs.length === 2 && /daCaixaA\.pdf/.test(r.sent) && r.smtp.accepted === 2 && !r.logs.some((l) => /stale/.test(l)), { conf: describe(r.conf), codes: c, uids: inbox.map((m) => m.uid), logs: r.logs.filter((l) => /respondida|stale/.test(l)) });
+  await r.done();
+}
+
 async function main() {
   let cert;
   try {
@@ -3425,7 +3510,7 @@ async function main() {
   unitChecks();
   // MAIL_EDGE_ONLY=2,5 roda só esses casos (depuração)
   const only = (process.env.MAIL_EDGE_ONLY || '').split(',').filter(Boolean);
-  const cases = [poisonCase, ownConnectionCase, connectionLimitCase, appendDropCase, answeredOrderCase, tempFailCase, copyLoginTempFailCase, copyAfterReconfigureCase, queuedCopyAfterReconfigureCase, reconfigureDuringSmtpCase, (c) => sameServerReconfigureCase(c, 'senha'), (c) => sameServerReconfigureCase(c, 'smtp'), byeCase, noListStatusCase, isolationCase, cursorFallbackCase, commandRefusalCase, rawNameCase, byeSearchCase, listStatusRefusedCase, searchPagingCase, unsupportedCase, attachmentsSearchCase, folderCrudCase, folderCourierCase, folderGmailCase, folderRaceCase, folderReviewCase, tagsStoreCase, tagsRefusedCase, contactsSeedCase, filterPagingCase, threadHeadersCase, threadRefusedCase, threadGmailCase, threadSlowSentCase, contactExactCase, attachmentShapesCase, threadCapCase, threadEmptySubjectCase, relatedNullCase, seedWindowCase, lowPriorityCase, tagKeywordsCase, signatureMimeCase, signatureTooBigCase, signatureRestartCase, findSentCase, stageForwardCase, smtpHintCase, gmailSystemCase, gmailRootElsewhereCase, attachmentCacheCase, emptyUidplusCase, emptyNoUidplusCase, emptyBigCase, emptyRefusalsCase, moveMapCase, moveStaleCase, moveManyCase, moveGmailAllCase, emptyBoxCase, undoBoxCase, undoDuringEmptyCase, deleteForeverStaleCase, emptyMidFailCase, deleteFolderBoxCase];
+  const cases = [poisonCase, ownConnectionCase, connectionLimitCase, appendDropCase, answeredOrderCase, tempFailCase, copyLoginTempFailCase, copyAfterReconfigureCase, queuedCopyAfterReconfigureCase, reconfigureDuringSmtpCase, (c) => sameServerReconfigureCase(c, 'senha'), (c) => sameServerReconfigureCase(c, 'smtp'), byeCase, noListStatusCase, isolationCase, cursorFallbackCase, commandRefusalCase, rawNameCase, byeSearchCase, listStatusRefusedCase, searchPagingCase, unsupportedCase, attachmentsSearchCase, folderCrudCase, folderCourierCase, folderGmailCase, folderRaceCase, folderReviewCase, tagsStoreCase, tagsRefusedCase, contactsSeedCase, filterPagingCase, threadHeadersCase, threadRefusedCase, threadGmailCase, threadSlowSentCase, contactExactCase, attachmentShapesCase, threadCapCase, threadEmptySubjectCase, relatedNullCase, seedWindowCase, lowPriorityCase, tagKeywordsCase, signatureMimeCase, signatureTooBigCase, signatureRestartCase, findSentCase, stageForwardCase, smtpHintCase, gmailSystemCase, gmailRootElsewhereCase, attachmentCacheCase, emptyUidplusCase, emptyNoUidplusCase, emptyBigCase, emptyRefusalsCase, moveMapCase, moveStaleCase, moveManyCase, moveGmailAllCase, emptyBoxCase, undoBoxCase, undoDuringEmptyCase, deleteForeverStaleCase, emptyMidFailCase, deleteFolderBoxCase, queuedBoxCase];
   for (const [i, fn] of cases.entries()) {
     if (only.length && !only.includes(String(i + 1))) continue;
     // Um caso que quebra (versão antiga sem um comando, servidor falso que não responde…) não impede os outros
@@ -3437,7 +3522,7 @@ async function main() {
   }
   // Privacidade: nada de senha, assunto ou texto nos logs do motor
   const logs = events.filter((e) => e.name === 'log').map((e) => String(e.data && e.data.message));
-  const leaks = logs.filter((l) => /senha-de-teste|Envenenada|Cópia lenta|Cópia passageira|Cópia trocada|Cópia mesmo|Original|Texto do teste|Linha comprida|bruno@|fulano@|Temporary|Maximum number|Internal error|danificada|Orçamento|Relatórios|Etiqueta-|P&D|Pagina|Cursor \d|Tudo recusado|Busca \d|paginada|Sem etiqueta|Anexo gmail|Anexo \d|palette_|seis@|raiz@|Clientes|Projetos|Notas|Fantasma|Proibida|Rotulo|Lenta|Marcada|Chegou agora|Folha|Contas|Velha|Chegou na mae|Na filha|Chegou durante|Boletins|Arquivo 2026|Chegou no meio|Depois do plano|Grupo|Rot\b|Enviada-|Filtro-|Carla|Diego|erica@|carla@|diego@|Reuniao|Golpe|Outro assunto|Assunto mudou|quinta|conv\.test|1790000000000000001|mariana|joana|Para a Ana|Cco Ana|De Ana|Nome Ana|evil\.test|Golpista|Cadeia|Chamado|Alerta \d|ruido\.test|dest\d+@|Pessoa \d|Livre-44|Rodape-|Ana Souza|Financeiro|vincii\.test|Agendada-|Encaminhar-49|relatorio|notas de teste|notas\.txt|logo49|quota exceeded|Greylisted|User unknown|rate limit|@palette\.test>|Fornecedores|Prioridade|Cache-53|cache53|cache-53|Lixo|Velhas|Chegou depois|Ja apagada|Chegou no STORE|Entrada 5\d|Golpe 54|Golpe n|Nao existe|Mover-\d|Gmail-61|Caixa-62|Desfazer-63|Nova-65|Caixa-67|Projetos-67/i.test(l));
+  const leaks = logs.filter((l) => /senha-de-teste|Envenenada|Cópia lenta|Cópia passageira|Cópia trocada|Cópia mesmo|Original|Texto do teste|Linha comprida|bruno@|fulano@|Temporary|Maximum number|Internal error|danificada|Orçamento|Relatórios|Etiqueta-|P&D|Pagina|Cursor \d|Tudo recusado|Busca \d|paginada|Sem etiqueta|Anexo gmail|Anexo \d|palette_|seis@|raiz@|Clientes|Projetos|Notas|Fantasma|Proibida|Rotulo|Lenta|Marcada|Chegou agora|Folha|Contas|Velha|Chegou na mae|Na filha|Chegou durante|Boletins|Arquivo 2026|Chegou no meio|Depois do plano|Grupo|Rot\b|Enviada-|Filtro-|Carla|Diego|erica@|carla@|diego@|Reuniao|Golpe|Outro assunto|Assunto mudou|quinta|conv\.test|1790000000000000001|mariana|joana|Para a Ana|Cco Ana|De Ana|Nome Ana|evil\.test|Golpista|Cadeia|Chamado|Alerta \d|ruido\.test|dest\d+@|Pessoa \d|Livre-44|Rodape-|Ana Souza|Financeiro|vincii\.test|Agendada-|Encaminhar-49|relatorio|notas de teste|notas\.txt|logo49|quota exceeded|Greylisted|User unknown|rate limit|@palette\.test>|Fornecedores|Prioridade|Cache-53|cache53|cache-53|Lixo|Velhas|Chegou depois|Ja apagada|Chegou no STORE|Entrada 5\d|Golpe 54|Golpe n|Nao existe|Mover-\d|Gmail-61|Caixa-62|Desfazer-63|Nova-65|Caixa-67|Projetos-67|Fila-68|Notas-68|Destino-68|daCaixa/i.test(l));
   check('logs do motor sem senha nem conteúdo', leaks.length === 0, leaks.slice(0, 3));
   const r = await call('shutdown', {}, 5000);
   check('shutdown', r.ok, describe(r));

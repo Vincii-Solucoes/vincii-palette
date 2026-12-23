@@ -213,7 +213,12 @@ PALETTE_SMOKE_MAIL=127.0.0.1:1993:1143:1465:1587 PALETTE_MAIL_FAKE_SAFESTORAGE=1
     nem UNSUBSCRIBE em B (só o `LIST "" ""` do imapflow ao conectar; "Projetos" e a subpasta de B ficam); execução
     sem caixa, com caixa malformada ou sem `subfolders` (ou fora do formato) = `invalid` sem comando; uma subpasta
     criada depois do plano = `canceled` sem MOVE nem DELETE; com o plano de agora, apaga; o log só com
-    `apagar pasta: canceled (caixa)` e `(subpastas)`. Os casos 24–28 levam `subfolders` e a caixa de agora (`boxNow`).
+    `apagar pasta: canceled (caixa)` e `(subpastas)`. Os casos 24–28 levam `subfolders` e a caixa de agora (`boxNow`);
+  - (1.7.1) os pedidos que esperavam a vez na fila quando a conta troca de servidor ou de usuário (caso 68, com uma busca
+    lenta na frente; o usuário trocado no mesmo servidor também): abrir, marcar, etiquetar, mover, desfazer, apagar de
+    vez, marcar a pasta como lida, criar e renomear pasta e os anexos do original no encaminhar (Enviar e agendar) =
+    `stale` sem comando nenhum na caixa nova, o "Desfazer" com o texto dele; a marca de respondida
+    não vai, o encaminhar não sai pelo SMTP e nada é copiado; se só a senha muda, tudo roda na mesma caixa.
 
   O servidor IMAP falso entende MOVE/COPY/STORE/EXPUNGE por UID e por número, e tem ganchos (`onMove`, `onCopy`,
   `folderReplies` com atraso, `maxLine`, `hangSubscribe`, `searchNo`, `storeReply`, `dropKeywords`; `threadSearch`
@@ -322,7 +327,8 @@ PALETTE_SMOKE_MAIL=127.0.0.1:1993:1143:1465:1587 PALETTE_MAIL_FAKE_SAFESTORAGE=1
   `mail:info` só no smoke e com `PALETTE_MAIL_BATCH_CHUNK` inteiro de 1 a 500), a caixa (seção 23: `uidValidity` e
   `box` no mover e no apagar de vez, `uidValidity` sem `box` e caixa malformada = `invalid` sem RPC, o `stale` do
   apagar de vez sem `detail`, só o `detail.deleted` inteiro chega à tela como `error.deleted`, `mail:info.box` = a
-  fórmula do `boxKey` do motor e editar o servidor manda o evento `account` com a caixa nova) e o apagar pasta preso à
+  fórmula do `boxKey` do motor, editar o servidor manda o evento `account` com a caixa nova e, na 1.7.1, o clique numa
+  notificação de antes da troca abre só a Entrada) e o apagar pasta preso à
   caixa (seção 24, revisão W3: o plano vai só com `{ folder, dryRun }` e volta com a caixa; a execução leva exatamente
   `expect`, `mode`, `subfolders` e `box`; sem caixa, caixa malformada — maiúsculas, 15 ou 17, número, null —, sem
   `subfolders` ou com ela fora do formato — texto, fração, negativa, acima de 10 milhões, null — = `invalid` sem RPC;
@@ -349,8 +355,10 @@ PALETTE_SMOKE_MAIL=127.0.0.1:1993:1143:1465:1587 PALETTE_MAIL_FAKE_SAFESTORAGE=1
   em Enviados — achou = enviado; não achou, mesmo com `sentSaved`, = incerto sem reenviar (`resent` gravado, vale
   na partida seguinte); sem outra versão reenvia uma vez com o mesmo Message-ID. Na 1.7 (grupo 16): a resposta
   agendada de uma conta que trocou de servidor ou de usuário sai sem o `replyTo` da caixa de antes (Enviar agora,
-  também na fila sem conexão, Reagendar, Editar e o × do editor), com o In-Reply-To; sem troca, vai com ele. Leva
-  menos de 20 s.
+  também na fila sem conexão, Reagendar, Editar e o × do editor), com o In-Reply-To; sem troca, vai com ele. Na 1.7.1
+  (grupo 17): a conta que troca durante as cópias do agendar deixa a resposta com o servidor de antes (espera a pessoa
+  e sai sem o `replyTo`, também regravada pelo editor, para depois ou já) e recusa o encaminhar, sem nada no disco; e o "Conferir em
+  Enviados" depois da troca não diz "não está". Leva menos de 20 s.
   `MAIL_SCHEDULER_ROOT=<pasta com src/>` testa outra versão.
 - `signature-test.js` (Electron, sem `ELECTRON_RUN_AS_NODE`): a assinatura sem servidor nem conta, numa janela
   escondida. O limpador (`src/mail/signature.js`, htmlparser2): fixtures de mXSS e do Outlook (script, `on*`,
@@ -533,7 +541,11 @@ PALETTE_SMOKE_MAIL=127.0.0.1:1993:1143:1465:1587 PALETTE_MAIL_FAKE_SAFESTORAGE=1
   da troca fecha o modal com o erro (106); o "Apagar de vez?" do lote fecha na troca, avisa na corrida e na troca
   enquanto resolve as conversas, e nenhum `deleteForever` sai (107); encaminhar, responder e responder a todos com o
   "Descartar o rascunho atual?" aberto durante a troca abrem o editor já sem o original, com o aviso (108); e o
-  "Nova pasta…" do "Mover para…" com a troca na recarga das pastas cria e não move nada (109).
+  "Nova pasta…" do "Mover para…" com a troca na recarga das pastas cria e não move nada (109). Na 1.7.1 (110): a ação
+  numa conversa inteira (teclas, menu da linha, arrastar, Apagar de vez) com a troca enquanto o motor procura a conversa
+  não manda nada e avisa uma vez, também com a busca recusada e na seleção de várias conversas; o menu aberto na hora
+  da troca fecha e o arrasto em curso não vale; e (111) a única conversa da lista apagada, arquivada ou marcada como
+  spam logo depois de abrir vai inteira, também com as mensagens que a lista não mostra.
   A correção do horário de verão (42) e o ↓ no salto (45) só rodam num fuso com horário de
   verão: `TZ=America/New_York MAIL_SCREEN_ONLY=42,45` (no fuso padrão aparece um INFO). Leva cerca de 13 min.
   Com a máquina carregada (bateria, outros apps) chegou a ~1 h, e o 63 pode reprovar só por tempo (o processo do corpo

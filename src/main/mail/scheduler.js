@@ -81,6 +81,7 @@ const TEXT = {
   // "Envio não confirmado" só sai de novo pela pergunta da tela (o pedido vem com anyway)
   confirm: 'O envio anterior desta mensagem pode ter chegado. Confirme antes de enviar de novo.',
   unconfirmed: 'Ainda não deu para conferir se esta mensagem saiu.',
+  forwardMoved: 'A conta mudou de servidor ou de usuário enquanto os anexos do original eram copiados. Confira a mensagem e agende de novo.',
 };
 
 const isUuid = (v) => typeof v === 'string' && UUID_RE.test(v);
@@ -562,6 +563,13 @@ function createScheduler(o) {
     if (when.error) return { ok: false, error: when.error };
     if (!editing && jobs.size + building.size >= MAX_JOBS) return fail('invalid', TEXT.limit);
     const sigRev = p.sigRev === null ? null : typeof p.sigRev === 'string' && p.sigRev.length <= 40 ? p.sigRev : undefined;
+    // O servidor de agora (1.7.1): a conta pode trocar durante as cópias, e o replyTo (pasta + UID) é da caixa de antes.
+    // O agendado fica com a chave antiga: na hora espera a pessoa, e o que ela mandar sai sem o replyTo (dropStaleReply)
+    const key = o.serverKey(id);
+    const moved = () => {
+      const current = o.serverKey(id);
+      return !!(key && current && current !== key);
+    };
     const prepared = o.prepare(id, p.message, { sigRev });
     if (prepared.error) return { ok: false, error: prepared.error };
     const m = prepared.params.message;
@@ -632,7 +640,10 @@ function createScheduler(o) {
       // Encaminhar: os anexos do original vêm do servidor agora (arquivar o original muda a UID dele)
       let forwarded = !!(editing && editing.forwarded);
       if (m.forward) {
+        // Na caixa nova a mesma pasta + UID é outra mensagem: nunca copiar os anexos dela (antes nem durante a cópia)
+        if (moved()) return fail('canceled', TEXT.forwardMoved);
         const staged = await o.rpc('stageForward', { account: id, folder: m.forward.folder, uid: m.forward.uid, dir: tmp, first: n, maxBytes: MAX_JOB_BYTES - bytes - sigBytes, deadline: now() + stageTimeout - 2000 }, stageTimeout);
+        if (moved()) return fail('canceled', TEXT.forwardMoved);
         if (!staged.ok) return { ok: false, error: staged.error };
         const list = (staged.value && staged.value.files) || [];
         if (Array.isArray(list) && files.length + list.length > MAX_FILES) return fail('invalid', TEXT.tooMany);
@@ -646,7 +657,7 @@ function createScheduler(o) {
         id: jobId,
         dir: path.join(root, jobId),
         account: id,
-        serverKey: o.serverKey(id),
+        serverKey: key,
         createdAt: editing ? editing.createdAt : t,
         sendAt: when.now ? t : when.at,
         state: 'scheduled',
@@ -990,7 +1001,8 @@ function createScheduler(o) {
   /**
    * Conferir em Enviados (o envio pode ter saído). Automático: saiu = pronto; não está num servidor que grava a cópia
    * sozinho = manda de novo com o mesmo Message-ID (uma vez); o resto = 'uncertain'. manual ("Conferir em Enviados"):
-   * nunca manda; devolve { found }.
+   * nunca manda; devolve { found }. A conta que mudou de servidor ou de usuário (1.7.1): "não está" na caixa de agora não
+   * diz nada da que enviou = { found: null, moved: true }; "está" continua valendo.
    */
   async function verify(job, { manual = false } = {}) {
     // O servidor ou o usuário da conta mudou depois do envio interrompido: a caixa nova não diz se a antiga mandou, e
@@ -1016,7 +1028,8 @@ function createScheduler(o) {
     const r = await o.rpc('findSent', { account: job.account, messageId: job.message.messageId, deadline: now() + findTimeout - 2000 }, findTimeout);
     if (jobs.get(job.id) !== job) return { found: null };
     const v = r.ok && r.value && typeof r.value === 'object' ? r.value : {};
-    const found = r.ok ? (v.found === true ? true : v.found === false ? false : null) : null;
+    const moved = manual && v.found === false && serverChanged(job);
+    const found = r.ok && !moved ? (v.found === true ? true : v.found === false ? false : null) : null;
     log(`${label(job)} agendado conferido em Enviados resultado=${found === true ? 'saiu' : found === false ? 'não está' : v.inFlight ? 'em andamento' : 'indefinido'}`);
     if (v.inFlight && !manual) {
       job.verify = true;
@@ -1042,7 +1055,7 @@ function createScheduler(o) {
       save(job);
       if (!manual) notifyFailure(job, TEXT.uncertain);
     } else save(job);
-    return { found };
+    return moved ? { found, moved } : { found };
   }
 
   /** Um agendado na hora (trava, fila da conta). */
@@ -1198,7 +1211,7 @@ function createScheduler(o) {
         const r = await run(job, { check: true }).catch(() => null);
         const found = r && r.ok && r.value ? r.value.found : null;
         if (r && r.ok && r.value && r.value.offline) return fail('offline', 'Sem conexão com o servidor agora.');
-        return { ok: true, value: { found: found === true ? true : found === false ? false : null } };
+        return { ok: true, value: { found: found === true ? true : found === false ? false : null, ...(r && r.ok && r.value && r.value.moved === true ? { moved: true } : {}) } };
       }
       case 'edit':
       case 'cancel': {

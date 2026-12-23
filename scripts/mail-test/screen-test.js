@@ -299,6 +299,13 @@
 //      troca, leva; Cancelar mantém o rascunho.
 // 109. "Mover para…" → "Nova pasta…" × troca de caixa durante a recarga das pastas (a pasta já criada): nenhum move sai e
 //      o aviso diz que a conta mudou; sem troca, cria e move.
+// 1.7.1 (w6-tela-1):
+// 110. Ação numa conversa inteira (E, U, V, Delete, L, menu da linha, arrastar, Apagar de vez na Lixeira) × troca de
+//      caixa enquanto o motor procura a conversa (respondendo ou recusando): nenhum move, setFlags, setTags nem
+//      deleteForever, sem pergunta e com um aviso só; o menu aberto na hora da troca fecha; sem troca, vão as três.
+//      Também a seleção de várias conversas (para na que estava pedindo) e o arrasto em curso (o soltar não vale).
+// 111. A única conversa da lista apagada, arquivada ou marcada como spam logo depois de abrir (antes dos 300 ms) vai
+//      inteira, também com as mensagens que a lista não mostra.
 // Imprime PASS/FAIL por conferência; código de saída ≠ 0 se alguma falhar. Leva cerca de 14 min.
 const fs = require('node:fs');
 const os = require('node:os');
@@ -2093,6 +2100,7 @@ async function scenario32() {
   await openConvRow();
   let mark = calls.length;
   await key('u', {}, 'body');
+  await sleep(250); // o pedido sai alguns instantes depois do gesto
   await settle();
   const seen = callsOf('setFlags', mark).pop();
   check('U: lida/não lida em todas as desta pasta (a 9 do motor também; Enviados não)', !!seen && seen.params.folder === 'INBOX' && seen.params.uids.slice().sort((a, b) => a - b).join(',') === '9,11,13,15' && JSON.stringify(seen.params.remove) === '["\\\\Seen"]', seen && seen.params);
@@ -2292,11 +2300,13 @@ async function scenario35() {
     const first = await menuItems();
     let mark = calls.length;
     await menuPick('Trabalho');
+    await sleep(250); // o pedido sai alguns instantes depois do gesto
     await settle();
     const put = callsOf('setTags', mark).pop();
     const second = await menuItems();
     mark = calls.length;
     await menuPick('Trabalho');
+    await sleep(250); // o pedido sai alguns instantes depois do gesto
     await settle();
     const take = callsOf('setTags', mark).pop();
     await key('Escape');
@@ -3298,7 +3308,7 @@ function schedFake(initial = []) {
           emit();
           return { ok: true, value: { id: j.id, sent: true } };
         case 'check':
-          return { ok: true, value: { found: false } };
+          return { ok: true, value: store.checkAnswer || { found: false } };
         default:
           return { ok: false, error: { code: 'invalid', message: 'Pedido inválido.' } };
       }
@@ -3543,6 +3553,11 @@ async function scenario43() {
   await click('#reader [data-saction="check"]');
   await settle(300);
   check('Conferir em Enviados: scheduledAction check e o resultado num aviso', callsOf('scheduledAction', c1).some((c) => c.params.action === 'check' && c.params.id === 'd') && (await smoke()).toasts.includes('Não está em Enviados.'), (await smoke()).toasts);
+  // A conta que mudou de servidor depois do envio (1.7.1): não diz que não está
+  store.checkAnswer = { found: null, moved: true };
+  await click('#reader [data-saction="check"]');
+  await settle(300);
+  check('Conferir em Enviados com a conta já em outro servidor: diz que não dá para conferir por aqui (1.7.1)', (await smoke()).toasts.includes('A conta mudou de servidor ou de usuário depois do envio: não dá para conferir por aqui.'), (await smoke()).toasts);
   await click('#reader [data-saction="sendAnyway"]');
   await sleep(200);
   const askAnyway = (await smoke()).modal;
@@ -8386,12 +8401,182 @@ async function scenario109() {
   check('109c (controle): sem troca, cria e move a 3 para a pasta nova', r.created === 1 && r.moves.length === 1 && arr(r.moves[0].uids) === arr([3]) && r.moves[0].to.folder === 'Nova' && !r.toasts.includes(CHANGED), r);
 }
 
+// 110. w6-tela-1 (1.7.1): as ações de uma conversa inteira × troca de caixa enquanto o motor procura a conversa
+async function scenario110() {
+  console.log('== 110. ação na conversa inteira × troca de caixa durante o thread: nada sai na conta nova, com um aviso só; sem troca, leva as três');
+  const CONV_GONE = 'A conta mudou de servidor ou de usuário. Nada foi feito na conversa.';
+  const UIDS = [10, 8, 3];
+  const ACTING = ['move', 'setFlags', 'setTags', 'deleteForever'];
+  const thread = { conversations: true, tags: MENU_TAGS };
+  /** folder com a conversa 10/8/3 numa linha só (fechada); o thread leva `slow` ms. */
+  const start = async ({ folder = 'INBOX', slow = 700, reject = false } = {}) => {
+    const data = { INBOX: { uids: [] }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } };
+    data[folder] = { uids: range(1, 10) };
+    const m = batchModel({ ...thread, data });
+    threadOn(m, folder, UIDS, 'ta');
+    m.wait.thread = slow;
+    if (reject) m.fail.thread = () => true;
+    await fresh(m);
+    if (folder !== 'INBOX') await openFolder(folder);
+    return m;
+  };
+  const openConv = async () => {
+    await click('#list .msg[data-uid="10"]');
+    await sleep(60); // antes dos 300 ms parados: a ação é que pede a conversa
+  };
+  const fromMenu = (label) => async () => {
+    await rowMenuAt(10);
+    await sleep(120);
+    await menuPick(label);
+  };
+  const pickBig = () => js(`(() => { const i = Array.from(document.querySelectorAll('#folder-pick-list .fpick-opt')).find((n) => n.dataset.path === 'Big'); if (i) i.click(); return !!i; })()`);
+  const withOpen = (k) => async () => {
+    await openConv();
+    await key(k, {}, '#list');
+  };
+  const ACTIONS = [
+    ['e', 'E com a conversa aberta', 'move', withOpen('e')],
+    ['u', 'U com a conversa aberta', 'setFlags', withOpen('u')],
+    ['v', 'V com a conversa aberta', 'move', async () => {
+      await withOpen('v')();
+      await sleep(250);
+      await pickBig();
+    }],
+    ['del', 'Delete com a conversa aberta', 'move', withOpen('Delete')],
+    ['l', 'L com a conversa aberta', 'setTags', async () => {
+      await withOpen('l')();
+      await sleep(120);
+      await menuPick('Trabalho');
+    }],
+    ['read', 'menu da linha, Marcar como não lida', 'setFlags', fromMenu('Marcar como não lida')],
+    ['star', 'menu da linha, Marcar com estrela', 'setFlags', fromMenu('Marcar com estrela')],
+    ['tag', 'menu da linha, etiqueta', 'setTags', fromMenu('Trabalho')],
+    ['move', 'menu da linha, Mover para…', 'move', async () => {
+      await fromMenu('Mover para…')();
+      await sleep(250);
+      await pickBig();
+    }],
+    ['trash', 'menu da linha, Apagar', 'move', fromMenu('Apagar')],
+    ['drag', 'arrastar a linha para Big', 'move', async () => {
+      await dragFrom(10);
+      await dropOn('Big');
+    }],
+    ['forever', 'na Lixeira, menu da linha, Apagar de vez', 'deleteForever', fromMenu('Apagar de vez'), 'Trash'],
+  ];
+  const run = async (act, { swap = true, reject = false, folder = 'INBOX' } = {}) => {
+    const m = await start({ folder, reject });
+    const mark = calls.length;
+    await act();
+    const pending = await waitUntil(async () => (m.inflight.thread || 0) > 0, 2000);
+    if (swap) {
+      await sleep(60);
+      swapBox(m);
+    }
+    await waitUntil(async () => !(m.inflight.thread || 0), 3000);
+    await after();
+    const modal = (await smoke()).modal;
+    if (modal === 'confirm') {
+      await click('#confirm-ok');
+      await after();
+    }
+    const acted = calls.slice(mark).filter((c) => ACTING.includes(c.method));
+    return { pending, modal, acted: acted.map((c) => [c.method, sortNum(c.params.uids)]), toasts: (await toastsOf()).map((t) => t.text) };
+  };
+  for (const [tag, what, method, act, folder] of ACTIONS) {
+    let r = await run(act, { folder });
+    check(`110 ${tag}: ${what} e a troca: nenhum pedido que muda algo, sem pergunta, um aviso só ("${CONV_GONE}")`, r.pending && r.acted.length === 0 && r.modal === null && arr(r.toasts) === arr([CONV_GONE]), r);
+    r = await run(act, { folder, swap: false });
+    check(`110 ${tag} (controle): sem troca, um ${method} com a conversa inteira (3, 8 e 10)`, r.pending && r.acted.length === 1 && r.acted[0][0] === method && arr(r.acted[0][1]) === arr([3, 8, 10]) && !r.toasts.includes(CONV_GONE), r);
+  }
+  // O thread que falha (a conexão caiu com a troca): antes a ação ia com as UIDs da tela
+  for (const tag of ['e', 'trash', 'forever']) {
+    const [, what, , act, folder] = ACTIONS.find((a) => a[0] === tag);
+    const r = await run(act, { folder, reject: true });
+    check(`110 ${tag}, com o thread recusado: ${what} e a troca: nada sai e só o aviso da conta`, r.pending && r.acted.length === 0 && r.modal === null && arr(r.toasts) === arr([CONV_GONE]), r);
+  }
+  const partial = await run(ACTIONS[0][3], { swap: false, reject: true });
+  check('110 e (controle), com o thread recusado e sem troca: avisa e arquiva as que aparecem', partial.acted.length === 1 && partial.acted[0][0] === 'move' && partial.toasts.some((t) => /^Não foi possível carregar a conversa inteira/.test(t)), partial);
+  // O menu aberto na hora da troca fecha (o da linha e o de etiquetas, que fica aberto depois de cada escolha)
+  for (const [what, open] of [['da linha', () => rowMenuAt(10)], ['de etiquetas', withOpen('l')]]) {
+    const m = await start({ slow: 50 });
+    await open();
+    await sleep(200);
+    const before = !!(await smoke()).menu;
+    const mark = calls.length;
+    swapBox(m);
+    await after();
+    const left = await menuPick('Trabalho');
+    await after();
+    check(`110 menu ${what} aberto na troca: fecha e nada é marcado`, before && (await smoke()).menu === null && left === false && callsOf('setTags', mark).length === 0, { before, left });
+  }
+  // A seleção de várias conversas (o lote resolve uma de cada vez): a troca no meio para ali, com um aviso só
+  for (const [k, reject] of [['e', false], ['e', true], ['u', true]]) {
+    const m = batchModel({ ...thread });
+    threadOn(m, 'INBOX', [10, 8, 3], 'ta');
+    threadOn(m, 'INBOX', [9, 7], 'tb');
+    m.wait.thread = 700;
+    if (reject) m.fail.thread = () => true;
+    await fresh(m);
+    await realClick(10, ['meta']);
+    await realClick(9, ['meta']);
+    const mark = calls.length;
+    await key(k, {}, '#list');
+    await waitUntil(async () => (m.inflight.thread || 0) > 0, 2000);
+    swapBox(m);
+    await waitUntil(async () => !(m.inflight.thread || 0), 3000);
+    await after();
+    const acted = calls.slice(mark).filter((c) => ACTING.includes(c.method)).length;
+    const toasts = (await toastsOf()).map((t) => t.text);
+    check(`110 lote (${k.toUpperCase()}, o thread ${reject ? 'recusado' : 'respondendo'}): uma conversa pedida, nada muda na conta nova e um aviso só, o da conta`, acted === 0 && callsOf('thread', mark).length === 1 && toasts.length === 1 && /A conta mudou/.test(toasts[0]), { acted, threads: callsOf('thread', mark).length, toasts });
+  }
+  // A troca no meio do arrasto: o soltar não vale mais (a mesma UID na lista nova é outra mensagem)
+  for (const [uid, what] of [[9, 'uma mensagem'], [10, 'uma conversa']]) {
+    for (const swap of [true, false]) {
+      const m = await start({ slow: 50 });
+      await dragFrom(uid);
+      const mark = calls.length;
+      if (swap) swapBox(m);
+      await after();
+      await dropOn('Big');
+      await after();
+      const moves = callsOf('move', mark).length;
+      check(`110 arrastar ${what}${swap ? ', a troca antes de soltar: nada se move' : ' (controle), sem troca: move'}`, moves === (swap ? 0 : 1), { moves });
+    }
+  }
+}
+
+// 111. A última linha da lista é uma conversa e a ação vem logo depois de abrir (1.7.1)
+async function scenario111() {
+  console.log('== 111. apagar, arquivar ou marcar como spam a única conversa da lista logo depois de abrir: vai inteira, também as que a lista não mostra');
+  for (const [k, what] of [['Delete', 'Delete'], ['e', 'E'], ['junk', 'o botão Spam']]) {
+    const m = batchModel({ conversations: true, data: { INBOX: { uids: [3, 8, 10] }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } } });
+    threadOn(m, 'INBOX', [10, 8, 3], 'ta');
+    // A lista (como a de um filtro) não traz a 3; o motor a conhece
+    const list = m.handlers.list;
+    m.handlers.list = async (p) => {
+      const r = await list(p);
+      if (r.ok && p.folder === 'INBOX') r.value.messages = r.value.messages.filter((x) => x.uid !== 3);
+      return r;
+    };
+    await fresh(m);
+    const mark = calls.length;
+    await click('#list .msg[data-uid="10"]');
+    if (k !== 'Delete') await waitUntil(async () => js('!!state.message'), 250);
+    const early = callsOf('thread', mark).length === 0;
+    if (k === 'junk') await click('#reader-actions [data-action="junk"]');
+    else await key(k, {}, '#list');
+    await after();
+    const moves = callsOf('move', mark).map((c) => sortNum(c.params.uids));
+    check(`111 ${what} antes dos 300 ms: a conversa vai inteira (3, 8 e 10), pedida ao motor`, early && arr(moves) === arr([[3, 8, 10]]) && callsOf('thread', mark).length >= 1, { early, moves });
+  }
+}
+
 async function main() {
   win = new BrowserWindow({ show: false, width: 1100, height: 700, webPreferences: { preload: path.join(ROOT, 'src/preload/mail.js'), contextIsolation: true, sandbox: true } });
   console.log(`== tela de: ${ROOT}`);
   // MAIL_SCREEN_ONLY=22,24 roda só esses cenários (depuração)
   const only = (process.env.MAIL_SCREEN_ONLY || '').split(',').filter(Boolean);
-  for (const scenario of [scenario1, scenario2, scenario3, scenario4, scenario5, scenario6, scenario7, scenario8, scenario9, scenario10, scenario11, scenario12, scenario13, scenario14, scenario15, scenario16, scenario17, scenario18, scenario19, scenario20, scenario21, scenario22, scenario23, scenario24, scenario25, scenario26, scenario27, scenario28, scenario29, scenario30, scenario31, scenario32, scenario33, scenario34, scenario35, scenario36, scenario37, scenario38, scenario39, scenario40, scenario41, scenario42, scenario43, scenario44, scenario45, scenario46, scenario47, scenario48, scenario49, scenario50, scenario51, scenario52, scenario53, scenario54, scenario55, scenario56, scenario57, scenario58, scenario59, scenario60, scenario61, scenario62, scenario63, scenario64, scenario65, scenario66, scenario67, scenario68, scenario69, scenario70, scenario71, scenario72, scenario72rest, scenario73, scenario74, scenario75, scenario76, scenario77, scenario78, scenario79, scenario80, scenario81, scenario82, scenario83, scenario90, scenario91, scenario92, scenario93, scenario94, scenario95, scenario96, scenario97, scenario98, scenario99, scenario100, scenario101, scenario102, scenario103, scenario104, scenario105, scenario106, scenario107, scenario108, scenario109]) {
+  for (const scenario of [scenario1, scenario2, scenario3, scenario4, scenario5, scenario6, scenario7, scenario8, scenario9, scenario10, scenario11, scenario12, scenario13, scenario14, scenario15, scenario16, scenario17, scenario18, scenario19, scenario20, scenario21, scenario22, scenario23, scenario24, scenario25, scenario26, scenario27, scenario28, scenario29, scenario30, scenario31, scenario32, scenario33, scenario34, scenario35, scenario36, scenario37, scenario38, scenario39, scenario40, scenario41, scenario42, scenario43, scenario44, scenario45, scenario46, scenario47, scenario48, scenario49, scenario50, scenario51, scenario52, scenario53, scenario54, scenario55, scenario56, scenario57, scenario58, scenario59, scenario60, scenario61, scenario62, scenario63, scenario64, scenario65, scenario66, scenario67, scenario68, scenario69, scenario70, scenario71, scenario72, scenario72rest, scenario73, scenario74, scenario75, scenario76, scenario77, scenario78, scenario79, scenario80, scenario81, scenario82, scenario83, scenario90, scenario91, scenario92, scenario93, scenario94, scenario95, scenario96, scenario97, scenario98, scenario99, scenario100, scenario101, scenario102, scenario103, scenario104, scenario105, scenario106, scenario107, scenario108, scenario109, scenario110, scenario111]) {
     // o 72 tem duas partes (scenario72 e scenario72rest): MAIL_SCREEN_ONLY=72 roda as duas
     if (only.length && !only.includes(scenario.name.replace('scenario', '').replace(/rest$/, ''))) continue;
     // Uma conferência que quebra (botão que não existe numa versão antiga…) não impede as outras

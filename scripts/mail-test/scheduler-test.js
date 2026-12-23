@@ -48,6 +48,9 @@
 //  16. A resposta agendada × a conta que muda de servidor ou de usuário (1.7): o original (replyTo = pasta + UID da caixa
 //      de antes) não vai em nenhum caminho que passa a valer para o servidor novo — "Enviar agora" (também o que fica na
 //      fila sem conexão), Reagendar, Editar e o × do editor —, e o In-Reply-To fica; sem troca, vai como sempre.
+//  17. A conta que muda durante as cópias do agendar (1.7.1): o agendado guarda o servidor de antes (espera a pessoa e sai
+//      sem o replyTo; também regravado pelo editor, para depois ou já); o encaminhar é recusado, sem nada no disco, com
+//      a troca antes ou durante a cópia dos anexos do original. "Conferir em Enviados" depois da troca não diz "não está".
 // Imprime PASS/FAIL por conferência; código de saída ≠ 0 se alguma falhar. Leva menos de 20 s.
 const fs = require('node:fs');
 const os = require('node:os');
@@ -1282,11 +1285,126 @@ async function staleReply() {
   h.sch.stop();
 }
 
+// ---------- 17. a conta que muda de servidor ou de usuário durante as cópias do agendar (1.7.1) ----------
+async function changedWhileCopying() {
+  console.log('== 17. a conta muda enquanto o agendar copia os anexos: a resposta não leva o original da caixa de antes; o encaminhar é recusado');
+  const REF = { folder: 'INBOX', uid: 7 };
+  const NEW_KEY = 'k-novo';
+  const fsp = require('node:fs/promises');
+  const realCopy = fsp.copyFile;
+  /** Roda fn com a conta mudando dentro da cópia do anexo (depois de o agendar ter lido o pedido). */
+  const swapInCopy = async (h, fn) => {
+    let copies = 0;
+    fsp.copyFile = async (...args) => {
+      copies++;
+      h.serverKeys.acc = NEW_KEY;
+      return realCopy(...args);
+    };
+    try {
+      return { r: await fn(), copies };
+    } finally {
+      fsp.copyFile = realCopy;
+    }
+  };
+  const reply = (h, extra = {}) => h.msg({ subject: 'Re: S', inReplyTo: '<m7@x>', references: ['<m7@x>'], replyTo: { ...REF }, attachments: [{ token: h.file('a.txt') }], ...extra });
+  const sent = (h) => h.sends().map((c) => c.params.message);
+  const held = (h, id) => (h.job(id) ? `${h.job(id).state}/${h.job(id).heldReason}` : 'fora');
+  const start = () => {
+    const h = harness();
+    h.sch.load();
+    return h;
+  };
+  // (a) resposta nova com anexo
+  let h = start();
+  let { r, copies } = await swapInCopy(h, () => h.sch.schedule('acc', { message: reply(h), sendAt: T0 + 10 * MIN }));
+  let id = r.ok ? r.value.id : null;
+  const key = r.ok ? h.disk(id).serverKey : null;
+  await h.advance(11 * MIN);
+  const was = held(h, id);
+  const auto = sent(h).length;
+  let s = await h.sch.action('acc', { id, action: 'sendNow' });
+  let list = sent(h);
+  check('17a: resposta com anexo e a conta mudando na cópia: guarda o servidor de antes, espera a pessoa na hora e sai sem o replyTo', copies === 1 && r.ok && key === 'k-acc' && was === 'held/server' && auto === 0 && s.ok && list.length === 1 && list[0].replyTo === null && list[0].inReplyTo === '<m7@x>', { copies, r, key, was, auto, list });
+  h.sch.stop();
+  // (b) regravar pelo editor (jobId), para depois e para já
+  for (const [n, sendAt] of [['b', T0 + 20 * MIN], ['c', 'now']]) {
+    h = start();
+    const first = await h.sch.schedule('acc', { message: reply(h, { attachments: [] }), sendAt: T0 + 10 * MIN });
+    id = first.value.id;
+    await h.sch.action('acc', { id, action: 'edit' });
+    ({ r, copies } = await swapInCopy(h, () => h.sch.schedule('acc', { message: reply(h), sendAt, jobId: id })));
+    const kept = sendAt === 'now' ? null : h.disk(id).serverKey;
+    await h.advance(21 * MIN);
+    if (sendAt !== 'now') s = await h.sch.action('acc', { id, action: 'sendNow' });
+    list = sent(h);
+    check(`17${n}: regravar pelo editor ${sendAt === 'now' ? 'e enviar já' : 'para depois'} com a conta mudando na cópia: sai uma vez, sem o replyTo e com o In-Reply-To`, copies === 1 && r.ok && (sendAt === 'now' || kept === 'k-acc') && list.length === 1 && list[0].replyTo === null && list[0].inReplyTo === '<m7@x>', { copies, r, kept, list });
+    h.sch.stop();
+  }
+  // (d) encaminhar: a conta muda na cópia do anexo da pessoa (antes do original) ou durante a cópia do original
+  const forward = (x, attachments) => x.msg({ attachments, forward: { ...REF } });
+  const refused = (x, res) => !res.ok && res.error.code === 'canceled' && /^A conta mudou de servidor ou de usuário/.test(res.error.message) && fs.readdirSync(x.dir).length === 0 && x.sch._jobs.size === 0;
+  h = start();
+  h.impl.stageForward = (p) => {
+    fs.writeFileSync(path.join(p.dir, `a${p.first}`), 'OUTRA');
+    return { ok: true, value: { files: [{ file: `a${p.first}`, filename: 'outra.pdf', size: 5 }] } };
+  };
+  ({ r, copies } = await swapInCopy(h, () => h.sch.schedule('acc', { message: forward(h, [{ token: h.file('a.txt') }]), sendAt: T0 + 10 * MIN })));
+  check('17d: encaminhar e a conta mudando antes da cópia do original: recusado, o motor nem é chamado e nada fica no disco', copies === 1 && refused(h, r) && !h.rpc.some((c) => c.method === 'stageForward'), { r, dir: fs.readdirSync(h.dir) });
+  h.sch.stop();
+  for (const [n, answer] of [['e', 'copiou'], ['f', 'falhou']]) {
+    h = start();
+    h.impl.stageForward = (p) => {
+      h.serverKeys.acc = NEW_KEY;
+      if (answer === 'falhou') return { ok: false, error: { code: 'not-found', message: 'A mensagem original não existe mais.' } };
+      fs.writeFileSync(path.join(p.dir, `a${p.first}`), 'OUTRA');
+      return { ok: true, value: { files: [{ file: `a${p.first}`, filename: 'outra.pdf', size: 5 }] } };
+    };
+    r = await h.sch.schedule('acc', { message: forward(h, []), sendAt: T0 + 10 * MIN });
+    check(`17${n}: encaminhar e a conta mudando durante a cópia do original (o motor ${answer}): recusado com o motivo, nada no disco`, refused(h, r), { r, dir: fs.readdirSync(h.dir) });
+    h.sch.stop();
+  }
+  // Controles: sem troca, a resposta sai com o replyTo e o encaminhar guarda o original
+  h = start();
+  r = await h.sch.schedule('acc', { message: reply(h), sendAt: T0 + 10 * MIN });
+  await h.advance(11 * MIN);
+  list = sent(h);
+  check('17g (controle): sem troca, a resposta com anexo sai na hora com o replyTo', r.ok && list.length === 1 && JSON.stringify(list[0].replyTo) === JSON.stringify(REF), { r, list });
+  h.sch.stop();
+  h = start();
+  h.impl.stageForward = (p) => {
+    fs.writeFileSync(path.join(p.dir, `a${p.first}`), 'ORIGINAL');
+    return { ok: true, value: { files: [{ file: `a${p.first}`, filename: 'original.pdf', size: 8 }] } };
+  };
+  r = await h.sch.schedule('acc', { message: forward(h, [{ token: h.file('a.txt') }]), sendAt: T0 + 10 * MIN });
+  check('17h (controle): sem troca, o encaminhar guarda o anexo da pessoa e o do original', r.ok && h.disk(r.value.id).files.length === 2, { r });
+  h.sch.stop();
+  // (i) "Conferir em Enviados" de um envio não confirmado, com a conta já em outro servidor: "não está" não vale
+  for (const [n, swap, answer, want, stays] of [
+    ['i', true, { found: false, sentSaved: true }, '{"found":null,"moved":true}', true],
+    ['j', true, { found: true }, '{"found":true}', false],
+    ['k (controle)', false, { found: false, sentSaved: true }, '{"found":false}', true],
+  ]) {
+    h = start();
+    h.impl.send = () => ({ ok: false, error: { code: 'canceled', message: 'Tempo esgotado.' } });
+    h.impl.findSent = () => ({ ok: true, value: { found: null } });
+    r = await h.sch.schedule('acc', { message: reply(h, { attachments: [] }), sendAt: T0 + 10 * MIN });
+    id = r.value.id;
+    await h.advance(30 * MIN);
+    const before = h.job(id) && h.job(id).state;
+    if (swap) h.serverKeys.acc = NEW_KEY;
+    h.impl.findSent = () => ({ ok: true, value: answer });
+    const tries = sent(h).length;
+    const chk = await h.sch.action('acc', { id, action: 'check' });
+    check(`17${n}: Conferir em Enviados ${swap ? 'com a conta já em outro servidor' : 'sem troca'}, a busca dizendo ${answer.found ? '"está"' : '"não está"'}: ${want}, sem reenviar`, before === 'uncertain' && chk.ok && JSON.stringify(chk.value) === want && sent(h).length === tries && (stays ? !!h.job(id) && h.job(id).state === 'uncertain' : !h.job(id)), { before, chk, state: h.job(id) && h.job(id).state });
+    h.sch.stop();
+  }
+}
+
 async function main() {
   const started = Date.now();
   let crashed = null;
   try {
-    for (const t of [scheduling, sending, clock, failuresCase, uncertain, lateAndServer, diskCases, locking, editor, misc, newerAndRescan, queueWait, reviewFixes, otherVersionCase, otherVersionSending, staleReply]) {
+    for (const t of [scheduling, sending, clock, failuresCase, uncertain, lateAndServer, diskCases, locking, editor, misc, newerAndRescan, queueWait, reviewFixes, otherVersionCase, otherVersionSending, staleReply, changedWhileCopying]) {
       try {
         await t();
       } catch (err) {
