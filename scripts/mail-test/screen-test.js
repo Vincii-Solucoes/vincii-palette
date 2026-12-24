@@ -306,6 +306,23 @@
 //      Também a seleção de várias conversas (para na que estava pedindo) e o arrasto em curso (o soltar não vale).
 // 111. A única conversa da lista apagada, arquivada ou marcada como spam logo depois de abrir (antes dos 300 ms) vai
 //      inteira, também com as mensagens que a lista não mostra.
+// 1.8 (larguras e leitura ampliada):
+// 112. Divisórias com o mouse de verdade (sendInputEvent): a lista e as pastas mudam ao vivo e gravam só ao soltar, só a
+//      que mudou; um clique não fixa a largura; mínimos (160/220), máximos (320 e o leitor com 360); janela menor não
+//      muda a guardada; dois cliques = padrão; Esc desiste; teclado (←/→, Shift, Home/End, Enter); prefs de outra tela
+//      (também no meio do arrasto); valores estranhos no mail:info; recolhido, estreita e coluna única.
+// 113. "Ampliar leitura": botão, T, Esc, ≡ e ⌘B; o corpo não recarrega; j anda e carrega mais com a lista escondida;
+//      apagar abre a seguinte ampliada; buscar, filtrar, trocar de pasta, selecionar e apagar a última trazem a lista;
+//      ⌘A não marca; erro ao abrir tem o botão; conversa.
+// 114. A mesma com as pastas recolhidas (gaveta por cima, "Fixar ao lado", ⌘B), na janela estreita, na coluna única e em
+//      Agendados.
+// 115. A barra do leitor com 360 px e em todas as larguras até 1500 (mensagem, Lixeira, Spam, conversa, seleção,
+//      agendado, incerto): nenhum botão cortado, os nomes só onde cabem.
+// 116. Leitura ampliada com o foco no texto do e-mail (clique e tecla pelo CDP, no iframe): T, Esc, J e K chegam pelo
+//      main (body-keys.js), uma vez só, e E/Delete não; Esc desiste do arrasto; o aviso "N e-mails novos" e o filtro de contato
+//      repetido mostram a lista; estreitar, uma mensagem que não abre e alargar deixam o botão à vista.
+// 117. Lista de 220 a 300 px: cabeçalho (Entrada, Lixeira, busca) e chips inteiros e clicáveis; pastas em 160 com
+//      contadores grandes; gesto que não muda nada na tela não troca a guardada; recolher não faz a lista pular.
 // Imprime PASS/FAIL por conferência; código de saída ≠ 0 se alguma falhar. Leva cerca de 14 min.
 const fs = require('node:fs');
 const os = require('node:os');
@@ -1815,6 +1832,8 @@ async function scenario28() {
   i0 = ipc.length;
   const c0 = calls.length;
   await click('.tag-row .tag-confirm-ok');
+  // o mail:update-tags não conta no settle: com a máquina cheia, ele voltava antes da resposta
+  await waitUntil(async () => !((await smoke()).filters || {}).tag);
   await settle();
   const u3 = ipcOf('update-tags', i0);
   const st3 = await smoke();
@@ -8571,12 +8590,885 @@ async function scenario111() {
   }
 }
 
+// ---------- 112–115. (1.8) larguras das pastas e da lista e a leitura ampliada ----------
+/** O que a pessoa vê: larguras, limites, o que está à vista, o botão da leitura ampliada e o foco. */
+const layout = () => js(`(() => {
+  const s = window.__mailSmoke.state();
+  const vis = (n) => { if (!n || !n.getClientRects().length) return false; const cs = getComputedStyle(n); const r = n.getBoundingClientRect(); return cs.visibility === 'visible' && r.width > 0 && r.right > 0; };
+  const w = (q) => Math.round(document.querySelector(q).getBoundingClientRect().width);
+  const sp = (id) => { const n = document.getElementById(id); return { shown: getComputedStyle(n).display !== 'none', now: n.getAttribute('aria-valuenow'), min: n.getAttribute('aria-valuemin'), max: n.getAttribute('aria-valuemax') }; };
+  const b = document.querySelector('#reader-actions .tool.wide');
+  const bar = document.getElementById('reader-actions');
+  const a = document.activeElement;
+  return {
+    folders: w('#folders-pane'), list: w('#list-pane'), reader: w('#reader'), panes: w('#panes'),
+    foldersShown: vis(document.getElementById('folders-pane')), listShown: vis(document.getElementById('list-pane')),
+    splitFolders: sp('split-folders'), splitList: sp('split-list'),
+    wide: s.layout.wide, widths: s.layout.widths, dragging: s.layout.dragging, splitting: document.body.classList.contains('splitting'),
+    button: b ? { shown: vis(b), pressed: b.getAttribute('aria-pressed'), label: b.getAttribute('aria-label'), title: b.title, icon: b.dataset.icon } : null,
+    barFits: bar ? bar.scrollWidth <= bar.clientWidth : null,
+    menu: { title: document.getElementById('menu-btn').title, expanded: document.getElementById('menu-btn').getAttribute('aria-expanded') },
+    mode: s.pane.mode, drawer: s.pane.drawer, open: s.openUid, selected: state.selectedUid,
+    active: !a || a === document.body ? 'body' : a.id || (a.dataset && (a.dataset.action || a.dataset.path)) || a.className,
+    scroll: Math.round(document.getElementById('list').scrollTop),
+  };
+})()`);
+/** Arrasta uma divisória com o mouse de verdade (sendInputEvent), em passos; up: false deixa o botão apertado. */
+async function dragSplit(id, dx, { up = true, steps = 6, zoom = 1 } = {}) {
+  const p = await js(`(() => { const r = document.getElementById(${JSON.stringify(id)}).getBoundingClientRect(); return { x: Math.round(r.left) + 2, y: Math.round(r.top + r.height / 2) }; })()`);
+  // com zoom, a página mede em px de CSS e o sendInputEvent quer os da janela
+  const at = (type, x, extra = {}) => win.webContents.sendInputEvent({ type, x: Math.round(x * zoom), y: Math.round(p.y * zoom), button: 'left', ...extra });
+  at('mouseMove', p.x);
+  at('mouseDown', p.x, { clickCount: 1 });
+  await sleep(40);
+  for (let i = 1; i <= steps; i++) {
+    at('mouseMove', p.x + Math.round((dx * i) / steps), { modifiers: ['leftButtonDown'] });
+    await sleep(25);
+  }
+  const x = p.x + dx;
+  if (up) at('mouseUp', x, { clickCount: 1 });
+  await sleep(120);
+  return { release: async () => { at('mouseUp', x, { clickCount: 1 }); await sleep(120); } };
+}
+async function dblSplit(id) {
+  const p = await js(`(() => { const r = document.getElementById(${JSON.stringify(id)}).getBoundingClientRect(); return { x: Math.round(r.left) + 2, y: Math.round(r.top + r.height / 2) }; })()`);
+  for (const n of [1, 2]) {
+    win.webContents.sendInputEvent({ type: 'mouseDown', x: p.x, y: p.y, button: 'left', clickCount: n });
+    win.webContents.sendInputEvent({ type: 'mouseUp', x: p.x, y: p.y, button: 'left', clickCount: n });
+  }
+  await sleep(150);
+}
+/** Modelo com o setPaneWidths (e o setFoldersCollapsed) do main: guarda, devolve as duas e anota os pedidos. */
+function widthModel(extra = {}) {
+  const m = batchModel(extra);
+  m.widths = { folders: null, list: null, ...(extra.paneWidths || {}) };
+  m.info = { platform: 'darwin', ...(extra.info || {}), paneWidths: { ...m.widths } };
+  m.widthCalls = [];
+  m.paneCalls = [];
+  m.handlers.setPaneWidths = async (p) => {
+    m.widthCalls.push(p);
+    if (m.widthDelay) await sleep(m.widthDelay);
+    if (m.widthFail) return { ok: false, error: { code: 'unknown', message: 'x' } };
+    Object.assign(m.widths, p);
+    return { ok: true, value: { ...m.widths } };
+  };
+  m.handlers.setFoldersCollapsed = (p) => {
+    m.paneCalls.push(p.on);
+    return { ok: true, value: p.on };
+  };
+  return m;
+}
+const widthsSent = (m) => JSON.stringify(m.widthCalls);
+
+async function scenario112() {
+  console.log('== 112. divisórias: arrastar pastas e lista, limites, dois cliques, teclado, Esc, gravação e outra tela');
+  const [w0, h0] = win.getSize();
+  win.setContentSize(1200, 700);
+  try {
+    let m = widthModel();
+    await fresh(m);
+    let v = await layout();
+    check('112 sem nada guardado: pastas 212, lista 32% (384), as duas divisórias à vista e nenhuma gravação', v.folders === 212 && v.list === 384 && v.reader === 1200 - 212 - 384 && v.splitFolders.shown && v.splitList.shown && m.widthCalls.length === 0, v);
+    await click('#list .msg[data-uid="10"]');
+    await settle();
+    // Um clique na divisória não fixa a largura nem tira o teclado da lista
+    await js(`document.getElementById('list').focus(); true`);
+    await dragSplit('split-list', 1);
+    v = await layout();
+    check('112 clique (ou 1 px) na divisória: a largura não vira fixa, nada é gravado e o foco fica na lista', v.list === 384 && v.widths.list === null && m.widthCalls.length === 0 && v.active === 'list', v);
+    // A lista encolhe com o botão ainda apertado (ao vivo) e grava só ao soltar
+    const drag = await dragSplit('split-list', -100, { up: false });
+    const live = await layout();
+    const during = m.widthCalls.length;
+    await drag.release();
+    v = await layout();
+    check('112 arrastar a lista 100 px para a esquerda: muda ao vivo, grava só ao soltar { list: 284 } e o leitor ganha os 100', live.list === 284 && live.dragging === 'list' && live.splitting && during === 0 && v.list === 284 && v.dragging === null && !v.splitting && v.reader === 1200 - 212 - 284 && widthsSent(m) === '[{"list":284}]' && v.open === 10, { live, during, v, sent: widthsSent(m) });
+    await dragSplit('split-folders', -40);
+    v = await layout();
+    check('112 arrastar as pastas 40 px: 172, grava só { folders: 172 } e a lista não muda', v.folders === 172 && v.list === 284 && v.reader === 1200 - 172 - 284 && JSON.stringify(m.widthCalls[1]) === '{"folders":172}' && m.widthCalls.length === 2, { v, sent: widthsSent(m) });
+    // Limites
+    await dragSplit('split-folders', -160);
+    await dragSplit('split-list', -260);
+    v = await layout();
+    check('112 os mínimos: pastas 160 e lista 220', v.folders === 160 && v.list === 220 && v.splitList.min === '220' && v.splitFolders.min === '160', v);
+    const names = await js(`(() => { const f = document.querySelector('#folders .folder[data-path="INBOX"] .name').getBoundingClientRect(); const h = document.querySelector('#list-head h2').getBoundingClientRect(); const over = document.getElementById('list-pane').scrollWidth > document.getElementById('list-pane').clientWidth; const head = document.getElementById('list-head'); return { folder: Math.round(f.width), title: Math.round(h.width), over, head: head.scrollWidth <= head.clientWidth }; })()`);
+    check('112 no mínimo ainda se lê: nome da pasta, título da lista, nada passa da largura da lista', names.folder >= 40 && names.title >= 30 && !names.over && names.head, names);
+    await dragSplit('split-folders', 500);
+    await dragSplit('split-list', 700);
+    v = await layout();
+    check('112 os máximos: pastas 320; a lista para quando o leitor chega a 360, com todos os botões da barra à vista', v.folders === 320 && v.list === 1200 - 320 - 360 && v.reader === 360 && v.barFits && v.button && v.button.shown && v.splitList.max === String(1200 - 320 - 360), v);
+    // A medida guardada não muda por a janela encolher; volta quando ela cresce
+    const big = v.list;
+    const n = m.widthCalls.length;
+    win.setContentSize(1000, 700);
+    await sleep(400);
+    const small = await layout();
+    win.setContentSize(1200, 700);
+    await sleep(400);
+    v = await layout();
+    check('112 janela menor: a lista cede (leitor ≥ 360) e volta à medida guardada quando a janela cresce, sem gravar', small.list === 1000 - 320 - 360 && small.reader === 360 && v.list === big && m.widthCalls.length === n, { small, big, v: v.list });
+    // Dois cliques: o padrão
+    await dblSplit('split-list');
+    await dblSplit('split-folders');
+    v = await layout();
+    check('112 dois cliques voltam ao padrão (null) nas duas', v.folders === 212 && v.list === 384 && v.widths.list === null && v.widths.folders === null && JSON.stringify(m.widthCalls.slice(n)) === '[{"list":null},{"folders":null}]', { v, sent: widthsSent(m) });
+    // Esc no meio do arrasto desiste; a mensagem continua aberta
+    const n2 = m.widthCalls.length;
+    const esc = await dragSplit('split-list', -80, { up: false });
+    const mid = (await layout()).list;
+    await key('Delete', {}, 'body');
+    await key('Escape', {}, 'body');
+    const back = await layout();
+    await esc.release();
+    v = await layout();
+    check('112 Esc no meio do arrasto: a largura volta, nada é gravado, a mensagem segue aberta e outra tecla não age', mid === 304 && back.list === 384 && back.dragging === null && v.list === 384 && m.widthCalls.length === n2 && v.open === 10 && callsOf('move').length === 0, { mid, back: back.list, v });
+    // Teclado
+    await js(`document.getElementById('split-list').focus(); true`);
+    for (const k of ['ArrowLeft', 'ArrowLeft']) await key(k, {}, '#split-list');
+    const a1 = await layout();
+    const noSave = m.widthCalls.length;
+    await sleep(600);
+    const a2 = JSON.stringify(m.widthCalls.slice(n2));
+    await key('ArrowRight', { shiftKey: true }, '#split-list');
+    const a3 = await layout();
+    await key('Home', {}, '#split-list');
+    const a4 = await layout();
+    await key('End', {}, '#split-list');
+    const a5 = await layout();
+    await key('Enter', {}, '#split-list');
+    const a6 = await layout();
+    await sleep(600);
+    check('112 teclado: ←← tira 32, Shift+→ põe 48, Home/End os limites, Enter o padrão; grava quando as teclas param', a1.list === 352 && noSave === n2 && a2 === '[{"list":352}]' && a3.list === 400 && a4.list === 220 && a5.list === 1200 - 212 - 360 && a6.list === 384 && a6.widths.list === null && m.widthCalls.length === n2 + 2 && a1.splitList.now === '352', { a1: a1.list, a2, a3: a3.list, a4: a4.list, a5: a5.list, a6: a6.list, sent: widthsSent(m) });
+    v = await layout();
+    check('112 as teclas da divisória não andam na lista nem abrem outra', v.open === 10 && v.selected === 10, { open: v.open, selected: v.selected });
+    await js(`closeReader({ keepSelection: true }); document.getElementById('split-list').focus(); true`);
+    await key('Enter', {}, '#split-list');
+    await sleep(300);
+    await settle(200);
+    v = await layout();
+    check('112 Enter na divisória com uma linha escolhida e nada aberto: não abre a mensagem', v.open === null && v.selected === 10, { open: v.open, selected: v.selected });
+    m.widthDelay = 200; // a tecla durante a gravação da anterior não se perde com a resposta dela
+    const slow = m.widthCalls.length;
+    await key('ArrowLeft', {}, '#split-list');
+    await sleep(480);
+    await key('ArrowLeft', {}, '#split-list');
+    await sleep(900);
+    m.widthDelay = 0;
+    v = await layout();
+    check('112 seta durante a gravação: vale a última', v.list === 352 && JSON.stringify(m.widthCalls.slice(slow)) === '[{"list":368},{"list":352}]', { list: v.list, sent: m.widthCalls.slice(slow) });
+    // Outra tela mudou: vale aqui sem gravar; no meio de um arrasto daqui, não
+    const n3 = m.widthCalls.length;
+    send('prefs', { conversations: false, foldersCollapsed: false, paneWidths: { folders: 180, list: 260 } });
+    await sleep(100);
+    const other = await layout();
+    const hold = await dragSplit('split-list', 50, { up: false });
+    send('prefs', { conversations: false, foldersCollapsed: false, paneWidths: { folders: 200, list: 500 } });
+    m.widths = { folders: 200, list: 500 };
+    await sleep(100);
+    const held = await layout();
+    await hold.release();
+    await settle(200);
+    v = await layout();
+    check('112 prefs de outra tela: aplica sem gravar; no meio do arrasto espera, e a resposta traz a outra largura (200)', other.folders === 180 && other.list === 260 && held.list === 310 && held.folders === 180 && v.list === 310 && v.folders === 200 && JSON.stringify(m.widthCalls.slice(n3)) === '[{"list":310}]', { other, held, v, sent: m.widthCalls.slice(n3) });
+    // Falha ao gravar: a tela fica como a pessoa deixou
+    m.widthFail = true;
+    await dragSplit('split-list', -30);
+    v = await layout();
+    check('112 o main recusou: fica a largura da tela, sem aviso', v.list === 280 && (await toastsOf()).length === 0, { list: v.list, toasts: await toastsOf() });
+    // Já guardadas no mail:info; valores estranhos = o padrão ou o limite
+    m = widthModel({ paneWidths: { folders: 160, list: 250 } });
+    await fresh(m);
+    v = await layout();
+    m = widthModel();
+    m.info.paneWidths = { folders: 'x', list: 5000 };
+    await fresh(m);
+    const odd = await layout();
+    check('112 abre com as guardadas (160 e 250); texto = padrão, 5000 = o que cabe', v.folders === 160 && v.list === 250 && odd.folders === 212 && odd.reader === 1200 - 212 - odd.list && odd.list === 1200 - 212 - 360, { v, odd });
+    // Recolher com a largura mudada: o painel sai inteiro e a gaveta tem a largura dela
+    m = widthModel({ paneWidths: { folders: 300, list: 250 } });
+    await fresh(m);
+    const slid = await js(`(() => { document.body.classList.add('folders-collapsing'); const r = document.getElementById('folders-pane').getBoundingClientRect().right; document.body.classList.remove('folders-collapsing'); return r; })()`);
+    check('112 recolher com 300: o painel desliza inteiro para fora', slid <= 0, slid);
+    await click('#menu-btn');
+    await waitPane((x) => x.mode === 'collapsed' && !x.animating);
+    v = await layout();
+    await click('#menu-btn');
+    await sleep(300);
+    const dr = await layout();
+    check('112 recolhido: a divisória das pastas some, a gaveta tem 248 e a lista continua 250', !v.splitFolders.shown && v.splitList.shown && !v.foldersShown && v.list === 250 && v.reader === 950 && dr.drawer && dr.folders === 248 && dr.foldersShown, { v, dr });
+    // Janela estreita e coluna única
+    await key('Escape', {}, 'body');
+    win.setContentSize(800, 700);
+    await sleep(400);
+    const narrow = await layout();
+    win.setContentSize(700, 700);
+    await sleep(400);
+    const single = await layout();
+    check('112 até 900 px só a divisória da lista; até 720 px nenhuma, e a lista ocupa tudo', !narrow.splitFolders.shown && narrow.splitList.shown && narrow.list === 250 && !single.splitFolders.shown && !single.splitList.shown && single.list === 700, { narrow, single });
+  } finally {
+    win.setSize(w0, h0);
+    await sleep(300);
+  }
+}
+
+async function scenario113() {
+  console.log('== 113. leitura ampliada: botão, T, Esc, ≡, ⌘B, j/k, apagar, buscar, trocar de pasta, selecionar');
+  const [w0, h0] = win.getSize();
+  win.setContentSize(1200, 700);
+  const big = () => widthModel({ data: { INBOX: { uids: range(1, 120) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: range(1, 5) } } });
+  try {
+    let m = big();
+    await fresh(m);
+    let v = await layout();
+    check('113 sem mensagem aberta não há botão, e T não faz nada', v.button === null && !v.wide, v);
+    await key('t', {}, 'body');
+    v = await layout();
+    const none = v.wide;
+    await realClick(120);
+    await settle();
+    v = await layout();
+    const frame = await js(`(() => { const f = document.getElementById('body-frame'); if (!f) return false; f.__mesmo = 1; return true; })()`);
+    check('113 com a mensagem aberta: "Ampliar leitura" no fim da barra, solto', !none && v.button && v.button.shown && v.button.label === 'Ampliar leitura' && v.button.pressed === 'false' && /\(T\)/.test(v.button.title) && v.listShown && v.foldersShown, v);
+    await click('#reader-actions .tool.wide');
+    await sleep(100);
+    v = await layout();
+    const same = await js(`!!(document.getElementById('body-frame') || {}).__mesmo`);
+    check('113 clicar: a lista, as pastas e as divisórias saem, o leitor ocupa tudo e o corpo não recarrega', v.wide && !v.listShown && !v.foldersShown && !v.splitList.shown && !v.splitFolders.shown && v.reader === 1200 && v.button.pressed === 'true' && /T ou Esc/.test(v.button.title) && v.open === 120 && frame && same, { v, frame, same });
+    check('113 o ≡ passa a "Mostrar pastas e lista"', v.menu.title === 'Mostrar pastas e lista (⌘B)' && v.menu.expanded === 'false', v.menu);
+    const hidden = await js(`(() => { const l = document.getElementById('list'); l.focus(); const a = document.activeElement === l; const f = document.querySelector('#folders .folder[data-path="INBOX"]'); f.focus(); return a || document.activeElement === f; })()`);
+    check('113 o que saiu da vista não pega o foco', hidden === false, hidden);
+    // Andar com j: abre as seguintes sem a lista, carrega mais páginas e a linha escolhida fica à vista na volta
+    for (let i = 0; i < 60; i++) await key('j', {}, 'body');
+    await settle();
+    v = await layout();
+    const moved = await js(`(() => { const r = document.querySelector('#list .msg.selected'); const l = document.getElementById('list').getBoundingClientRect(); const b = r && r.getBoundingClientRect(); return { rows: document.querySelectorAll('#list .msg').length, inView: !!b && b.height > 0 && l.height > 0 && b.top >= l.top - 1 && b.bottom <= l.bottom + 1 }; })()`);
+    check('113 j 60 vezes: a 60 aberta, ainda ampliada, mais páginas carregadas e a linha dela à vista na lista', v.open === 60 && v.wide && moved.rows >= 70 && moved.inView, { open: v.open, wide: v.wide, moved });
+    // Apagar: abre a seguinte e continua ampliada
+    await key('Delete', {}, 'body');
+    await settle();
+    v = await layout();
+    check('113 Delete na ampliada: a seguinte abre e a leitura continua ampliada', callsOf('move').length === 1 && v.wide && v.open !== null && v.open !== 60, v);
+    // Esc volta, a mensagem fica, o foco vai para a lista
+    const openBefore = v.open;
+    await js(`document.getElementById('body-frame').__mesmo = 1; true`);
+    await js('document.activeElement && document.activeElement.blur(); true');
+    await key('Escape', {}, 'body');
+    v = await layout();
+    check('113 Esc: a lista e as pastas voltam, a mensagem continua aberta e o teclado vai para a lista', !v.wide && v.listShown && v.foldersShown && v.open === openBefore && v.active === 'list' && v.button.pressed === 'false', v);
+    const kept = await js(`!!(document.getElementById('body-frame') || {}).__mesmo`);
+    check('113 voltar não recarrega o corpo', kept, kept);
+    // T nos dois sentidos; com o foco na lista, ao ampliar ele não fica preso nela
+    await key('t', {}, '#list');
+    const t1 = await layout();
+    await key('T', {}, 'body'); // Caps Lock
+    const t2 = await layout();
+    check('113 T amplia e volta (também com Caps Lock); o foco sai da lista escondida', t1.wide && t1.active === 'body' && !t2.wide && t2.active === 'list', { t1, t2 });
+    // Não agem: T num campo, ⌘T, com modal
+    await js(`document.getElementById('search').focus(); true`);
+    await key('t', {}, '#search');
+    await key('t', { metaKey: true }, 'body');
+    await js('document.activeElement.blur(); true');
+    await click('#folders .folder-add');
+    await sleep(150);
+    await key('t');
+    const quiet = (await layout()).wide;
+    await key('Escape');
+    check('113 T não age num campo, com ⌘ nem com modal aberto', quiet === false, quiet);
+    // ≡ e ⌘B trazem de volta sem recolher as pastas
+    await key('t', {}, 'body');
+    await click('#menu-btn');
+    await sleep(250);
+    const byMenu = await layout();
+    await key('t', {}, 'body');
+    await key('b', { metaKey: true, code: 'KeyB' }, 'body');
+    await sleep(250);
+    const byKey = await layout();
+    check('113 ≡ e ⌘B na ampliada: pastas e lista voltam, e a preferência do painel não muda', !byMenu.wide && byMenu.foldersShown && byMenu.mode === 'side' && !byKey.wide && byKey.foldersShown && byKey.mode === 'side' && m.paneCalls.length === 0, { byMenu, byKey, calls: m.paneCalls });
+    // ⌘A na ampliada não marca o que ninguém vê; x entra na seleção e a lista aparece
+    await key('t', {}, 'body');
+    await js('document.activeElement && document.activeElement.blur(); document.getSelection().removeAllRanges(); true');
+    await key('a', { metaKey: true }, 'body');
+    const all = await smoke();
+    const stillWide = (await layout()).wide;
+    await key('x', {}, 'body');
+    await settle(200);
+    const picked = await smoke();
+    v = await layout();
+    check('113 ⌘A não marca com a lista fora da vista; x marca e a lista volta', stillWide && !all.selection.mode && picked.selection.mode && picked.selection.count === 1 && !v.wide && v.listShown, { stillWide, all: all.selection, picked: picked.selection, v });
+    await key('Escape', {}, 'body');
+    // Buscar, filtrar e trocar de pasta: a lista aparece
+    const wideAgain = async () => {
+      if (!(await layout()).open) { await js(`document.getElementById('list').scrollTop = 0; true`); await sleep(100); await realClick(await js(`Number(document.querySelector('#list .msg[data-uid]').dataset.uid)`)); await settle(200); }
+      await js('document.activeElement && document.activeElement.blur(); true');
+      await key('t', {}, 'body');
+      return (await layout()).wide;
+    };
+    const w1 = await wideAgain();
+    m.searchData = { uids: range(1, 3) };
+    await js(`document.getElementById('search').value = 'nota'; document.getElementById('search').focus(); true`);
+    await key('Enter', {}, '#search');
+    await settle();
+    const s1 = await layout();
+    const w2 = await wideAgain();
+    await key('U', { shiftKey: true }, 'body');
+    await settle();
+    const s2 = await layout();
+    const w2b = await wideAgain();
+    await key('Escape', {}, 'body');
+    await sleep(200);
+    check('113 Esc na ampliada com filtro: só a lista volta', w2b && !(await layout()).wide && (await js('filtersOn()')) === true);
+    check('113 buscar e filtrar (Shift+U) na ampliada: os resultados aparecem na lista', w1 && !s1.wide && s1.listShown && w2 && !s2.wide && s2.listShown, { w1, s1, w2, s2 });
+    m = big();
+    await fresh(m);
+    const w3 = await wideAgain();
+    await js(`setFolder('Big'); true`);
+    await settle();
+    const s3 = await layout();
+    // A última da pasta apagada: sem nada aberto, volta sozinha
+    m.data.Big.uids = [5];
+    await changed('Big');
+    const w4 = await wideAgain();
+    send('unread', { inbox: 3 });
+    await sleep(100);
+    const dot = (await smoke()).pane.dot;
+    check('113 ampliada em outra pasta: o ≡ mostra o pontinho da Entrada', dot === 'teal', dot);
+    await key('Delete', {}, 'body');
+    await settle();
+    const s4 = await layout();
+    check('113 trocar de pasta volta ao normal; apagar a última também (sem nada aberto a lista reaparece)', w3 && !s3.wide && s3.listShown && w4 && !s4.wide && s4.listShown && s4.open === null, { w3, s3, w4, s4 });
+    m = big();
+    await fresh(m);
+    await realClick(120);
+    await settle(200);
+    await key('t', {}, 'body');
+    m.delay = (method) => (method === 'open' ? 1500 : 0);
+    await key('j', {}, 'body');
+    await sleep(500);
+    v = await layout();
+    check('113 carregando na ampliada: há o botão para voltar', v.wide && !!v.button && v.button.shown, v.button);
+    m.delay = 0;
+    await settle();
+    // Erro ao abrir com a leitura ampliada: há um botão para voltar
+    m = big();
+    m.handlers.open = (p) => (p.uid === 119 ? { ok: false, error: { code: 'offline', message: 'Sem conexão com o servidor de e-mail.' } } : { ok: true, value: { ...summary(p.uid), folder: 'INBOX', text: 'Olá', html: null, attachments: [], messageId: `<m${p.uid}@exemplo.test>`, references: [], keywords: [] } });
+    await fresh(m);
+    await realClick(120);
+    await settle(200);
+    await key('t', {}, 'body');
+    await key('j', {}, 'body');
+    await sleep(300); // a abertura espera 160 ms depois da tecla
+    await settle(200);
+    const err = await layout();
+    const errText = await js(`document.getElementById('reader').textContent`);
+    await click('#reader-actions .tool.wide');
+    await sleep(100);
+    const errBack = await layout();
+    check('113 mensagem que não abre, ampliada: a barra só com o botão, e ele traz a lista de volta', err.wide && err.button && err.button.shown && /Não foi possível abrir/.test(errText) && !errBack.wide && errBack.listShown && errBack.button === null && /Não foi possível abrir/.test(await js(`document.getElementById('reader').textContent`)), { errText, wide: err.wide, open: err.open, button: err.button, backWide: errBack.wide, backList: errBack.listShown, backButton: errBack.button });
+    // Conversa: o botão está na barra dela, expandir outro bloco não sai
+    m = widthModel({ conversations: true });
+    threadOn(m, 'INBOX', [10, 8, 6], 'ta');
+    await fresh(m);
+    await realClick(10);
+    await settle();
+    await click('#reader-actions .tool.wide');
+    await key('[', {}, 'body');
+    await settle(300);
+    const conv = await layout();
+    const blocks = (await smoke()).blocks;
+    check('113 numa conversa: ampliada, [ abre o bloco anterior e continua ampliada', conv.wide && conv.button.pressed === 'true' && blocks && blocks.length === 3 && conv.reader === 1200, { conv, blocks });
+  } finally {
+    win.setSize(w0, h0);
+    await sleep(300);
+  }
+}
+
+async function scenario114() {
+  console.log('== 114. leitura ampliada com as pastas recolhidas, na janela estreita, na coluna única e em Agendados');
+  const [w0, h0] = win.getSize();
+  win.setContentSize(1200, 700);
+  try {
+    // Recolhido: o ≡ abre a gaveta por cima; escolher uma pasta mostra a lista dela
+    let m = widthModel({ foldersCollapsed: true, data: { INBOX: { uids: range(1, 10) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: range(1, 5) } } });
+    await fresh(m);
+    await realClick(10);
+    await settle(200);
+    await key('t', {}, 'body');
+    let v = await layout();
+    await click('#menu-btn');
+    await sleep(300);
+    const drawer = await layout();
+    await key('Escape');
+    await sleep(100);
+    const esc1 = await layout();
+    await click('#menu-btn');
+    await sleep(300);
+    await click('#folders .folder[data-path="Big"]');
+    await settle();
+    const chose = await layout();
+    check('114 recolhido e ampliado: o ≡ abre a gaveta por cima; Esc fecha só a gaveta; escolher a pasta mostra a lista dela', v.wide && !v.listShown && drawer.drawer && drawer.foldersShown && drawer.wide && !esc1.drawer && esc1.wide && !chose.wide && chose.listShown && !chose.drawer, { v, drawer, esc1, chose });
+    // A pasta que já estava aberta, escolhida na gaveta: também mostra a lista
+    await realClick(5);
+    await settle(200);
+    await key('t', {}, 'body');
+    await click('#menu-btn');
+    await sleep(300);
+    await click('#folders .folder[data-path="Big"]');
+    await settle();
+    const same = await layout();
+    check('114 escolher na gaveta a pasta já aberta: a lista volta e a mensagem fica', !same.wide && same.listShown && same.open === 5, same);
+    // "Fixar ao lado" e ⌘B com a leitura ampliada: as pastas aparecem ao lado
+    await key('t', {}, 'body');
+    await click('#menu-btn');
+    await sleep(300);
+    await click('#pane-pin');
+    await sleep(300);
+    const pinned = await layout();
+    await click('#menu-btn'); // recolhe de novo
+    await waitPane((x) => x.mode === 'collapsed' && !x.animating);
+    await key('t', {}, 'body');
+    await key('b', { metaKey: true, code: 'KeyB' }, 'body');
+    const byKey = await waitPane((x) => x.mode === 'side' && !x.animating && x.visible);
+    v = await layout();
+    check('114 "Fixar ao lado" e ⌘B: as pastas ficam ao lado e a lista volta', !pinned.wide && pinned.foldersShown && pinned.mode === 'side' && pinned.listShown && byKey.mode === 'side' && !v.wide && v.foldersShown && v.listShown && JSON.stringify(m.paneCalls) === '[false,true,false]', { pinned, v, calls: m.paneCalls });
+    // Janela estreita: some só a lista; coluna única: o botão não existe e "voltar" mostra a lista
+    win.setContentSize(800, 700);
+    await sleep(400);
+    await js('document.activeElement && document.activeElement.blur(); true');
+    await key('t', {}, 'body');
+    const narrow = await layout();
+    win.setContentSize(680, 700);
+    await sleep(400);
+    const single = await layout();
+    await key('t', {}, 'body');
+    const singleT = await layout();
+    await click('#reader-actions .tool.back');
+    await sleep(150);
+    const back = await layout();
+    win.setContentSize(1200, 700);
+    await sleep(400);
+    v = await layout();
+    check('114 até 900 px a leitura ocupa os 800; na coluna única o botão some e "voltar" mostra a lista (e ela fica ao alargar)', narrow.wide && narrow.reader === 800 && !single.wide && single.button && !single.button.shown && !singleT.wide && back.listShown && back.open === null && !v.wide && v.listShown, { narrow, single, back, v });
+    // Agendados
+    const t = Date.now();
+    const store = schedFake([
+      { id: 'a', sendAt: t + 2 * 3600 * 1000, message: { to: [{ name: 'Ana', address: 'ana@exemplo.test' }], cc: [], bcc: [], subject: 'Proposta', text: 'Linha 1' } },
+      { id: 'd', state: 'uncertain', sendAt: t - 30 * MIN, message: { to: [{ name: 'Davi', address: 'davi@exemplo.test' }], cc: [], bcc: [], subject: 'Incerta', text: 'x' } },
+    ]);
+    await fresh(schedModel(store));
+    await click('#folders .sched-row .folder');
+    await settle(300);
+    await click('#list .msg[data-job="a"]');
+    await settle(300);
+    await click('#reader-actions .tool.wide');
+    await sleep(100);
+    const job = await layout();
+    await key('k', {}, 'body');
+    await sleep(300);
+    await settle(200);
+    const next = await layout();
+    const openJob = (await smoke()).schedOpen;
+    await key('Escape', {}, 'body');
+    const out = await layout();
+    check('114 em Agendados: o botão amplia, ↑/k abre o outro ainda ampliado e Esc volta', job.wide && !job.listShown && job.button.pressed === 'true' && next.wide && !!openJob && openJob.id === 'd' && !out.wide && out.listShown, { job, next, openJob, out });
+    await key('t', {}, 'body');
+    const byT = await layout();
+    store.jobs = [];
+    send('scheduled', store.summary());
+    await sleep(600);
+    await settle(200);
+    const gone = await layout();
+    check('114 Agendados: T amplia; o aberto que saiu traz a lista de volta', byT.wide && !gone.wide && gone.listShown, { byT: byT.wide, wide: gone.wide, list: gone.listShown });
+  } finally {
+    win.setSize(w0, h0);
+    await sleep(300);
+  }
+}
+
+async function scenario115() {
+  console.log('== 115. a barra do leitor cabe no leitor mínimo (360 px), com todos os botões');
+  const [w0, h0] = win.getSize();
+  try {
+    const out = [];
+    for (const [w, conversations] of [[901, false], [1200, false], [1200, true]]) {
+      win.setContentSize(w, 700);
+      const m = widthModel({ conversations, paneWidths: { folders: 320, list: 640 } });
+      if (conversations) threadOn(m, 'INBOX', [10, 8], 'ta');
+      await fresh(m);
+      await realClick(10);
+      await settle();
+      const v = await layout();
+      const cut = await js(`(() => { const b = document.getElementById('reader-actions'); const r = b.getBoundingClientRect(); return Array.from(b.querySelectorAll('.tool')).filter((n) => { const x = n.getBoundingClientRect(); return x.width > 0 && (x.right > r.right + 0.5 || x.width < 24); }).length; })()`);
+      out.push({ w, conversations, folders: v.folders, list: v.list, reader: v.reader, fits: v.barFits, cut });
+    }
+    check('115 pastas e lista no máximo: o leitor fica com 360 ou mais e nenhum botão é cortado', out.every((o) => o.reader >= 360 && o.fits && o.cut === 0) && out[0].list === 901 - 320 - 360 && out[0].folders === 320, out);
+    // Todas as larguras do leitor, de 360 a 1500, em cada barra: os nomes só aparecem onde cabem
+    const measure = () => js(`(() => { const b = document.getElementById('reader-actions'); const r = b.getBoundingClientRect(); return { w: Math.round(r.width), over: b.scrollWidth - b.clientWidth, lbl: Array.from(b.querySelectorAll('.lbl')).filter((n) => n.getClientRects().length).length }; })()`);
+    const batch = () => widthModel({ data: { INBOX: { uids: range(1, 10) }, Archive: { uids: [] }, Trash: { uids: range(1, 5) }, Spam: { uids: range(1, 5) }, Big: { uids: [] } } });
+    const inFolder = (folder) => async () => {
+      await fresh(batch());
+      await js(`setFolder(${JSON.stringify(folder)}); true`);
+      await settle(200);
+      await realClick(folder === 'INBOX' ? 10 : 5);
+      await settle(200);
+    };
+    const jobIn = (state) => async () => {
+      await fresh(schedModel(schedFake([{ id: 'a', state, sendAt: Date.now() + 3600 * 1000, message: { to: [{ name: 'Ana', address: 'ana@exemplo.test' }], cc: [], bcc: [], subject: 'P', text: 'x' } }])));
+      await click('#folders .sched-row .folder');
+      await settle(200);
+      await click('#list .msg[data-job="a"]');
+      await settle(200);
+    };
+    const bars = {
+      mensagem: inFolder('INBOX'),
+      lixeira: inFolder('Trash'),
+      spam: inFolder('Spam'),
+      conversa: async () => { const m = widthModel({ conversations: true }); threadOn(m, 'INBOX', [10, 8], 'ta'); await fresh(m); await realClick(10); await settle(); },
+      selecao: async () => { await inFolder('Trash')(); await key('x', {}, 'body'); await settle(200); },
+      agendado: jobIn('scheduled'),
+      incerto: jobIn('uncertain'),
+    };
+    const sweep = {};
+    for (const [name, open] of Object.entries(bars)) {
+      win.setContentSize(1500, 700);
+      await open();
+      const seen = [];
+      // --list-w por cima do limite (só no teste) para passar pelas larguras de 360 a ~1070; as maiores, sem lista
+      for (let r = 360; r <= 1068; r += 12) {
+        await js(`document.getElementById('list-pane').style.width = '${1500 - 212 - r}px'; true`);
+        seen.push(await measure());
+      }
+      await js(`document.getElementById('list-pane').style.display = 'none'; document.getElementById('folders-pane').style.display = 'none'; true`);
+      for (let w = 1500; w >= 1060; w -= 40) {
+        win.setContentSize(w, 700);
+        await sleep(30);
+        seen.push(await measure());
+      }
+      sweep[name] = { min: Math.min(...seen.map((x) => x.w)), max: Math.max(...seen.map((x) => x.w)), over: seen.filter((x) => x.over > 0), labels: Math.max(...seen.map((x) => x.lbl)) };
+    }
+    check('115 de 360 a 1500 px, nenhuma barra do leitor passa da largura (mensagem, Lixeira, Spam, conversa, seleção, agendado e incerto), e com espaço os nomes aparecem', Object.values(sweep).every((x) => x.min <= 361 && x.max >= 1490 && x.over.length === 0 && x.labels >= 3), sweep);
+  } finally {
+    win.setSize(w0, h0);
+    await sleep(300);
+  }
+}
+
+/** Tecla pelo sendInputEvent: passa pelo main (before-input-event) e chega à página. */
+async function pressKey(keyCode, modifiers = []) {
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+  await sleep(150);
+}
+/** Entrada pelo CDP, sem esperar para sempre: trocar o iframe no meio deixa o comando sem resposta. */
+const cdpInput = (method, params) => Promise.race([win.webContents.debugger.sendCommand(method, params).catch(() => {}), sleep(400)]);
+/** Clique de mouse no texto do e-mail (CDP, com emulação de foco): o foco vai para o iframe. */
+async function focusBody() {
+  // Logo depois de o corpo aparecer (o iframe ainda muda de processo) o clique marca o iframe como ativo na página, mas
+  // as teclas continuam indo para ela: clica de novo até o quadro com o foco ser mesmo o do corpo
+  for (let i = 0; i < 20; i++) {
+    const p = await js(`(() => { const f = document.getElementById('body-frame'); if (!f) return null; const r = f.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + Math.min(r.height, 200) / 2) }; })()`);
+    if (p) for (const type of ['mousePressed', 'mouseReleased']) await cdpInput('Input.dispatchMouseEvent', { type, x: p.x, y: p.y, button: 'left', clickCount: 1 });
+    await sleep(100);
+    if (inBodyFrame() && (await js(`(document.activeElement || {}).id === 'body-frame'`))) return true;
+  }
+  return false;
+}
+const inBodyFrame = () => !!win.webContents.focusedFrame && win.webContents.focusedFrame !== win.webContents.mainFrame;
+/**
+ * Tecla com o foco no texto, como a do teclado: vai para o iframe (CDP; a página não a vê) e o main a vê antes. O CDP não
+ * passa pelo before-input-event e o sendInputEvent entrega também à página: por isso o aviso ao main é emitido aqui (a
+ * ligação de verdade é conferida no smoke do contêiner, com o xdotool: paneBodyKeys).
+ */
+async function pressInBody(key, input = {}) {
+  await cdpInput('Input.dispatchKeyEvent', { type: 'keyDown', key, code: key.length === 1 ? `Key${key.toUpperCase()}` : key, windowsVirtualKeyCode: { Escape: 27, Delete: 46 }[key] || key.toUpperCase().charCodeAt(0) });
+  win.webContents.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key, shift: false, control: false, alt: false, meta: false, isAutoRepeat: false, isComposing: false, ...input });
+  await sleep(150);
+}
+
+async function scenario116() {
+  console.log('== 116. leitura ampliada: teclado depois de clicar no texto, aviso agrupado, filtro repetido e janela que estreita com erro');
+  const [w0, h0] = win.getSize();
+  win.setContentSize(1200, 700);
+  try {
+    let m = widthModel({ data: { INBOX: { uids: range(1, 40) }, Archive: { uids: [] }, Trash: { uids: [] }, Spam: { uids: [] }, Big: { uids: [] } } });
+    // Um link enganoso no corpo (o "Link suspeito" abaixo)
+    m.handlers.open = (p) => ({ ok: true, value: { ...summary(p.uid), folder: 'INBOX', text: null, html: '<p>Texto do e-mail.</p><p>Outra linha.</p><p><a href="https://golpe.example.net/x">https://www.banco.example.com</a></p>', attachments: [], messageId: `<m${p.uid}@exemplo.test>`, references: [], keywords: [] } });
+    await fresh(m);
+    win.webContents.debugger.attach('1.3'); // só com a página carregada: sem ela, os comandos ficam sem resposta
+    await cdpInput('Emulation.setFocusEmulationEnabled', { enabled: true });
+    await realClick(40);
+    await settle(200);
+    // Com o foco no corpo a página não recebe a tecla: ela vem do main
+    const inBody = await focusBody();
+    await js(`window.__keys = 0; document.addEventListener('keydown', (e) => { if (e.isTrusted) window.__keys++; }, true); true`);
+    await pressInBody('t');
+    const on = await layout();
+    await focusBody();
+    const kept = {};
+    for (const mod of ['shift', 'meta', 'control', 'alt', 'isAutoRepeat', 'isComposing']) {
+      await pressInBody('t', { [mod]: true });
+      kept[mod] = (await layout()).wide;
+    }
+    await pressInBody('j');
+    await sleep(300);
+    await settle(200);
+    const next = await layout();
+    await focusBody();
+    await pressInBody('K'); // Caps Lock
+    await sleep(300);
+    await settle(200);
+    const prev = await layout();
+    await focusBody();
+    await pressInBody('e');
+    await pressInBody('Delete');
+    const still = await layout();
+    await pressInBody('Escape');
+    const off = await layout();
+    const trusted = await js('window.__keys');
+    check('116 foco no texto do e-mail: T amplia, J e K passam para a seguinte e a anterior, Esc volta (a página não vê essas teclas)', inBody && trusted === 0 && on.wide && Object.values(kept).every(Boolean) && next.wide && next.open === 39 && prev.open === 40 && !off.wide && off.listShown && off.open === 40, { inBody, trusted, on: on.wide, kept, next: next.open, prev: prev.open, off: off.wide });
+    check('116 ... e só essas: E e Delete no texto não mexem na mensagem', still.open === 40 && callsOf('move').length === 0, { open: still.open, moves: callsOf('move').length });
+    // Com o foco na página a tecla age uma vez só (o aviso do main é ignorado)
+    await js('document.activeElement && document.activeElement.blur(); true');
+    await pressKey('T');
+    const once = await layout();
+    const seen = await js('window.__keys');
+    await pressKey('Escape');
+    const onceOff = await layout();
+    check('116 foco na página: a tecla vale uma vez só', seen >= 1 && once.wide && !onceOff.wide, { seen, once: once.wide, off: onceOff.wide });
+    // Num campo ou com um modal, a tecla do main não faz nada
+    await js(`document.getElementById('search').focus(); true`);
+    send('body-key', { key: 't' });
+    await sleep(100);
+    const field = await layout();
+    await focusBody();
+    for (const bad of [null, {}, { key: 'e' }, { key: 'Delete' }, { key: 7 }]) send('body-key', bad);
+    await sleep(100);
+    check('116 body-key com o foco num campo, ou de outra tecla: nada', !field.wide && !(await layout()).wide && callsOf('move').length === 0);
+    // Esc no meio do arrasto com o foco no texto: desiste (a tecla vai para onde o foco está), e o foco volta ao texto
+    const again = await focusBody();
+    const d = await dragSplit('split-list', 60, { up: false });
+    const mid = await layout();
+    await pressInBody('Escape');
+    const undone = await layout();
+    await d.release();
+    const focusAfter = await js(`(document.activeElement || {}).id === 'body-frame'`);
+    await dragSplit('split-list', 0);
+    const focusClick = await js(`(document.activeElement || {}).id === 'body-frame'`);
+    check('116 arrastar com o foco no texto e Esc: a largura volta, nada é gravado e o foco volta ao texto (também num clique na divisória)', again && focusAfter && focusClick && mid.list === 444 && undone.list === 384 && undone.dragging === null && m.widthCalls.length === 0, { again, focusAfter, focusClick, mid: mid.list, undone: undone.list, sent: widthsSent(m) });
+    // Um Esc só fecha o modal aberto a partir do texto, mesmo com a página ocupada (o foco volta ao corpo ao fechar)
+    const twice = {};
+    for (const block of [0, 60]) {
+      await focusBody();
+      if (!(await layout()).wide) await pressInBody('t');
+      await focusBody();
+      send('link', { url: 'https://golpe.example.net/x' });
+      await sleep(150);
+      const modal = await js('!!state.modal');
+      if (block) js(`setTimeout(() => { const end = performance.now() + ${block}; while (performance.now() < end); }, 0); true`).catch(() => {});
+      await pressKey('Escape');
+      await sleep(200);
+      const after = await layout();
+      twice[block] = { modal, closed: await js('!state.modal'), wide: after.wide, open: after.open };
+    }
+    check('116 Esc num modal aberto a partir do texto: fecha só o modal (também com a página ocupada)', Object.values(twice).every((x) => x.modal && x.closed && x.wide && x.open === 40), twice);
+    await focusBody();
+    await pressInBody('Escape');
+    // "N e-mails novos" (aviso agrupado, sem uid) com a Entrada já aberta: a lista aparece, com as novas
+    await js('document.activeElement && document.activeElement.blur(); true');
+    await key('t', {}, 'body');
+    const before = (await layout()).wide;
+    m.data.INBOX.uids.push(41, 42, 43, 44);
+    const asked = calls.length;
+    send('open', { folder: 'INBOX', uid: null });
+    await waitUntil(() => callsOf('list', asked).length >= 1);
+    await settle();
+    let v = await layout();
+    const first = await js(`Number(document.querySelector('#list .msg[data-uid]').dataset.uid)`);
+    check('116 clicar no aviso "N e-mails novos" na ampliada: a lista aparece com as novas', before && !v.wide && v.listShown && first === 44, { before, wide: v.wide, first });
+    // "Ver mensagens com Fulano" com esse filtro já ligado: nada muda na busca, mas a lista aparece
+    m.searchData = { uids: range(1, 6) };
+    await click('#reader .meta-filter');
+    await settle();
+    await key('t', {}, 'body');
+    const w = (await layout()).wide;
+    const mark = calls.length;
+    await click('#reader .meta-filter');
+    await sleep(200);
+    v = await layout();
+    check('116 o mesmo filtro de contato de novo na ampliada: a lista aparece, sem outra busca', w && !v.wide && v.listShown && callsOf('search', mark).length === 0, { w, v: v.wide });
+    // Estreita para a coluna única, uma mensagem que não abre, alarga: o botão está lá
+    for (const collapsed of [false, true]) {
+      m = widthModel({ foldersCollapsed: collapsed });
+      m.handlers.open = (p) => (p.uid === 9 ? { ok: false, error: { code: 'offline', message: 'Sem conexão com o servidor de e-mail.' } } : { ok: true, value: { ...summary(p.uid), folder: 'INBOX', text: 'Olá', html: null, attachments: [], messageId: `<m${p.uid}@exemplo.test>`, references: [], keywords: [] } });
+      await fresh(m);
+      await realClick(10);
+      await settle(200);
+      await key('t', {}, 'body');
+      win.setContentSize(700, 700);
+      await sleep(400);
+      await key('j', {}, 'body');
+      await sleep(300);
+      await settle(200);
+      win.setContentSize(1200, 700);
+      await sleep(400);
+      const wideErr = await layout();
+      const has = !!wideErr.button && wideErr.button.shown;
+      if (has) await click('#reader-actions .tool.wide');
+      await sleep(100);
+      const list = await layout();
+      check(`116 janela estreita, mensagem que não abre, janela larga de novo (${collapsed ? 'recolhido' : 'ao lado'}): o botão para voltar está lá`, wideErr.wide && has && !list.wide && list.listShown, { wide: wideErr.wide, button: wideErr.button, back: list.wide });
+    }
+  } finally {
+    if (win.webContents.debugger.isAttached()) win.webContents.debugger.detach();
+    win.setSize(w0, h0);
+    await sleep(300);
+  }
+}
+
+async function scenario117() {
+  console.log('== 117. nas larguras mínimas: cabeçalhos, chips e nomes das pastas; a guardada maior que a tela; recolher sem pulo');
+  const [w0, h0] = win.getSize();
+  win.setContentSize(1200, 700);
+  /** Botões do cabeçalho e dos filtros que não dá para clicar no meio, ou que passam da lista. */
+  const reach = () => js(`(() => {
+    const pane = document.getElementById('list-pane').getBoundingClientRect();
+    const bad = [];
+    for (const n of document.querySelectorAll('#list-head button, #filter-bar button')) {
+      if (n.hidden || !n.getClientRects().length) continue;
+      const r = n.getBoundingClientRect();
+      const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      if (r.right > pane.right + 0.5 || !(at && n.contains(at))) bad.push((n.getAttribute('aria-label') || n.textContent).slice(0, 40) + ' ' + Math.round(r.right - pane.right));
+    }
+    const bar = document.getElementById('filter-bar');
+    if (bar.scrollWidth > bar.clientWidth) bad.push('a barra de filtros rola ' + (bar.scrollWidth - bar.clientWidth));
+    const h = document.querySelector('#list-head h2').getBoundingClientRect();
+    return { bad, title: Math.round(h.width), list: Math.round(pane.width) };
+  })()`);
+  try {
+    const long = { address: 'maria.aparecida.dos.santos@exemplo-comercial.test', name: 'Maria Aparecida dos Santos' };
+    const out = {};
+    for (const list of [220, 230, 256, 300]) {
+      const m = widthModel({ paneWidths: { folders: null, list }, data: { INBOX: { uids: range(1, 10) }, Archive: { uids: [] }, Trash: { uids: range(1, 5) }, Spam: { uids: [] }, Big: { uids: [] } } });
+      m.searchData = { uids: range(1, 6) };
+      await fresh(m);
+      out[`${list} entrada`] = await reach();
+      await js(`setFolder('Trash'); true`);
+      await settle(200);
+      out[`${list} lixeira`] = await reach();
+      await js(`setFolder('INBOX'); runSearch('proposta'); true`);
+      await settle(200);
+      out[`${list} busca`] = await reach();
+      await js(`setFilters({ contact: ${JSON.stringify(long)}, unseen: true }); true`);
+      await settle(200);
+      out[`${list} filtros`] = await reach();
+    }
+    check('117 lista de 220 a 300: todo botão do cabeçalho e dos filtros cabe e dá para clicar, e o título aparece (Entrada, Lixeira, busca, contato comprido)', Object.values(out).every((o) => o.bad.length === 0 && o.title >= 30), out);
+    // Pastas no mínimo com contadores grandes e subpastas
+    const folders = [
+      ...BATCH_FOLDERS.map((f) => (f.special === 'inbox' ? { ...f, unseen: 1234 } : { ...f })),
+      { path: 'Clientes', name: 'Clientes', special: null, level: 0, unseen: 5, total: 9, noselect: false, delimiter: '/', parent: null },
+      { path: 'Clientes/Janeiro', name: 'Janeiro', special: null, level: 1, unseen: 22, total: 30, noselect: false, delimiter: '/', parent: 'Clientes' },
+      { path: 'Clientes/Janeiro/Pagos', name: 'Pagos', special: null, level: 2, unseen: 14, total: 30, noselect: false, delimiter: '/', parent: 'Clientes/Janeiro' },
+    ];
+    const f = widthModel({ folders, paneWidths: { folders: 160, list: null } });
+    await fresh(f);
+    const names = await js(`(() => { const o = {}; for (const b of document.querySelectorAll('#folders .folder[data-path]')) o[b.dataset.path] = Math.round(b.querySelector('.name').getBoundingClientRect().width); const p = document.getElementById('folders-pane'); return { o, over: p.scrollWidth - p.clientWidth }; })()`);
+    check('117 pastas em 160 com 1.234 não lidas e subpastas: nenhum nome some e nada passa do painel', names.o.INBOX >= 38 && names.o.Clientes >= 38 && names.o['Clientes/Janeiro'] >= 25 && names.o['Clientes/Janeiro/Pagos'] >= 14 && names.over <= 0, names);
+    const busy = await js(`(() => {
+      setFolderBusy('Trash', 'Esvaziando…');
+      setFolderBusy('Clientes/Janeiro', 'Apagando…');
+      const out = {};
+      for (const path of ['Trash', 'Clientes/Janeiro']) {
+        const b = document.querySelector('#folders .folder[data-path="' + path + '"]');
+        out[path] = { name: Math.round(b.querySelector('.name').getBoundingClientRect().width), over: Math.round(b.querySelector('.count').getBoundingClientRect().right - b.getBoundingClientRect().right) };
+      }
+      return out;
+    })()`);
+    check('117 pastas em 160 com "Esvaziando…" e "Apagando…": o nome continua à vista e nada passa do botão', Object.values(busy).every((b) => b.name >= 30 && b.over <= 0), busy);
+    // A guardada maior do que cabe não é trocada por um gesto que não muda nada na tela
+    const kept = {};
+    for (const [name, widths] of [['guardada', { folders: null, list: 640 }], ['padrao', { folders: 320, list: null }]]) {
+      win.setContentSize(name === 'guardada' ? 1000 : 910, 700);
+      await sleep(300);
+      const m = widthModel({ paneWidths: widths });
+      await fresh(m);
+      const small = (await layout()).list;
+      await js(`document.getElementById('split-list').focus(); true`);
+      await key('ArrowRight', {}, '#split-list');
+      await key('End', {}, '#split-list');
+      await dragSplit('split-list', 12);
+      await sleep(600);
+      win.setContentSize(1400, 700);
+      await sleep(400);
+      kept[name] = { small, sent: m.widthCalls, big: (await layout()).list };
+    }
+    check('117 no limite da janela, → e arrastar para a direita não trocam a medida guardada (nem o padrão)', kept.guardada.small === 428 && kept.guardada.sent.length === 0 && kept.guardada.big === 640 && kept.padrao.small === 230 && kept.padrao.sent.length === 0 && kept.padrao.big === 400, kept);
+    // Com zoom (ou tela a 125%) a largura é quebrada: → e arrastar no limite também não trocam a guardada; ← ainda muda
+    const zoomed = {};
+    try {
+      for (const [level, width] of [[0.5, 1000], [1, 1064], [1, 1089]]) {
+        win.setContentSize(width, 700);
+        const m = widthModel({ paneWidths: { folders: null, list: 640 } });
+        await fresh(m);
+        win.webContents.setZoomLevel(level);
+        await sleep(400);
+        const real = await js(`document.getElementById('list-pane').getBoundingClientRect().width`);
+        await js(`document.getElementById('split-list').focus(); true`);
+        await key('ArrowRight', {}, '#split-list');
+        await key('End', {}, '#split-list');
+        const d = await dragSplit('split-list', 12, { up: false, zoom: 1.2 ** level });
+        const held = (await layout()).dragging; // o arrasto pegou mesmo a divisória
+        await d.release();
+        await sleep(500);
+        const none = m.widthCalls.length;
+        const aria = await js(`(() => { syncSplits(); const n = document.getElementById('split-list'); return Number(n.getAttribute('aria-valuenow')) <= Number(n.getAttribute('aria-valuemax')); })()`);
+        await key('ArrowLeft', {}, '#split-list');
+        await sleep(600);
+        zoomed[`${level} em ${width}`] = { real, held, none, aria, left: m.widthCalls.length, limited: real < 640 };
+      }
+    } finally {
+      win.webContents.setZoomLevel(0);
+      await sleep(200);
+    }
+    check('117 no limite com zoom: →, End e arrastar não trocam a medida guardada, ← muda', Object.values(zoomed).every((z) => z.limited && z.held === 'list' && z.none === 0 && z.aria && z.left === 1) && Object.values(zoomed).some((z) => z.real % 1 >= 0.5), zoomed);
+    // Recolher e mostrar as pastas com a lista limitada pela janela: o leitor nunca fica menor do que era nem a lista pula
+    win.setContentSize(1000, 700);
+    await sleep(300);
+    const m = widthModel({ paneWidths: { folders: null, list: 640 } });
+    await fresh(m);
+    const frames = (on) => js(`(() => {
+      const w = () => ({ list: Math.round(document.getElementById('list-pane').getBoundingClientRect().right), reader: Math.round(document.getElementById('reader').getBoundingClientRect().width) });
+      const at = [w()];
+      setPaneClass(${on}, { animate: true });
+      const runs = document.getAnimations().filter((a) => a.effect && a.effect.target && ['folders-pane', 'list-pane'].includes(a.effect.target.id));
+      for (const a of runs) a.pause();
+      for (const t of [0, 35, 70, 105, 139]) { for (const a of runs) a.currentTime = t; at.push(w()); }
+      for (const a of runs) a.play();
+      return { n: runs.length, at };
+    })()`);
+    const closing = await frames(true);
+    await sleep(500);
+    await js('state.foldersCollapsed = true; true');
+    const opening = await frames(false);
+    await sleep(500);
+    check('117 recolher e mostrar as pastas com a lista no limite: o leitor fica sempre com 360 ou mais e a borda da lista não pula', closing.n >= 2 && opening.n >= 2 && [...closing.at, ...opening.at].every((x) => x.reader >= 358) && [...closing.at, ...opening.at].every((x) => Math.abs(x.list - 640) <= 3), { closing, opening });
+  } finally {
+    win.setSize(w0, h0);
+    await sleep(300);
+  }
+}
+
 async function main() {
   win = new BrowserWindow({ show: false, width: 1100, height: 700, webPreferences: { preload: path.join(ROOT, 'src/preload/mail.js'), contextIsolation: true, sandbox: true } });
+  // As teclas do corpo do e-mail (1.8) vêm do main: o mesmo módulo que o accounts.js liga na view da conta
+  try {
+    require(path.join(ROOT, 'src/main/mail/body-keys.js')).forwardBodyKeys(win.webContents);
+  } catch {
+    // versão anterior à 1.8
+  }
   console.log(`== tela de: ${ROOT}`);
   // MAIL_SCREEN_ONLY=22,24 roda só esses cenários (depuração)
   const only = (process.env.MAIL_SCREEN_ONLY || '').split(',').filter(Boolean);
-  for (const scenario of [scenario1, scenario2, scenario3, scenario4, scenario5, scenario6, scenario7, scenario8, scenario9, scenario10, scenario11, scenario12, scenario13, scenario14, scenario15, scenario16, scenario17, scenario18, scenario19, scenario20, scenario21, scenario22, scenario23, scenario24, scenario25, scenario26, scenario27, scenario28, scenario29, scenario30, scenario31, scenario32, scenario33, scenario34, scenario35, scenario36, scenario37, scenario38, scenario39, scenario40, scenario41, scenario42, scenario43, scenario44, scenario45, scenario46, scenario47, scenario48, scenario49, scenario50, scenario51, scenario52, scenario53, scenario54, scenario55, scenario56, scenario57, scenario58, scenario59, scenario60, scenario61, scenario62, scenario63, scenario64, scenario65, scenario66, scenario67, scenario68, scenario69, scenario70, scenario71, scenario72, scenario72rest, scenario73, scenario74, scenario75, scenario76, scenario77, scenario78, scenario79, scenario80, scenario81, scenario82, scenario83, scenario90, scenario91, scenario92, scenario93, scenario94, scenario95, scenario96, scenario97, scenario98, scenario99, scenario100, scenario101, scenario102, scenario103, scenario104, scenario105, scenario106, scenario107, scenario108, scenario109, scenario110, scenario111]) {
+  for (const scenario of [scenario1, scenario2, scenario3, scenario4, scenario5, scenario6, scenario7, scenario8, scenario9, scenario10, scenario11, scenario12, scenario13, scenario14, scenario15, scenario16, scenario17, scenario18, scenario19, scenario20, scenario21, scenario22, scenario23, scenario24, scenario25, scenario26, scenario27, scenario28, scenario29, scenario30, scenario31, scenario32, scenario33, scenario34, scenario35, scenario36, scenario37, scenario38, scenario39, scenario40, scenario41, scenario42, scenario43, scenario44, scenario45, scenario46, scenario47, scenario48, scenario49, scenario50, scenario51, scenario52, scenario53, scenario54, scenario55, scenario56, scenario57, scenario58, scenario59, scenario60, scenario61, scenario62, scenario63, scenario64, scenario65, scenario66, scenario67, scenario68, scenario69, scenario70, scenario71, scenario72, scenario72rest, scenario73, scenario74, scenario75, scenario76, scenario77, scenario78, scenario79, scenario80, scenario81, scenario82, scenario83, scenario90, scenario91, scenario92, scenario93, scenario94, scenario95, scenario96, scenario97, scenario98, scenario99, scenario100, scenario101, scenario102, scenario103, scenario104, scenario105, scenario106, scenario107, scenario108, scenario109, scenario110, scenario111, scenario112, scenario113, scenario114, scenario115, scenario116, scenario117]) {
     // o 72 tem duas partes (scenario72 e scenario72rest): MAIL_SCREEN_ONLY=72 roda as duas
     if (only.length && !only.includes(scenario.name.replace('scenario', '').replace(/rest$/, ''))) continue;
     // Uma conferência que quebra (botão que não existe numa versão antiga…) não impede as outras

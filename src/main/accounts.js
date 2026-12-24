@@ -15,6 +15,7 @@ const { RAIL_WIDTH, FRAME_MARGIN, FRAME_RADIUS, SERVICES, isService, ACCOUNT_COL
 const CALL_TITLE_RE = /(liga[çc][ãa]o|chamada) de (voz|v[ií]deo) recebida|incoming (voice|video) call|llamada .*entrante/i;
 const { configureSession, applySpellLanguages, USER_AGENT } = require('./wa-session');
 const { keepAwakeReason, hideTiming, trimBlockReason, trimRetryIn } = require('./hiding');
+const { forwardBodyKeys } = require('./mail/body-keys');
 const MEM_REPLY_MS = 3000; // linha "memória" (1.7): quanto o main espera a resposta de cada view
 
 const PRELOAD = path.join(__dirname, '..', 'preload', 'account.js');
@@ -543,6 +544,7 @@ class AccountManager extends EventEmitter {
     });
     wc.on('will-attach-webview', (event) => event.preventDefault());
     wc.on('context-menu', (_event, params) => this.showPageContextMenu(wc, params, { mail: true }));
+    forwardBodyKeys(wc); // T, Esc, J e K depois de um clique no texto do e-mail (1.8)
     wc.on('did-finish-load', () => {
       entry.loaded = true;
       entry.forceUnload = false;

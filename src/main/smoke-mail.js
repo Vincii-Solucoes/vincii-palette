@@ -1973,6 +1973,108 @@ async function smokeMail({ result, dir, manager, mail, win, shellJs, delay, shot
     await openFolder('INBOX');
   });
 
+  // ---------- 11d. (1.8) Larguras das pastas e da lista (arrastar de verdade, a medida no perfil) e "Ampliar leitura" ----------
+  await step('larguras', async () => {
+    const onDisk = () => {
+      try {
+        return JSON.stringify((JSON.parse(fs.readFileSync(path.join(userData, 'palette.json'), 'utf8')).settings || {}).mailPaneWidths || null);
+      } catch {
+        return null;
+      }
+    };
+    const layout = () => view.js(`(() => {
+      const s = window.__mailSmoke && window.__mailSmoke.state();
+      if (!s || !s.layout) return null;
+      const shown = (id) => { const n = document.getElementById(id); return getComputedStyle(n).visibility === 'visible' && n.getClientRects().length > 0 && n.getBoundingClientRect().right > 0; };
+      const b = document.querySelector('#reader-actions .tool.wide');
+      const bar = document.getElementById('reader-actions');
+      return { ...s.layout, folderCount: (s.folders || []).length, foldersShown: shown('folders-pane'), panes: Math.round(document.getElementById('panes').getBoundingClientRect().width), open: s.openUid, pressed: b ? b.getAttribute('aria-pressed') : null, fits: bar ? bar.scrollWidth <= bar.clientWidth : null };
+    })()`);
+    const drag = async (split, dx) => {
+      const start = await layout();
+      const p = await view.js(`(() => { const r = document.getElementById(${JSON.stringify(split)}).getBoundingClientRect(); return { x: Math.round(r.left) + 2, y: Math.round(r.top + r.height / 2) }; })()`);
+      const at = (type, x, extra = {}) => wc.sendInputEvent({ type, x, y: p.y, button: 'left', ...extra });
+      at('mouseMove', p.x);
+      at('mouseDown', p.x, { clickCount: 1 });
+      await delay(60);
+      for (let i = 1; i <= 5; i++) {
+        at('mouseMove', p.x + Math.round((dx * i) / 5), { modifiers: ['leftButtonDown'] });
+        await delay(40);
+      }
+      // ao vivo, com o botão ainda apertado (com quadros lentos a tela leva um pouco a chegar no fim do arrasto)
+      const pane = split === 'split-list' ? 'list' : 'folders';
+      const live = (await waitFor(async () => {
+        const l = await layout();
+        return l && l.dragging === pane && l[pane] === start[pane] + dx ? l : null;
+      }, 3000, 50)) || (await layout());
+      at('mouseUp', p.x + dx, { clickCount: 1 });
+      await delay(200);
+      return live;
+    };
+    await openFolder('INBOX');
+    const before = await layout();
+    const live = await drag('split-list', -60);
+    await drag('split-folders', -30);
+    const after = await layout();
+    ok('paneDrag', !!before && before.widths.folders === null && before.widths.list === null && live && live.dragging === 'list' && live.list === before.list - 60 && after.list === before.list - 60 && after.folders === before.folders - 30 && after.reader === before.reader + 90 && after.dragging === null, { before, live, after });
+    const wanted = JSON.stringify({ folders: before.folders - 30, list: before.list - 60 });
+    const saved = await waitFor(() => (onDisk() === wanted ? true : null), 8000, 200);
+    manager.reload(id);
+    await delay(500);
+    const reloaded = await waitFor(async () => {
+      const l = await layout();
+      return l && l.folderCount && l.list ? l : null;
+    }, 20000, 300);
+    ok('paneWidthPref', saved === true && !!reloaded && reloaded.folders === before.folders - 30 && reloaded.list === before.list - 60, { saved, disk: onDisk(), reloaded });
+    // "Ampliar leitura" com uma mensagem de verdade: o botão, o Esc, e o corpo sem recarregar
+    await openFolder('INBOX');
+    const first = await waitFor(() => view.js(`(() => { const r = document.querySelector('#list .msg[data-uid]'); if (!r) return null; r.click(); return Number(r.dataset.uid); })()`), 15000, 300);
+    await waitFor(() => view.js(`!!document.getElementById('body-frame') && !!document.querySelector('#reader-actions .tool.wide')`), 15000, 200);
+    await view.js(`document.getElementById('body-frame').__mesmo = 1; true`);
+    await view.click('#reader-actions .tool.wide');
+    await delay(200);
+    const wide = await layout();
+    const same = await view.js(`!!(document.getElementById('body-frame') || {}).__mesmo`);
+    await shot('mail-wide.png', wc);
+    await view.js(`document.activeElement && document.activeElement.blur(); document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); true`);
+    await delay(200);
+    const back = await layout();
+    ok('paneReaderWide', !!first && !!wide && wide.wide && !wide.listShown && !wide.foldersShown && wide.reader === wide.panes && wide.pressed === 'true' && wide.fits && same && !!back && !back.wide && back.listShown && back.foldersShown && back.open === wide.open && back.list === before.list - 60, { first, wide, same, back });
+    // Depois de um clique no texto do e-mail (iframe), T e Esc de verdade (contêiner: o run-smoke.sh aperta pelo xdotool)
+    // passam pelo main (body-keys.js): o sendInputEvent entregaria a tecla também à página
+    if (process.env.PALETTE_SMOKE_SELKEYS === '1') {
+      const spot = await view.js(`(() => { const r = document.getElementById('body-frame').getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + Math.min(r.height, 160) / 2) }; })()`);
+      wc.focus();
+      // Clica até o teclado estar mesmo no quadro do corpo (logo depois de ele aparecer, o clique marca só o iframe)
+      const inBody = await waitFor(async () => {
+        await cdpClick(spot.x, spot.y);
+        await delay(150);
+        return (wc.focusedFrame && wc.focusedFrame !== wc.mainFrame) || null;
+      }, 5000, 100);
+      await view.js(`window.__pageKeys = 0; document.addEventListener('keydown', (e) => { if (e.isTrusted) window.__pageKeys++; }, true); true`);
+      fs.writeFileSync(path.join(dir, 'body-key-t'), String(Date.now()));
+      const keyWide = await waitFor(async () => ((await layout()) || {}).wide || null, 30000, 100);
+      fs.writeFileSync(path.join(dir, 'body-key-esc'), String(Date.now()));
+      const keyBack = await waitFor(async () => { const l = await layout(); return l && !l.wide && l.listShown ? l : null; }, 30000, 100);
+      const pageKeys = await view.js('window.__pageKeys'); // 0: a tecla de verdade não passou pela página
+      ok('paneBodyKeys', !!inBody && !!keyWide && !!keyBack && pageKeys === 0, { inBody, keyWide, keyBack: !!keyBack, pageKeys });
+    } else details.paneBodyKeys = 'só no contêiner Linux (xdotool)';
+    // Dois cliques em cada divisória: o padrão, também no perfil (as etapas seguintes medem a tela de sempre)
+    for (const split of ['split-list', 'split-folders']) {
+      const p = await view.js(`(() => { const r = document.getElementById(${JSON.stringify(split)}).getBoundingClientRect(); return { x: Math.round(r.left) + 2, y: Math.round(r.top + r.height / 2) }; })()`);
+      for (const n of [1, 2]) {
+        wc.sendInputEvent({ type: 'mouseDown', x: p.x, y: p.y, button: 'left', clickCount: n });
+        wc.sendInputEvent({ type: 'mouseUp', x: p.x, y: p.y, button: 'left', clickCount: n });
+      }
+      await delay(200);
+    }
+    const reset = await layout();
+    const cleared = await waitFor(() => (onDisk() === '{"folders":null,"list":null}' ? true : null), 8000, 200);
+    ok('paneReset', !!reset && reset.list === before.list && reset.folders === before.folders && cleared === true, { reset, disk: onDisk() });
+    if (cleared !== true) await view.js(`choosePaneWidth('list', null); choosePaneWidth('folders', null); true`);
+    await openFolder('INBOX');
+  });
+
   // ---------- 12b. Envio: responde antes da cópia, reenvio do mesmo Message-ID, prazo do main e Message-ID inválido ----------
   await step('reenvio e prazo', async () => {
     const sentPath = pathOf('sent', 'Sent');

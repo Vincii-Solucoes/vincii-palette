@@ -28,6 +28,7 @@ const { createContacts } = require('./contacts');
 const { createSignatures, REV_RE: SIG_REV_RE } = require('./signatures');
 const { createTemplates } = require('./templates');
 const { createScheduler } = require('./scheduler');
+const { cleanPaneWidths, paneWidthsPatch } = require('./panes');
 const { ACCOUNT_COLORS } = require('../constants');
 const autoconfig = require('./autoconfig');
 const presets = require('./presets');
@@ -2015,6 +2016,17 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
           return { ok: true, value: settings().mailFoldersCollapsed === true };
         },
       },
+      // Larguras das pastas e da lista (1.8): também do app inteiro; só px inteiros ou null (o padrão), a que não veio fica
+      setPaneWidths: {
+        kind: 'local',
+        run: (id, p) => {
+          const patch = paneWidthsPatch(p);
+          if (!patch) return fail('invalid', 'Pedido inválido.');
+          if (typeof setSetting !== 'function') return fail('unknown', 'Não foi possível guardar esta preferência.');
+          setSetting('mailPaneWidths', { ...cleanPaneWidths(settings().mailPaneWidths), ...patch });
+          return { ok: true, value: cleanPaneWidths(settings().mailPaneWidths) };
+        },
+      },
       scheduledAction: {
         kind: 'local',
         run: (id, p) => (typeof p.id === 'string' && SCHEDULE_ACTIONS.includes(p.action) ? scheduler.action(id, { id: p.id, action: p.action, sendAt: p.sendAt, anyway: p.anyway === true }) : fail('invalid', 'Pedido inválido.')),
@@ -2048,13 +2060,14 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
   }
 
   /**
-   * Configurações das telas de e-mail mudaram (Agrupar conversas, painel de pastas recolhido): evento 'prefs' com as
-   * duas para cada conta de e-mail; o log diz qual mudou (key do applySetting; sem key, as conversas).
+   * Configurações das telas de e-mail mudaram (Agrupar conversas, painel de pastas recolhido, larguras dos painéis):
+   * evento 'prefs' com as três para cada conta de e-mail; o log diz qual mudou (key do applySetting; sem key, as conversas).
    */
   function prefsChanged(key) {
-    const prefs = { conversations: settings().mailConversations !== false, foldersCollapsed: settings().mailFoldersCollapsed === true };
+    const prefs = { conversations: settings().mailConversations !== false, foldersCollapsed: settings().mailFoldersCollapsed === true, paneWidths: cleanPaneWidths(settings().mailPaneWidths) };
     for (const a of mailAccounts()) sendToView(a.id, 'prefs', prefs);
     if (key === 'mailFoldersCollapsed') log(`painel de pastas: ${prefs.foldersCollapsed ? 'recolhido' : 'ao lado'}`);
+    else if (key === 'mailPaneWidths') log(`larguras dos painéis: pastas=${prefs.paneWidths.folders || 'padrão'} lista=${prefs.paneWidths.list || 'padrão'}`);
     else log(`agrupar conversas: ${prefs.conversations ? 'ligado' : 'desligado'}`);
   }
 
@@ -2075,6 +2088,7 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
       showSubject: settings().mailShowSubject !== false,
       conversations: settings().mailConversations !== false,
       foldersCollapsed: settings().mailFoldersCollapsed === true,
+      paneWidths: cleanPaneWidths(settings().mailPaneWidths),
       tags: tagsOf(id).map(tagView),
       contactsCount: contacts.count(id),
       sig: sigs.summary(id),

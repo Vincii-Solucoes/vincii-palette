@@ -23,7 +23,7 @@ LIMIT=900 # 1.7: a etapa da conta escondida de verdade soma uns 4 min
 if [ -n "${MAIL_HOST:-}" ]; then
   [ -n "${MAIL_PASSWORD:-}" ] || { echo "MAIL_HOST sem MAIL_PASSWORD (senha de teste da ana@palette.test)" >&2; kill $XV; exit 64; }
   # PALETTE_MAIL_BATCH_CHUNK=2: o lote da seleção em pedaços de 2 (a etapa "seleção" confere 3 move para 5 mensagens);
-  # PALETTE_SMOKE_SELKEYS=1: a mesma etapa pede Ctrl+A e Ctrl+Z reais (abaixo, pelo xdotool)
+  # PALETTE_SMOKE_SELKEYS=1: a mesma etapa pede Ctrl+A e Ctrl+Z reais (abaixo, pelo xdotool) e a "larguras", T e Esc
   MAIL_ENV=(PALETTE_SMOKE_MAIL="$MAIL_HOST:${MAIL_PORTS:-993:143:465:587}" PALETTE_SMOKE_MAIL_PASSWORD="$MAIL_PASSWORD" PALETTE_SCHEDULE_MIN_MS=10000 PALETTE_MAIL_BATCH_CHUNK=2 PALETTE_SMOKE_SELKEYS=1)
   [ -n "${MAIL_FAKE_SAFESTORAGE:-}" ] && MAIL_ENV+=(PALETTE_MAIL_FAKE_SAFESTORAGE=1)
   [ -n "${MAIL_ONLY:-}" ] && MAIL_ENV+=(PALETTE_SMOKE_ONLY=mail)
@@ -70,6 +70,8 @@ if [ -n "${MAIL_HOST:-}" ]; then
       echo "$1: $2 enviado" >> /root/smoke-out/xdotool-sel.log
     }
     press sel-keys-a ctrl+a && press sel-keys-z ctrl+z
+    # 1.8: T e Esc com o foco no texto do e-mail (a etapa "larguras" clica nele antes de cada marca)
+    press body-key-t t && press body-key-esc Escape
   ) &
 fi
 timeout "$LIMIT" dbus-run-session -- env PALETTE_SMOKE=/root/smoke-out "${CLIPBOARD[@]}" "${MAIL_ENV[@]}" PALETTE_STUCK_MS=45000 PALETTE_MEM_LOG_MS=30000 PALETTE_HIDE_AFTER_MS=8000 PALETTE_USER_DATA=/root/profile-smoke /opt/Palette/palette --no-sandbox --disable-gpu --disable-dev-shm-usage > /root/smoke-out/app.log 2>&1

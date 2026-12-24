@@ -18,6 +18,7 @@ const { createPicker } = require('./picker');
 const { createCallPopup } = require('./callpopup');
 const { createMailService, sanitizeMailConfig, connectionChanged, hasSeparateSmtp } = require('./mail/service');
 const { quitWarnCount } = require('./mail/scheduler');
+const { cleanPaneWidths } = require('./mail/panes');
 const { formatMemoryLine, checkMemoryLines, MEMORY_LINE_RE } = require('./memory');
 const { privateMemory } = require('./procmem');
 const { migrateSpellSettings } = require('./spell');
@@ -46,7 +47,7 @@ const DEFAULTS = {
   accounts: [],
   activeId: null,
   bounds: null,
-  settings: { startAtLogin: false, closeToTray: true, spellLanguages: DEFAULT_SPELL_LANGUAGES, theme: 'dark', switchOnCall: true, askWhereToSave: true, alwaysOnTop: false, globalShortcut: false, fileDialog: 'palette', mailShowSubject: true, mailConversations: true, mailScheduleQuitWarn: true, mailFoldersCollapsed: false, hiddenThrottle: true },
+  settings: { startAtLogin: false, closeToTray: true, spellLanguages: DEFAULT_SPELL_LANGUAGES, theme: 'dark', switchOnCall: true, askWhereToSave: true, alwaysOnTop: false, globalShortcut: false, fileDialog: 'palette', mailShowSubject: true, mailConversations: true, mailScheduleQuitWarn: true, mailFoldersCollapsed: false, mailPaneWidths: { folders: null, list: null }, hiddenThrottle: true },
   // Pastas para separar as contas (trabalho, pessoal…): { id, name, icon }; activeFolder null = todas
   folders: [],
   activeFolder: null,
@@ -621,6 +622,9 @@ function applySetting(key, value) {
     case 'mailFoldersCollapsed':
       settings.mailFoldersCollapsed = !!value; // painel de pastas recolhido (1.7), pela própria tela de e-mail
       break;
+    case 'mailPaneWidths':
+      settings.mailPaneWidths = cleanPaneWidths(value); // larguras das pastas e da lista (1.8), idem
+      break;
     case 'alwaysOnTop':
       settings.alwaysOnTop = !!value;
       if (win && !win.isDestroyed()) win.setAlwaysOnTop(settings.alwaysOnTop);
@@ -653,8 +657,8 @@ function applySetting(key, value) {
   store.set('settings', settings);
   if (key === 'theme') applyTheme();
   if (key === 'alwaysOnTop') rebuildMenu();
-  // as telas de e-mail abertas reagrupam a lista / recolhem o painel de pastas
-  if ((key === 'mailConversations' || key === 'mailFoldersCollapsed') && mail) mail.prefsChanged(key);
+  // as telas de e-mail abertas reagrupam a lista / recolhem o painel de pastas / mudam as larguras
+  if (['mailConversations', 'mailFoldersCollapsed', 'mailPaneWidths'].includes(key) && mail) mail.prefsChanged(key);
   sendState();
   return fullState();
 }

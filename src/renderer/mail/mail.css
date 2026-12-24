@@ -309,7 +309,7 @@ textarea.input { resize: vertical; min-height: 96px; line-height: 1.5; }
 /* ---------- pastas ---------- */
 #folders-pane {
   flex: none;
-  width: 212px;
+  width: var(--folders-w, 212px); /* --folders-w: a largura escolhida na divisória (1.8), senão o padrão */
   overflow-y: auto;
   padding: 10px 8px 16px;
   background: var(--bg-elevated);
@@ -373,7 +373,8 @@ textarea.input { resize: vertical; min-height: 96px; line-height: 1.5; }
 .folder-row:hover > .folder .count, .folder-row:focus-within > .folder .count, .folder-row:has(> .folder-more.open) > .folder .count { opacity: 0; }
 .folder-row:hover > .folder:has(+ .folder-more[hidden]) .count, .folder-row:focus-within > .folder:has(+ .folder-more[hidden]) .count { opacity: 1; }
 .folder-row.busy > .folder { cursor: progress; }
-.folder-row.busy > .folder .count { opacity: 1; background: none; color: var(--muted); font-weight: 600; }
+.folder-row.busy > .folder .name { min-width: 34px; }
+.folder-row.busy > .folder .count { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; opacity: 1; background: none; color: var(--muted); font-weight: 600; }
 .folder.flash { animation: folder-flash 1.4s ease-out; }
 @keyframes folder-flash { 0%, 40% { background: var(--teal-dim); color: var(--teal-text); } 100% { background: transparent; } }
 .folder.drop-target { background: var(--teal-dim); color: var(--teal-text); box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--teal) 60%, transparent); }
@@ -429,7 +430,7 @@ textarea.input { resize: vertical; min-height: 96px; line-height: 1.5; }
   body.folders-collapsed.drawer-open #folders-pane { transform: none; visibility: visible; }
   body.folders-collapsed .pane-head { display: flex; }
   /* Recolher e mostrar: a margem leva o painel (e empurra lista e leitor) em 140 ms */
-  body.folders-collapsing #folders-pane { margin-left: -213px; }
+  body.folders-collapsing #folders-pane { margin-left: calc(-1px - var(--folders-w, 212px)); }
   body.folders-anim #folders-pane { transition: margin-left 0.14s ease-out; }
   /* Painel ao lado: nunca há gaveta nem fundo escuro (a janela alargada com a gaveta aberta deixava o fundo cobrindo tudo) */
   body:not(.folders-collapsed) #drawer-backdrop { display: none; }
@@ -438,22 +439,49 @@ textarea.input { resize: vertical; min-height: 96px; line-height: 1.5; }
   #folders-pane { transition: none !important; }
 }
 
+/* ---------- divisórias: larguras das pastas e da lista (1.8) ---------- */
+/* Faixa de arrastar de 8 px em cima da borda (quase toda para a direita: à esquerda fica a barra de rolagem do painel).
+   Não ocupa lugar: sem nada guardado, a tela é a mesma de antes */
+.split { position: relative; z-index: 6; flex: none; width: 0; cursor: col-resize; touch-action: none; outline: none; }
+.split::before { content: ''; position: absolute; top: 0; bottom: 0; left: -2px; width: 8px; }
+.split::after { content: ''; position: absolute; top: 0; bottom: 0; left: -2px; width: 3px; background: var(--teal); opacity: 0; transition: opacity 0.12s; pointer-events: none; }
+.split:hover::after { opacity: 0.55; transition-delay: 0.12s; }
+.split:focus-visible::after, .split.dragging::after { opacity: 1; transition-delay: 0s; }
+/* Arrastando: o cursor é um só, nada é selecionado e o corpo do e-mail (iframe) não fica com os eventos do mouse */
+body.splitting, body.splitting * { cursor: col-resize !important; user-select: none !important; -webkit-user-select: none !important; }
+body.splitting iframe { pointer-events: none !important; }
+/* As pastas só têm divisória ao lado (acima de 900 px, sem estar recolhidas): a gaveta tem a largura dela */
+body.folders-collapsed #split-folders { display: none; }
+@media (max-width: 900px) { #split-folders { display: none; } }
+/* Quanto as pastas ocupam ao lado da lista (0 na gaveta). Registrada para animar junto com a margem do painel: sem isso,
+   ao recolher, uma lista limitada pela janela pulava para a largura cheia e o leitor encolhia antes de alargar */
+@property --side-w { syntax: '<length>'; inherits: false; initial-value: 0px; }
+@media not all and (max-width: 900px) {
+  body:not(.folders-collapsed):not(.folders-collapsing) #list-pane { --side-w: var(--folders-w, 212px); }
+  body.folders-anim #list-pane { transition: --side-w 0.14s ease-out; }
+}
+
 /* ---------- lista ---------- */
+/* A largura escolhida (--list-w) ou o padrão, cedendo ao leitor o mínimo dele: 360 px (a barra de ações só com ícones).
+   Os limites são os do PANES e do READER_MIN do mail.js; com 212 de pastas, o padrão nunca é cortado */
 #list-pane {
   flex: none;
-  width: clamp(300px, 32%, 400px);
+  width: max(220px, min(var(--list-w, clamp(300px, 32%, 400px)), 100% - var(--side-w, 0px) - 360px));
   display: flex;
   flex-direction: column;
   min-height: 0;
   background: var(--bg);
   border-right: 1px solid var(--border);
 }
-.list-head { flex: none; display: flex; align-items: center; gap: 10px; min-height: 58px; padding: 10px 10px 10px 16px; border-bottom: 1px solid var(--border); }
-.list-title { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+/* Lista estreita (1.8): quando o título ficaria sem lugar, as ferramentas descem para a linha de baixo */
+.list-head { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 58px; padding: 10px 10px 10px 16px; border-bottom: 1px solid var(--border); }
+.list-title { flex: 1 1 30px; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .list-title h2 { margin: 0; color: var(--heading); font-size: 16px; font-weight: 700; letter-spacing: -0.2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list-sub { color: var(--faint); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list-sub:empty { display: none; }
-.list-tools { flex: none; display: flex; align-items: center; gap: 6px; }
+.list-tools { flex: 0 1 auto; min-width: 0; max-width: 100%; display: flex; align-items: center; gap: 6px; }
+.list-tools > * { flex: none; }
+.list-tools > .chip { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; }
 /* com uma linha escolhida, ela mesma (mais clara com o foco na lista) mostra onde está o teclado */
 .list:focus-visible { outline: none; }
@@ -610,9 +638,16 @@ textarea.input { resize: vertical; min-height: 96px; line-height: 1.5; }
 .tool.back { display: none; }
 /* Rótulos só onde cabem: com o leitor estreito, só os ícones (o nome fica no title) */
 @container (max-width: 860px) { .tool-group:not(:first-child) .tool .lbl { display: none; } .tool-group:not(:first-child) .tool { padding: 0 8px; } }
+/* Mensagem, conversa e seleção têm mais botões: com todos os nomes a barra passa de 1100 px (1.8: a leitura ampliada chega lá) */
+@container (max-width: 1200px) { .toolbar:not(.job) .tool-group:not(:first-child) .tool .lbl { display: none; } .toolbar:not(.job) .tool-group:not(:first-child) .tool { padding: 0 8px; } }
 /* Agendado com envio não confirmado: "Conferir em Enviados" e "Enviar mesmo assim" com o nome (só o ícone não diz o que fazem) */
-@container (min-width: 561px) and (max-width: 860px) { .tool-group.keep-lbl .tool .lbl { display: inline; } .tool-group.keep-lbl .tool { padding: 0 10px; } }
-@container (max-width: 560px) { .tool .lbl { display: none; } .tool { padding: 0 8px; } }
+@container (min-width: 581px) and (max-width: 860px) { .tool-group.keep-lbl .tool .lbl { display: inline; } .tool-group.keep-lbl .tool { padding: 0 10px; } }
+@container (max-width: 580px) { .tool .lbl { display: none; } .tool { padding: 0 8px; } }
+/* Leitor no mínimo (1.8, lista ou pastas alargadas): os mesmos botões, mais juntos, todos à vista */
+@container (max-width: 460px) { .toolbar { gap: 4px; padding: 9px 8px; } .tool, .toolbar:not(.job) .tool-group:not(:first-child) .tool, .toolbar.job .tool-group:not(:first-child) .tool { padding: 0 5px; } }
+/* "Ampliar leitura" (1.8): no fim da barra */
+.tool.wide { margin-left: auto; }
+.tool.wide[aria-pressed='true'] { color: var(--teal-text); }
 
 .reader-scroll { flex: none; max-height: 48%; overflow-y: auto; scrollbar-width: thin; }
 .reader-head { padding: 20px 28px 14px; }
@@ -1002,7 +1037,9 @@ body:has(#compose:not([hidden]):not(.min)) #toasts { bottom: auto; top: 68px; }
 .chip-text bdi { min-width: 0; overflow: hidden; text-overflow: ellipsis; unicode-bidi: isolate; }
 .chip .caret { font-size: 9px; opacity: 0.7; }
 .chip-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--c, var(--c8)); }
-.chip-group { flex: none; display: inline-flex; align-items: center; }
+.chip-group { flex: none; display: inline-flex; align-items: center; max-width: 100%; }
+.chip-group .chip { flex: 0 1 auto; min-width: 0; }
+.chip-group .chip-x { flex: none; }
 .chip-group .chip:has(+ .chip-x:not([hidden])) { padding-right: 7px; border-top-right-radius: 0; border-bottom-right-radius: 0; }
 /* Só o × dos chips da barra (o × dos anexos do editor é outro, lá em cima) */
 .filter-bar .chip-x { appearance: none; display: grid; place-items: center; width: 24px; height: 26px; padding: 0; border: 1px solid color-mix(in srgb, var(--teal) 50%, transparent); border-left: 0; border-radius: 0 999px 999px 0; background: var(--teal-dim); color: var(--teal-text); cursor: pointer; }
@@ -1204,12 +1241,22 @@ textarea.tpl-body { min-height: 150px; font-size: 13.5px; }
 @media (max-width: 1080px) {
   .compose-hint { display: none; }
 }
+/* Leitura ampliada (1.8), acima da coluna única: a lista e as pastas ao lado saem da vista, mas a lista continua com o
+   tamanho dela (a rolagem, o "carregar mais" e a linha escolhida seguem o j/k). A gaveta das pastas abre por cima */
+@media not all and (max-width: 720px) {
+  body.reader-wide #list-pane { position: absolute; top: 0; bottom: 0; left: 0; z-index: -1; visibility: hidden; }
+  body.reader-wide .split { display: none; }
+}
+@media not all and (max-width: 900px) {
+  body.reader-wide:not(.folders-collapsed) #folders-pane { position: absolute; top: 0; bottom: 0; left: 0; z-index: -1; visibility: hidden; }
+}
 /* Até 720 px: uma coluna — a lista, ou a mensagem aberta com "voltar" */
 @media (max-width: 720px) {
   .account { display: none; }
   #compose-btn > span:last-child { display: none; }
   #compose-btn { width: 36px; padding: 0; }
   #list-pane { width: 100%; border-right: 0; }
+  .split, .tool.wide { display: none; }
   #reader { display: none; }
   body.reading #list-pane { display: none; }
   body.reading #reader { display: flex; }

@@ -44,11 +44,14 @@
         <div id="folders" class="folders"></div>
       </nav>
       <div id="drawer-backdrop" hidden></div>
+      <!-- Divisórias (1.8): arrastar muda a largura das pastas e da lista; dois cliques (ou Enter) voltam ao padrão -->
+      <div id="split-folders" class="split" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="folders-pane" aria-label="Largura do painel de pastas" title="Arraste para mudar a largura · dois cliques voltam ao padrão"></div>
       <section id="list-pane" aria-label="Mensagens">
         <div id="list-head" class="list-head"></div>
         <div id="filter-bar" class="filter-bar" role="toolbar" aria-label="Filtros"></div>
         <div id="list" class="list" role="listbox" tabindex="0" aria-label="Mensagens" aria-multiselectable="true"></div>
       </section>
+      <div id="split-list" class="split" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="list-pane" aria-label="Largura da lista de mensagens" title="Arraste para mudar a largura · dois cliques voltam ao padrão"></div>
       <section id="reader" aria-label="Mensagem"></section>
     </div>
 

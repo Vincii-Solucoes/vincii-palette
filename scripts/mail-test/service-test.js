@@ -1491,7 +1491,7 @@ async function paneFixes() {
     setSetting: (key, value) => {
       setCalls19.push([key, value]);
       prefs19[key] = value;
-      if (key === 'mailConversations' || key === 'mailFoldersCollapsed') pSvc.prefsChanged(key);
+      if (['mailConversations', 'mailFoldersCollapsed', 'mailPaneWidths'].includes(key)) pSvc.prefsChanged(key);
     },
   });
   pSvc.registerIpc(() => {});
@@ -1515,7 +1515,7 @@ async function paneFixes() {
     const ev1 = sent19.m1.filter(([n]) => n === 'prefs');
     const ev2 = sent19.m2.filter(([n]) => n === 'prefs');
     check('setFoldersCollapsed { on: true }: grava só a chave do main com o booleano e devolve o valor gravado', !!on && on.ok === true && on.value === true && JSON.stringify(setCalls19) === '[["mailFoldersCollapsed",true]]' && prefs19.mailFoldersCollapsed === true, { on, setCalls19 });
-    check('... o evento prefs chega às duas telas de e-mail com os dois campos (e nunca à do WhatsApp)', ev1.length === 1 && ev2.length === 1 && JSON.stringify(ev1[0][1]) === '{"conversations":true,"foldersCollapsed":true}' && JSON.stringify(ev2[0][1]) === '{"conversations":true,"foldersCollapsed":true}' && sent19.w1.length === 0, { ev1, ev2, w1: sent19.w1.length });
+    check('... o evento prefs chega às duas telas de e-mail com os três campos (e nunca à do WhatsApp)', ev1.length === 1 && ev2.length === 1 && JSON.stringify(ev1[0][1]) === '{"conversations":true,"foldersCollapsed":true,"paneWidths":{"folders":null,"list":null}}' && JSON.stringify(ev2[0][1]) === JSON.stringify(ev1[0][1]) && sent19.w1.length === 0, { ev1, ev2, w1: sent19.w1.length });
     const info1 = await invoke('mail:info', g2);
     check('... e o mail:info da outra tela já vem recolhido', !!info1 && info1.foldersCollapsed === true && info1.conversations === true, { foldersCollapsed: info1 && info1.foldersCollapsed });
     const off = await call19(g2, { on: false });
@@ -1526,11 +1526,45 @@ async function paneFixes() {
     // De fora: a view do WhatsApp nunca chega à tabela da tela
     const stranger = await invoke('mail:call', { sender: wc19.w1, senderFrame: wc19.w1.mainFrame }, 'setFoldersCollapsed', { on: true });
     check('de uma tela que não é de e-mail não grava', (stranger === null || (stranger && stranger.ok === false)) && prefs19.mailFoldersCollapsed === false && setCalls19.length === 2, { stranger, setCalls19 });
-    // A outra preferência continua igual (e o prefs dela também leva os dois campos)
+    // A outra preferência continua igual (e o prefs dela também leva os três campos)
     sent19.m1.length = 0;
     const conv = await invoke('mail:set-conversations', g1, false);
     const ev1c = sent19.m1.filter(([n]) => n === 'prefs');
-    check('"Agrupar conversas" continua pelo mail:set-conversations e o prefs dele também leva foldersCollapsed', conv === false && ev1c.length === 1 && JSON.stringify(ev1c[0][1]) === '{"conversations":false,"foldersCollapsed":false}' && logs[logs.length - 1] === 'e-mail agrupar conversas: desligado', { conv, ev1c, last: logs[logs.length - 1] });
+    check('"Agrupar conversas" continua pelo mail:set-conversations e o prefs dele também leva foldersCollapsed', conv === false && ev1c.length === 1 && JSON.stringify(ev1c[0][1]) === '{"conversations":false,"foldersCollapsed":false,"paneWidths":{"folders":null,"list":null}}' && logs[logs.length - 1] === 'e-mail agrupar conversas: desligado', { conv, ev1c, last: logs[logs.length - 1] });
+    // Larguras das pastas e da lista (1.8)
+    const width = (event, params) => invoke('mail:call', event, 'setPaneWidths', params);
+    const nulls = '{"folders":null,"list":null}';
+    check('1.8: mail:info traz paneWidths nulos sem a chave no perfil (como numa 1.7.x)', JSON.stringify((await invoke('mail:info', g1)).paneWidths) === nulls);
+    setCalls19.length = 0;
+    sent19.m1.length = 0;
+    sent19.m2.length = 0;
+    const odd = {
+      vazio: {}, nulo: null, texto: { list: '300' }, quebrado: { list: 300.5 }, pequeno: { folders: 99 }, grande: { list: 1001 }, negativo: { list: -300 }, nan: { list: NaN }, infinito: { list: Infinity }, bool: { folders: true }, lista: { list: [300] }, indefinido: { list: undefined }, umaRuim: { folders: 200, list: 'x' }, outra: { reader: 300 }, proto: JSON.parse('{"__proto__":{"list":300}}'),
+    };
+    const refused = {};
+    for (const [name, p] of Object.entries(odd)) refused[name] = code(await width(g1, p));
+    check('1.8: setPaneWidths: só px inteiros de 100 a 1000 ou null; o resto é recusado inteiro, sem gravar nem avisar', Object.values(refused).every((r) => r === 'invalid:Pedido inválido.') && setCalls19.length === 0 && sent19.m1.length + sent19.m2.length === 0, refused);
+    const logs1 = logs.length;
+    const w1 = await width(g1, { list: 284, account: 'm2', extra: 'x' });
+    const w2 = await width(g2, { folders: 172 });
+    const evW = sent19.m1.filter(([n]) => n === 'prefs').map(([, d]) => JSON.stringify(d.paneWidths));
+    const evW2 = sent19.m2.filter(([n]) => n === 'prefs').length;
+    check('1.8: grava só a que veio (a outra fica), devolve as duas e avisa as duas telas', JSON.stringify(w1) === '{"ok":true,"value":{"folders":null,"list":284}}' && JSON.stringify(w2) === '{"ok":true,"value":{"folders":172,"list":284}}' && JSON.stringify(setCalls19) === '[["mailPaneWidths",{"folders":null,"list":284}],["mailPaneWidths",{"folders":172,"list":284}]]' && JSON.stringify(evW) === '["{\\"folders\\":null,\\"list\\":284}","{\\"folders\\":172,\\"list\\":284}"]' && evW2 === 2 && JSON.stringify((await invoke('mail:info', g2)).paneWidths) === '{"folders":172,"list":284}', { w1, w2, setCalls19, evW });
+    const w3 = await width(g1, { folders: null, list: null });
+    check('1.8: null volta ao padrão; o log diz só as medidas', JSON.stringify(w3.value) === nulls && JSON.stringify(logs.slice(logs1)) === JSON.stringify(['e-mail larguras dos painéis: pastas=padrão lista=284', 'e-mail larguras dos painéis: pastas=172 lista=284', 'e-mail larguras dos painéis: pastas=padrão lista=padrão']), logs.slice(logs1));
+    // palette.json mexido à mão ou de uma versão mais nova: a tela só recebe o que serve
+    const strange = [];
+    for (const v of ['x', 7, [], [300, 300], { folders: 'a', list: 5e9 }, { folders: 180, list: null, reader: 3 }, null]) {
+      prefs19.mailPaneWidths = v;
+      strange.push(JSON.stringify((await invoke('mail:info', g1)).paneWidths));
+    }
+    check('1.8: valores estranhos no perfil viram o padrão no mail:info', JSON.stringify(strange) === JSON.stringify([nulls, nulls, nulls, nulls, nulls, '{"folders":180,"list":null}', nulls]), strange);
+    const out = await width({ sender: wc19.w1, senderFrame: wc19.w1.mainFrame }, { list: 300 });
+    // O fio no main.js (o applySetting daqui é uma cópia): grava pelo cleanPaneWidths e avisa as telas
+    const mainText = fs.readFileSync(path.join(ROOT, 'src/main/main.js'), 'utf8');
+    const told = /if \(\[([^\]]*)\]\.includes\(key\) && mail\) mail\.prefsChanged\(key\)/.exec(mainText);
+    check('1.8: o applySetting do main.js limpa a largura e avisa as telas de e-mail', /case 'mailPaneWidths':\s*settings\.mailPaneWidths = cleanPaneWidths\(value\)/.test(mainText) && !!told && told[1].includes("'mailPaneWidths'") && told[1].includes("'mailFoldersCollapsed'"), told && told[1]);
+    check('1.8: de uma tela que não é de e-mail não grava', (out === null || (out && out.ok === false)) && setCalls19.length === 3, { out, n: setCalls19.length });
   } finally {
     await Promise.race([pSvc.shutdown(), new Promise((r) => setTimeout(r, 4000))]);
     // os canais voltam a ser os do serviço de antes (o section 7 e o resto usam a mesma tabela capturada)

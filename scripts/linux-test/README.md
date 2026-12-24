@@ -44,7 +44,8 @@ lida em Python pelo script (o contêiner não tem Node): **monte o arquivo em `/
 sem ele, o resumo do e-mail reprova e diz como montar. Com `MAIL_HOST` o script também põe
 `PALETTE_SCHEDULE_MIN_MS=10000` (o agendar em 10 s), `PALETTE_MAIL_BATCH_CHUNK=2` (os lotes da seleção em pedaços de
 2: a etapa "seleção" confere 3 `move` para 5 mensagens) e `PALETTE_SMOKE_SELKEYS=1` (a mesma etapa pede Ctrl+A e
-Ctrl+Z reais, que o script manda pelo `xdotool` quando aparecem as marcas `sel-keys-a`/`sel-keys-z`: `selKeysReal`).
+Ctrl+Z reais, que o script manda pelo `xdotool` quando aparecem as marcas `sel-keys-a`/`sel-keys-z`: `selKeysReal`; e a
+etapa "larguras", T e Esc com o foco no texto do e-mail, marcas `body-key-t`/`body-key-esc`: `paneBodyKeys`).
 
 Saída em `out/`: `app-<modo>.log` (linhas `[dialog-test]`), capturas `shot-<modo>-<t>s.png` e as janelas X
 (`windows-<modo>-<t>s.txt`). Se aparecer uma janela "Teste (main)", o diálogo do processo principal abriu.

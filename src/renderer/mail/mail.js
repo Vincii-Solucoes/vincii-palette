@@ -317,6 +317,10 @@ const state = {
   menu: null, // popMenu aberto: { node, anchor, label, close, items }
   // Painel de pastas recolhido (1.7; settings.mailFoldersCollapsed do main): acima de 900 px vira a gaveta
   foldersCollapsed: false,
+  // Larguras escolhidas nas divisórias (1.8; settings.mailPaneWidths do main), em px, ou null = a padrão
+  paneWidths: { folders: null, list: null },
+  // Leitura ampliada (1.8): lista e pastas fora da vista enquanto há uma mensagem aberta (não é gravado)
+  readerWide: false,
   busyFolders: new Map(), // caminho → texto ("Apagando…") enquanto uma operação da pasta corre
   // Esvaziar a Lixeira ou o Spam (1.7): { path, kind, expect, maxUid, uidValidity, box, epoch, done, away } enquanto
   // corre (um por conta); away = as do escopo que esta tela tirou da pasta durante o esvaziamento (o "Desfazer")
@@ -1839,6 +1843,7 @@ function renderFolders() {
 
 function setFolder(path, { force = false } = {}) {
   if (!path) return;
+  setReaderWide(false); // a lista escolhida precisa aparecer (1.8)
   // Escolhida na gaveta: a gaveta fecha e o teclado vai para a lista (o painel escondido perderia o foco)
   const fromDrawer = closeDrawer({ focus: 'none' });
   if (path === openPath() && !state.list.search && !force) {
@@ -1883,9 +1888,14 @@ let drawerByDrag = false; // a gaveta foi aberta segurando uma mensagem arrastad
 let drawerOpener = null; // quem tinha o foco ao abrir a gaveta (⌘B fecha e devolve o foco a ele)
 let paneSaves = 0; // gravações da preferência em curso (o 'prefs' que chega no meio é o eco delas)
 
-/** O teclado na lista (ou no ≡, se a lista não está à vista). */
+/** O teclado na lista (ou, se ela não está à vista, no botão da leitura ampliada — 1.8 — ou no ≡). */
 function focusList() {
   const list = $('#list');
+  if (wideNow()) {
+    const tool = $('#reader-actions .tool.wide');
+    if (tool) tool.focus({ preventScroll: true });
+    return;
+  }
   if (list && !list.hidden && list.getClientRects().length) list.focus({ preventScroll: true });
   else $('#menu-btn').focus({ preventScroll: true });
 }
@@ -2019,6 +2029,7 @@ function applyFoldersCollapsed(on, { animate = false } = {}) {
 
 /** Recolher ou fixar pelo ≡, ⌘B ou "Fixar ao lado": vale já nesta tela; o main grava e avisa as outras. */
 async function setFoldersCollapsed(on) {
+  if (!on) setReaderWide(false); // mostrar as pastas ao lado sai da leitura ampliada (1.8)
   applyFoldersCollapsed(on, { animate: true });
   paneSaves++;
   let saved = null;
@@ -2032,9 +2043,14 @@ async function setFoldersCollapsed(on) {
   if (!paneSaves && typeof saved === 'boolean' && saved !== state.foldersCollapsed) applyFoldersCollapsed(saved);
 }
 
-/** ≡ do topo: ao lado recolhe; recolhido ou na janela estreita, abre/fecha a gaveta. */
+/** ≡ do topo: ao lado recolhe (com a leitura ampliada, traz pastas e lista de volta); recolhido ou na janela estreita,
+ * abre/fecha a gaveta. */
 function onMenuButton() {
   if (paneMode() === 'side') {
+    if (wideNow()) {
+      setReaderWide(false);
+      return;
+    }
     setFoldersCollapsed(true);
     return;
   }
@@ -2042,7 +2058,8 @@ function onMenuButton() {
   else openDrawer();
 }
 
-/** ⌘B (macOS) / Ctrl+B: acima de 900 px troca ao lado ↔ recolhido; até 900 px abre ou fecha a gaveta. */
+/** ⌘B (macOS) / Ctrl+B: acima de 900 px troca ao lado ↔ recolhido (na leitura ampliada, mostra as pastas ao lado); até
+ * 900 px abre ou fecha a gaveta. */
 function togglePane() {
   const mode = paneMode();
   if (mode === 'narrow') {
@@ -2050,13 +2067,14 @@ function togglePane() {
     else openDrawer();
     return;
   }
-  setFoldersCollapsed(mode === 'side');
+  if (wideNow() && mode === 'side') setReaderWide(false);
+  else setFoldersCollapsed(mode === 'side');
 }
 
 /** Pontinho do ≡ (recolhido e janela estreita): âmbar = agendado precisando de você ou pastas que não vieram; teal =
  * Entrada com não lidas e outra pasta aberta. → { tone, text } (o texto vai no rótulo acessível) ou null. */
 function menuDot() {
-  if (paneMode() === 'side') return null;
+  if (paneMode() === 'side' && !wideNow()) return null;
   const failed = state.sched.failed;
   if (failed > 0) return { tone: 'amber', text: `${plural(failed, 'agendado precisa', 'agendados precisam')} de você` };
   if (!state.foldersLoaded && state.foldersError) return { tone: 'amber', text: 'as pastas não carregaram' };
@@ -2072,12 +2090,13 @@ function renderMenuButton() {
   if (!button) return;
   const mode = paneMode();
   const shortcut = isMac() ? '⌘B' : 'Ctrl+B';
-  const base = mode === 'side' ? 'Recolher pastas' : mode === 'collapsed' ? 'Mostrar pastas' : 'Pastas';
+  const away = mode === 'side' && wideNow(); // ao lado, mas fora da vista pela leitura ampliada (1.8)
+  const base = away ? 'Mostrar pastas e lista' : mode === 'side' ? 'Recolher pastas' : mode === 'collapsed' ? 'Mostrar pastas' : 'Pastas';
   const dot = menuDot();
   const attrs = {
     title: `${base} (${shortcut})`,
     'aria-label': dot ? `${base} · ${dot.text}` : base,
-    'aria-expanded': mode === 'side' || drawerOpen() ? 'true' : 'false',
+    'aria-expanded': (mode === 'side' && !away) || drawerOpen() ? 'true' : 'false',
     'aria-keyshortcuts': isMac() ? 'Meta+B' : 'Control+B',
   };
   for (const [name, value] of Object.entries(attrs)) if (button.getAttribute(name) !== value) button.setAttribute(name, value);
@@ -2126,6 +2145,208 @@ function onMenuDragOver(event) {
     openDrawer({ byDrag: true });
   }
 }
+
+// ---------- divisórias: larguras das pastas e da lista (1.8) ----------
+// Arrastar a linha entre as pastas e a lista (#split-folders) ou entre a lista e o leitor (#split-list) muda a largura já
+// na tela; soltar grava pelo main (settings.mailPaneWidths, do app todo, avisada às outras telas pelo 'prefs'). Quem
+// limita ao que cabe na janela é o CSS: a medida guardada não muda por a janela ter encolhido.
+
+// Os mesmos limites do mail.css (#list-pane). 320 + 220 + 360 = 900: com o painel ao lado sempre cabe
+const PANES = {
+  folders: { pane: '#folders-pane', split: '#split-folders', prop: '--folders-w', min: 160, max: 320 },
+  list: { pane: '#list-pane', split: '#split-list', prop: '--list-w', min: 220, max: 640 },
+};
+const READER_MIN = 360;
+const SPLIT_SLOP = 3; // px até valer como arrasto: um clique na divisória não fixa a largura
+let split = null; // arrasto em curso: { which, id (do ponteiro), startX, startW, width (null até passar do SLOP) }
+let widthTimer = null; // gravação pelo teclado (espera parar de repetir)
+let widthSaves = 0; // gravações em curso (o 'prefs' que chega no meio é o eco delas)
+const widthDirty = new Set(); // as que mudaram e ainda não foram gravadas
+const widthsBusy = () => !!split || widthSaves > 0 || widthDirty.size > 0;
+
+const paneWidth = (which) => Math.round($(PANES[which].pane).getBoundingClientRect().width);
+/** O máximo que cabe agora (a lista cede ao leitor o mínimo dele; ao alargar as pastas, quem cede é a lista). */
+function paneMax(which) {
+  const p = PANES[which];
+  if (which !== 'list') return p.max;
+  const side = paneMode() === 'side' ? $('#folders-pane').getBoundingClientRect().width : 0;
+  return Math.max(p.min, Math.min(p.max, Math.floor($('#panes').getBoundingClientRect().width - side) - READER_MIN));
+}
+const clampPane = (which, px) => Math.min(paneMax(which), Math.max(PANES[which].min, Math.round(px)));
+
+function showPaneWidth(which, px) {
+  const panes = $('#panes');
+  if (px === null) panes.style.removeProperty(PANES[which].prop);
+  else panes.style.setProperty(PANES[which].prop, `${px}px`);
+}
+/** Os valores que o leitor de tela diz nas divisórias. */
+function syncSplits() {
+  for (const which of Object.keys(PANES)) {
+    const node = $(PANES[which].split);
+    if (!node.getClientRects().length) continue;
+    node.setAttribute('aria-valuemin', String(PANES[which].min));
+    node.setAttribute('aria-valuemax', String(paneMax(which)));
+    node.setAttribute('aria-valuenow', String(Math.min(paneWidth(which), paneMax(which))));
+  }
+}
+/** As duas larguras guardadas (mail:info, 'prefs' de outra tela ou a resposta do main); fora dos limites, o limite. */
+function applyPaneWidths(value) {
+  const from = value && typeof value === 'object' ? value : {};
+  const next = {};
+  for (const [which, p] of Object.entries(PANES)) {
+    next[which] = Number.isInteger(from[which]) ? Math.min(p.max, Math.max(p.min, from[which])) : null;
+    showPaneWidth(which, next[which]);
+  }
+  state.paneWidths = next;
+  syncSplits();
+}
+/** A escolha desta tela: vale já; soon = grava só quando as teclas param. px null = a largura padrão. */
+function choosePaneWidth(which, px, { soon = false } = {}) {
+  showPaneWidth(which, px);
+  if (px !== state.paneWidths[which]) {
+    state.paneWidths = { ...state.paneWidths, [which]: px };
+    widthDirty.add(which);
+  }
+  syncSplits();
+  clearTimeout(widthTimer);
+  widthTimer = null;
+  if (soon) widthTimer = setTimeout(savePaneWidths, 400);
+  else savePaneWidths();
+}
+async function savePaneWidths() {
+  clearTimeout(widthTimer);
+  widthTimer = null;
+  if (!widthDirty.size) return;
+  const patch = {};
+  for (const which of widthDirty) patch[which] = state.paneWidths[which];
+  widthDirty.clear();
+  widthSaves++;
+  let saved = null;
+  try {
+    saved = await call('setPaneWidths', patch);
+  } catch {
+    saved = null; // é só aparência: o que está nesta tela fica
+  } finally {
+    widthSaves--;
+  }
+  // A que outra tela mudou enquanto esta arrastava vem na resposta
+  if (saved && !widthsBusy() && Object.keys(PANES).some((which) => saved[which] !== state.paneWidths[which])) applyPaneWidths(saved);
+}
+
+function splitDown(which, event) {
+  if (split || event.button !== 0 || !event.isPrimary) return;
+  const node = $(PANES[which].split);
+  // Com o foco no corpo do e-mail (iframe), o Esc que desiste do arrasto não chegaria aqui: o foco volta a ele no fim
+  const back = document.activeElement && document.activeElement.tagName === 'IFRAME' ? document.activeElement : null;
+  if (back) back.blur();
+  split = { which, id: event.pointerId, startX: event.clientX, startW: $(PANES[which].pane).getBoundingClientRect().width, width: null, back };
+  try {
+    node.setPointerCapture(event.pointerId); // o arrasto segue fora da faixa, em cima do e-mail e fora da janela
+  } catch {
+    // o ponteiro já soltou: o próximo movimento (sem botão) termina
+  }
+  node.classList.add('dragging');
+  document.body.classList.add('splitting');
+}
+function splitMove(event) {
+  if (!split || event.pointerId !== split.id) return;
+  if (!(event.buttons & 1)) {
+    endSplit(); // o soltar se perdeu (fora da janela, conta trocada no meio)
+    return;
+  }
+  const dx = event.clientX - split.startX;
+  if (split.width === null && Math.abs(dx) < SPLIT_SLOP) return;
+  split.width = clampPane(split.which, split.startW + dx);
+  showPaneWidth(split.which, split.width);
+}
+/** Fim do arrasto: fica (e grava) a largura de agora; cancel (Esc) volta à de antes. Se nada mudou na tela, a guardada fica
+ * como estava: ela pode ser maior do que cabe agora. */
+function endSplit({ cancel = false } = {}) {
+  if (!split) return;
+  const { which, id, width, startW, back } = split;
+  split = null;
+  const node = $(PANES[which].split);
+  node.classList.remove('dragging');
+  document.body.classList.remove('splitting');
+  if (node.hasPointerCapture(id)) node.releasePointerCapture(id);
+  if (back && back.isConnected && document.activeElement === document.body) back.focus({ preventScroll: true });
+  // Menos de 1 px não é mudança: com zoom ou tela a 125% a largura é quebrada e o limite, arredondado para baixo
+  if (cancel || width === null || Math.abs(width - startW) < 1) showPaneWidth(which, state.paneWidths[which]);
+  else choosePaneWidth(which, width);
+}
+/** Na divisória com o foco: ←/→ 16 px (48 com Shift), Home/End os limites, Enter a largura padrão. */
+function splitKey(which, event) {
+  if (event.metaKey || event.ctrlKey || event.altKey || split) return;
+  const step = event.shiftKey ? 48 : 16;
+  const to = { ArrowLeft: () => paneWidth(which) - step, ArrowRight: () => paneWidth(which) + step, Home: () => 0, End: () => PANES[which].max }[event.key];
+  if (!to && event.key !== 'Enter') return;
+  event.preventDefault();
+  event.stopPropagation(); // Enter e as setas não abrem nem andam na lista
+  const px = to ? clampPane(which, to()) : null;
+  if (px !== null && Math.abs(px - $(PANES[which].pane).getBoundingClientRect().width) < 1) return; // já está no limite: a guardada (que pode ser maior) fica
+  choosePaneWidth(which, px, { soon: true });
+}
+function wireSplits() {
+  for (const which of Object.keys(PANES)) {
+    const node = $(PANES[which].split);
+    node.addEventListener('mousedown', (event) => event.preventDefault()); // o teclado fica onde estava (e nada é selecionado)
+    node.addEventListener('pointerdown', (event) => splitDown(which, event));
+    node.addEventListener('pointermove', splitMove);
+    node.addEventListener('pointerup', (event) => split && event.pointerId === split.id && endSplit());
+    node.addEventListener('pointercancel', (event) => split && event.pointerId === split.id && endSplit());
+    node.addEventListener('lostpointercapture', (event) => split && event.pointerId === split.id && endSplit());
+    node.addEventListener('dblclick', () => choosePaneWidth(which, null));
+    node.addEventListener('keydown', (event) => splitKey(which, event));
+    node.addEventListener('focus', syncSplits);
+    node.addEventListener('blur', () => savePaneWidths());
+  }
+  window.addEventListener('blur', () => endSplit());
+  window.addEventListener('resize', debounce(syncSplits, 150));
+}
+
+// ---------- leitura ampliada (1.8) ----------
+// O botão no fim da barra do leitor (e T) tira da vista a lista e as pastas ao lado; vale enquanto há algo aberto: j/k e a
+// seguinte depois de arquivar ou apagar continuam ampliadas; fechar o leitor, trocar de pasta, buscar, filtrar, abrir
+// Agendados e entrar na seleção trazem a lista de volta (closeReader, setFolder, applySearch…). Na coluna única (até
+// 720 px) não existe: a mensagem já ocupa tudo.
+
+const inSingle = () => document.body.classList.contains('single');
+/** Ampliada e valendo nesta largura. */
+const wideNow = () => state.readerWide && !inSingle();
+
+function paintWideTool(button) {
+  const on = state.readerWide;
+  button.setAttribute('aria-pressed', on ? 'true' : 'false');
+  button.title = on ? 'Mostrar a lista de novo (T ou Esc)' : 'Ampliar leitura: esconde a lista e as pastas (T)';
+  setIcon(button, on ? 'restore' : 'maximize');
+}
+/** O botão da barra do leitor (mensagem, conversa e agendado); o clique vem pelo runAction. */
+function wideTool() {
+  const button = el('button', { class: 'tool wide', type: 'button', 'data-action': 'wide', 'aria-label': 'Ampliar leitura' });
+  paintWideTool(button);
+  return button;
+}
+/** Carregando ou com erro o leitor não tem barra: ampliado, uma só com o botão (para voltar pelo mouse). */
+const wideBar = () => (wideNow() ? [el('div', { id: 'reader-actions', class: 'toolbar bare', role: 'toolbar', 'aria-label': 'Leitura' }, [wideTool()])] : []);
+
+/** render: false = quem chama refaz o leitor em seguida. */
+function setReaderWide(on, { render = true } = {}) {
+  if (state.readerWide === on) return;
+  if (on && (inSingle() || !document.body.classList.contains('reading'))) return;
+  state.readerWide = on;
+  // O que tinha o teclado na lista ou nas pastas vai sair da vista
+  const active = document.activeElement;
+  if (on && active && active !== document.body && (active.closest('#list-pane') || (active.closest('#folders-pane') && paneMode() === 'side') || active.closest('.split'))) active.blur();
+  document.body.classList.toggle('reader-wide', on);
+  const tool = $('#reader-actions .tool.wide');
+  if (tool) paintWideTool(tool);
+  // A barra só do botão entra ou sai; com a mensagem na tela o leitor não é refeito (o corpo não recarrega)
+  if (render && (on ? !tool : !!$('#reader-actions.bare'))) renderReader();
+  renderMenuButton();
+  syncSplits();
+  if (!on && (!document.activeElement || document.activeElement === document.body)) focusList();
+}
+const toggleReaderWide = () => setReaderWide(!state.readerWide);
 
 // ---------- gerenciar pastas (criar, renomear/mover, apagar, marcar como lida) ----------
 
@@ -4965,6 +5186,7 @@ function applySearch({ query = currentQuery(), body = state.list.search ? !!stat
     renderFilterBar();
     return;
   }
+  setReaderWide(false); // o resultado aparece na lista (1.8)
   replaceList({ ...freshList(), search });
   rows.clear();
   syncSearchClear();
@@ -6118,6 +6340,7 @@ function closeReader({ keepSelection = false } = {}) {
   state.messageError = null;
   state.messageLoading = false;
   document.body.classList.remove('reading');
+  setReaderWide(false, { render: false }); // sem nada aberto, a lista volta (1.8)
   markSelection();
   renderReader();
   dropBodyKeeper(); // sem mensagem aberta, o processo do corpo pode morrer
@@ -6743,6 +6966,7 @@ function readerActions(message) {
       toolButton('flag', message.flagged ? 'starFill' : 'star', message.flagged ? 'Com estrela' : 'Estrela', { title: message.flagged ? 'Tirar a estrela' : 'Marcar com estrela', key: 'S', on: !!message.flagged }),
       tagsTool(message),
     ]),
+    wideTool(),
   ]);
 }
 
@@ -6782,6 +7006,7 @@ function convActions(message, c) {
       toolButton('unread', allUnread ? 'mailOpen' : 'mail', allUnread ? 'Lida' : 'Não lida', { title: allUnread ? 'Marcar conversa como lida' : 'Marcar conversa como não lida', key: 'U' }),
       tags,
     ]),
+    wideTool(),
   ]);
 }
 
@@ -6954,7 +7179,7 @@ function renderReader() {
     return;
   }
   if (state.messageLoading || (!state.message && !state.messageError)) {
-    box.replaceChildren(el('div', { class: 'reader-loading' }, [
+    box.replaceChildren(...wideBar(), el('div', { class: 'reader-loading' }, [
       el('span', { class: 'sk sk-line w70 tall' }),
       el('div', { class: 'sk-meta' }, [el('span', { class: 'sk sk-av big' }), el('div', {}, [el('span', { class: 'sk sk-line w40' }), el('span', { class: 'sk sk-line w60' })])]),
       el('span', { class: 'sk sk-block' }),
@@ -6963,7 +7188,7 @@ function renderReader() {
   }
   if (state.messageError) {
     const err = state.messageError;
-    box.replaceChildren(el('div', { class: 'reader-empty' }, [
+    box.replaceChildren(...wideBar(), el('div', { class: 'reader-empty' }, [
       icon('alert', 'state-ico'),
       el('b', { text: err.code === 'not-found' ? 'Esta mensagem não existe mais' : 'Não foi possível abrir a mensagem' }),
       el('p', { text: err.code === 'not-found' ? 'Ela foi movida ou apagada em outro aparelho.' : err.message }),
@@ -7595,6 +7820,7 @@ function runAction(action) {
   const uid = state.openUid;
   if (typeof action === 'string' && action.startsWith('sel-')) return runSelAction(action);
   if (action === 'back') return closeReader({ keepSelection: true });
+  if (action === 'wide') return toggleReaderWide();
   if (!m || !uid) return;
   // Conversa: a barra age na conversa inteira desta pasta; responder, encaminhar e a estrela, na mensagem expandida
   if (convView()) {
@@ -7677,6 +7903,7 @@ function runAction(action) {
       return openTagMenu($('#reader-actions [data-action="tags"]'), [uid]);
     case 'contact':
       // "Ver mensagens com Fulano": o filtro de contato na pasta aberta (o leitor continua com a mensagem)
+      setReaderWide(false); // com o filtro já ligado nada muda na busca, e a lista tem de aparecer (1.8)
       if (m.from && m.from.address && validEmail(lower(m.from.address))) setFilters({ contact: { address: lower(m.from.address), name: m.from.name || '' } });
       return undefined;
     default:
@@ -9204,6 +9431,7 @@ function applyScheduledSummary(data) {
 
 /** Abre a visão "Agendados" (id: já com esse agendado aberto no leitor). */
 function openScheduled({ id = null } = {}) {
+  setReaderWide(false);
   const fromDrawer = closeDrawer({ focus: 'none' });
   if (!inScheduled()) {
     // a lista (ou a busca) da pasta que estava carregando não vale mais: a resposta atrasada (um not-found que manda
@@ -9299,6 +9527,7 @@ function closeJobView() {
   s.openLoading = false;
   s.openError = null;
   document.body.classList.remove('reading');
+  setReaderWide(false, { render: false });
   if (inScheduled()) {
     renderList();
     renderReader();
@@ -9400,12 +9629,12 @@ function renderScheduledReader(box) {
     return;
   }
   if (s.openLoading || (!s.open && !s.openError)) {
-    box.replaceChildren(el('div', { class: 'reader-loading' }, [el('span', { class: 'sk sk-line w70 tall' }), el('span', { class: 'sk sk-block' })]));
+    box.replaceChildren(...wideBar(), el('div', { class: 'reader-loading' }, [el('span', { class: 'sk sk-line w70 tall' }), el('span', { class: 'sk sk-block' })]));
     return;
   }
   if (s.openError || !s.open) {
     const err = s.openError || {};
-    box.replaceChildren(el('div', { class: 'reader-empty' }, [
+    box.replaceChildren(...wideBar(), el('div', { class: 'reader-empty' }, [
       icon('alert', 'state-ico'),
       el('b', { text: err.code === 'not-found' ? 'Esta mensagem agendada não existe mais' : 'Não foi possível abrir' }),
       el('p', { text: err.code === 'not-found' ? 'Ela já saiu ou foi excluída.' : err.message || '' }),
@@ -9433,7 +9662,7 @@ function renderScheduledReader(box) {
   const send = j.state === 'uncertain'
     ? [button('check', 'search', 'Conferir em Enviados'), button('sendAnyway', 'send', 'Enviar mesmo assim')]
     : [button('sendNow', 'send', 'Enviar agora')];
-  const bar = el('div', { id: 'reader-actions', class: 'toolbar', role: 'toolbar', 'aria-label': 'Ações da mensagem agendada' }, [
+  const bar = el('div', { id: 'reader-actions', class: 'toolbar job', role: 'toolbar', 'aria-label': 'Ações da mensagem agendada' }, [
     back,
     el('div', { class: j.state === 'uncertain' ? 'tool-group keep-lbl' : 'tool-group' }, send),
     el('div', { class: 'tool-group' }, [
@@ -9442,6 +9671,7 @@ function renderScheduledReader(box) {
       button('cancel', 'close', 'Cancelar envio', { title: 'Não enviar: a mensagem volta para o editor' }),
       button('delete', 'trash', 'Excluir', { danger: true }),
     ]),
+    wideTool(),
   ]);
   const m = j.message || { to: [], cc: [], bcc: [], subject: '', text: '' };
   const subject = subjectText(m.subject);
@@ -10314,6 +10544,11 @@ function handleEvent(name, data) {
       if (data && typeof data.conversations === 'boolean') applyConversations(data.conversations);
       // Painel recolhido mudou noutra tela (ou é o eco da gravação daqui, que já está aplicada): sem animação
       if (data && typeof data.foldersCollapsed === 'boolean' && !paneSaves) applyFoldersCollapsed(data.foldersCollapsed);
+      // Larguras (1.8): idem; no meio de um arrasto daqui, a resposta da gravação traz as duas
+      if (data && data.paneWidths && !widthsBusy()) applyPaneWidths(data.paneWidths);
+      break;
+    case 'body-key':
+      if (data) onBodyKey(data.key);
       break;
     case 'templates':
       // Modelos (1.6.0) mudaram nesta ou noutra tela de e-mail: só a revisão vem; a lista é pedida quando aparece
@@ -10444,7 +10679,10 @@ async function openFromNotification(data) {
   // Um modal com o que a pessoa escreveu (modelo, assinatura, pasta) fica: a mensagem abre atrás dele
   closeModalIfClean();
   if (path !== openPath() || state.list.search) setFolder(path, { force: true });
-  else if (!uid) loadList({ keep: true });
+  else if (!uid) {
+    setReaderWide(false); // "N e-mails novos": o que a pessoa quer ver é a lista (1.8)
+    loadList({ keep: true });
+  }
   if (uid) {
     state.selectedUid = uid;
     openMessage(uid);
@@ -10513,6 +10751,8 @@ const KEYMAP = new Map([
   ['shift+u', () => toggleFilter('unseen')],
   ['shift+s', () => toggleFilter('flagged')],
   ['l', tagShown],
+  // Leitura ampliada (1.8): esconde e mostra a lista e as pastas
+  ['t', toggleReaderWide],
   // Seleção múltipla (1.7): x marca a escolhida; Shift+↑/↓ e Shift+J/K entram no modo com a vizinha
   ['x', toggleCursor],
   ['shift+arrowdown', () => extendBy(1)],
@@ -10566,10 +10806,19 @@ const SCHED_KEYMAP = new Map([
   ['backspace', () => state.sched.open && runJobAction('delete')],
   ['c', composeNew],
   ['n', composeNew],
+  ['t', toggleReaderWide],
 ]);
 
 const FOLDER_PANE_KEYS = new Set(['/', 'c', 'n']);
 const FOLDER_NAV_KEYS = new Set(['arrowdown', 'arrowup', 'j', 'k']);
+
+/** Tecla com o foco no corpo do e-mail (1.8; iframe isolado, que não a repassa: vem do main, body-keys.js): vale como se o
+ * foco estivesse na página. */
+function onBodyKey(key) {
+  const active = document.activeElement;
+  if (!active || active.id !== 'body-frame' || state.modal || state.menu || !['escape', 't', 'j', 'k'].includes(key)) return;
+  document.body.dispatchEvent(new KeyboardEvent('keydown', { key: key === 'escape' ? 'Escape' : key, bubbles: true, cancelable: true }));
+}
 
 function onKeydown(event) {
   const mod = event.metaKey || event.ctrlKey;
@@ -10578,6 +10827,12 @@ function onKeydown(event) {
       event.preventDefault();
       closeModal(false);
     } else if (event.key === 'Tab') trapFocus(event);
+    return;
+  }
+  // Arrastando uma divisória (1.8): Esc desiste (a largura volta) e nenhuma outra tecla age
+  if (split) {
+    event.preventDefault();
+    if (event.key === 'Escape') endSplit({ cancel: true });
     return;
   }
   const box = composeEl();
@@ -10642,6 +10897,12 @@ function onKeydown(event) {
       closeJobView();
       return;
     }
+    // Leitura ampliada (1.8): a lista volta; a mensagem continua aberta
+    if (wideNow() && !isTyping(event.target)) {
+      event.preventDefault();
+      setReaderWide(false);
+      return;
+    }
     // Por último, os filtros (o texto da busca fica)
     if (filtersOn() && !isTyping(event.target)) {
       event.preventDefault();
@@ -10695,6 +10956,7 @@ function selectAllTarget(target) {
   if (!target || !target.closest) return false;
   if (target.closest('#list-pane')) return true;
   if (selecting() && target.closest('#reader')) return true;
+  if (wideNow()) return false; // a lista está fora da vista (1.8): o ⌘A não marca o que ninguém vê
   if (target !== document.body && target !== document.documentElement) return false;
   // Clicou no assunto ou no remetente do leitor (texto que se seleciona): o ⌘A é o "Selecionar tudo" de sempre
   const sel = document.getSelection();
@@ -10734,6 +10996,7 @@ function wire() {
   $('#compose-hint').textContent = `${isMac() ? '⌘' : 'Ctrl'}+Enter envia`;
 
   setIcon($('#pane-pin .ico-slot'), 'pin');
+  wireSplits();
   const menuButton = $('#menu-btn');
   menuButton.addEventListener('click', onMenuButton);
   menuButton.addEventListener('dragover', onMenuDragOver);
@@ -11014,6 +11277,11 @@ function wire() {
   single.addEventListener('change', () => {
     applySingle();
     if (selecting()) renderListHead();
+    if (state.readerWide) {
+      renderMenuButton();
+      // Alargou de novo com uma que não abriu (ou carregando): a barra com o botão não existia na coluna única (1.8)
+      if (!inSingle() && !$('#reader-actions .tool.wide')) renderReader();
+    }
   });
   applySingle();
   narrowPane.addEventListener('change', onPaneWidth);
@@ -11108,6 +11376,16 @@ Object.defineProperty(window, '__mailSmoke', {
           const dot = $('.menu-dot', b);
           return { mode: paneMode(), collapsed: state.foldersCollapsed, drawer: drawerOpen(), byDrag: drawerByDrag, title: b.title, label: b.getAttribute('aria-label'), expanded: b.getAttribute('aria-expanded'), dot: dot && !dot.hidden ? dot.dataset.tone || null : null, animating: document.body.classList.contains('folders-anim') || document.body.classList.contains('folders-collapsing') };
         })(),
+        // Larguras e leitura ampliada (1.8): o que está guardado, o que está na tela e o arrasto em curso
+        layout: {
+          widths: { ...state.paneWidths },
+          folders: paneWidth('folders'),
+          list: paneWidth('list'),
+          reader: Math.round($('#reader').getBoundingClientRect().width),
+          wide: wideNow(),
+          dragging: split ? split.which : null,
+          listShown: getComputedStyle($('#list-pane')).visibility === 'visible' && $('#list-pane').getClientRects().length > 0,
+        },
         // Assinatura (1.6.0): o resumo, a faixa do editor e as prévias (iframes com sandbox e CSP)
         sig: richSig() ? { kind: richSig().kind, rev: richSig().rev, images: richSig().images } : null,
         sigBlock: SIG(),
@@ -11165,6 +11443,7 @@ async function init() {
   state.info.tags = cleanTags(info.tags);
   // Painel recolhido (1.7) antes de as pastas chegarem, sem animação
   applyFoldersCollapsed(info.foldersCollapsed === true);
+  applyPaneWidths(info.paneWidths);
   renderAccount();
   renderFilterBar();
   $('#compose-hint').textContent = `${isMac() ? '⌘' : 'Ctrl'}+Enter envia`;
