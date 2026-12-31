@@ -10,9 +10,10 @@
 //      as fases during e closedPopup)
 //   C. o resumo do app no fim do scripts/linux-test/run-smoke.sh (Python) dá o mesmo veredito que o summary-app.js
 //   D. o resumo do e-mail no run-smoke.sh lê a lista REQUIRED do scripts/mail-test/summary.js e dá o mesmo veredito dele
-//   E. a lista do main.js (SMOKE_REQUIRED) tem toda conferência mem*/trueHide*/spell* que o smoke grava, e vice-versa; a
-//      regra do trueHideBack (trueHideBackOk: o quadro medido dentro da página, a ida e a volta só com o teto largo, a
-//      view visível logo depois do select) e a 2ª fase da ligação em curso do Telegram (popup fechado, body.is-calling)
+//   E. a lista do main.js (SMOKE_REQUIRED) tem toda conferência mem*/trueHide*/folderBack*/spell* que o smoke grava, e
+//      vice-versa; a regra do trueHideBack (trueHideBackOk: o quadro medido dentro da página, a ida e a volta só com o
+//      teto largo, a view visível logo depois do select) e a 2ª fase da ligação em curso do Telegram (popup fechado,
+//      body.is-calling)
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -308,14 +309,14 @@ process.on('exit', save);`,
   check('E0 main.js tem SMOKE_REQUIRED', !!block);
   if (block) {
     const list = vm.runInNewContext(`(${block[1]})`);
-    const names = new Set([...list.memory, ...list.trueHide, ...list.spell]);
+    const names = new Set(Object.values(list).flat());
     const written = new Set();
-    for (const m of mainJs.matchAll(/checks\.((?:mem|trueHide|spell)[A-Z]\w*)\s*=/g)) written.add(m[1]);
+    for (const m of mainJs.matchAll(/checks\.((?:mem|trueHide|folderBack|spell)[A-Z]\w*)\s*=/g)) written.add(m[1]);
     // e as gravadas como chave de um objeto checks (checks: { memMeasured: … }, checks = { …, memLine: … })
-    for (const line of mainJs.split('\n')) if (/checks\s*[:=]\s*\{/.test(line)) for (const n of line.matchAll(/\b((?:mem|trueHide|spell)[A-Z]\w*):/g)) written.add(n[1]);
+    for (const line of mainJs.split('\n')) if (/checks\s*[:=]\s*\{/.test(line)) for (const n of line.matchAll(/\b((?:mem|trueHide|folderBack|spell)[A-Z]\w*):/g)) written.add(n[1]);
     const notListed = [...written].filter((n) => !names.has(n));
     const notWritten = [...names].filter((n) => !written.has(n));
-    check('E1 toda conferência mem*/trueHide*/spell* gravada está na lista', !notListed.length && written.size >= 14, { notListed, written: written.size });
+    check('E1 toda conferência mem*/trueHide*/folderBack*/spell* gravada está na lista', !notListed.length && written.size >= 14, { notListed, written: written.size });
     check('E2 toda a lista é gravada por alguma etapa', !notWritten.length, notWritten);
     check('E3 a lista tem a ligação em curso (WhatsApp e Telegram) e as 4 de memória', ['trueHideInCall', 'trueHideInCallTg', 'trueHideBootTg', 'trueHideBack', 'memMeasured', 'memAccounts', 'memWorkers', 'memLine'].every((n) => names.has(n)) && list.memory.length === 4);
     check('E4 a lista é montada antes das etapas (info.required; uma etapa que nem rodou aparece como ausente)', /const info = \{ required: smokeRequired\(\)/.test(mainJs));

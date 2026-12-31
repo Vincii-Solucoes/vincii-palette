@@ -51,6 +51,8 @@ const DEFAULTS = {
   // Pastas para separar as contas (trabalho, pessoal…): { id, name, icon }; activeFolder null = todas
   folders: [],
   activeFolder: null,
+  // Última conta aberta de cada pasta (1.10): { <id da pasta>: <id da conta> }
+  folderAccounts: {},
 };
 
 if (process.env.PALETTE_USER_DATA) app.setPath('userData', path.resolve(process.env.PALETTE_USER_DATA));
@@ -307,6 +309,7 @@ function createWindow() {
   manager.on('call-cleared', (id) => callPopup.hide(id)); // vigia/título/remoção: a janelinha some junto com o toque
   const restored = manager.find(manager.activeId);
   lastActiveKey = restored ? `${restored.id}|${restored.folder || ''}` : '';
+  rememberInFolder(restored); // perfil de antes da 1.10: a conta da tela já conta como a última da pasta dela
   manager.on('change', onAccountsChanged);
   // Conta vinculada caiu para a página de QR code: avisa para o usuário vincular de novo
   manager.on('logged-out', (account) => {
@@ -440,15 +443,28 @@ function setFolders(list) {
   return folders;
 }
 
-/** Mostra só as contas da pasta; se a conta na tela não é dela, abre a primeira conta da pasta. */
+/** A última conta aberta da pasta (null se ela foi removida ou mudou de pasta). */
+function lastInFolder(folder) {
+  const id = (store.get('folderAccounts') || {})[folder];
+  return manager.accounts.find((a) => a.id === id && a.folder === folder) || null;
+}
+
+/** A conta da tela passa a ser a última da pasta dela; o que não vale mais (pasta apagada, conta removida) sai junto. */
+function rememberInFolder(account) {
+  if (!account || !isFolder(account.folder)) return;
+  const last = folderList().map(({ id }) => [id, id === account.folder ? account : lastInFolder(id)]);
+  store.set('folderAccounts', Object.fromEntries(last.filter(([, a]) => a).map(([id, a]) => [id, a.id])));
+}
+
+/** Mostra só as contas da pasta; se a conta na tela não é dela, abre a última que estava aberta (senão, a primeira). */
 function setActiveFolder(id) {
   const folder = isFolder(id) ? id : null;
   store.set('activeFolder', folder);
   if (folder) {
     const active = manager.find(manager.activeId);
     if (!active || active.folder !== folder) {
-      const first = manager.accounts.find((a) => a.folder === folder);
-      if (first) manager.select(first.id);
+      const account = lastInFolder(folder) || manager.accounts.find((a) => a.folder === folder);
+      if (account) manager.select(account.id);
     }
   }
   // A pasta foi escolhida pelo usuário: a conta da tela de agora não a troca (uma pasta vazia continua aberta)
@@ -541,6 +557,7 @@ function followActiveFolder(state) {
   const key = active ? `${active.id}|${active.folder || ''}` : '';
   if (key === lastActiveKey) return;
   lastActiveKey = key;
+  rememberInFolder(active);
   const open = store.get('activeFolder');
   if (!active || !open || active.folder === open) return;
   store.set('activeFolder', isFolder(active.folder) ? active.folder : null);
@@ -767,7 +784,7 @@ async function confirmRemove(id) {
       }[manager.serviceOf(id)] || 'A sessão do WhatsApp deste computador é apagada (o celular continua normal). Para usar de novo, vincule outra vez pelo QR code.',
   });
   if (response !== 0) return false;
-  await manager.remove(id, isFolder(store.get('activeFolder')) ? store.get('activeFolder') : null);
+  await manager.remove(id, isFolder(store.get('activeFolder')) ? store.get('activeFolder') : null, lastInFolder);
   return true;
 }
 
@@ -1462,6 +1479,14 @@ async function runSmoke(dir) {
     info.stuck.erro = e.message;
   });
   await step('carga presa testada');
+  mark('última conta da pasta');
+
+  // 8. Voltar a uma pasta (clique no botão dela) mostra a conta que estava aberta nela
+  info.folderBack = { checks: {} };
+  await smokeFolderBack({ result: info.folderBack, first: manager.viewIdOf(wc), shellJs, delay }).catch((e) => {
+    info.folderBack.erro = e.message;
+  });
+  await step('última conta da pasta testada');
   // E-mail com o servidor de teste (PALETTE_SMOKE_MAIL=host:imap:imapStarttls:smtp:smtpStarttls)
   if (process.env.PALETTE_SMOKE_MAIL) {
     info.mail = {};
@@ -1863,10 +1888,11 @@ async function smokeExtras({ result, dir, wc, shellJs, probe, delay }) {
 const SMOKE_REQUIRED = {
   memory: ['memMeasured', 'memAccounts', 'memWorkers', 'memLine'],
   trueHide: ['trueHideThrottled', 'trueHideTimers', 'trueHideTimerAlign', 'trueHideCall', 'trueHideNotify', 'trueHideBack', 'trueHideTrim', 'trueHideWake', 'trueHideInCall', 'trueHideInCallTg', 'trueHideBootTg'],
+  folderBack: ['folderBackLast', 'folderBackShown', 'folderBackSaved', 'folderBackGone'],
   spell: ['spellDefault'],
 };
 function smokeRequired() {
-  return { memory: [...SMOKE_REQUIRED.memory], trueHide: [...SMOKE_REQUIRED.trueHide], spell: isMac ? [] : [...SMOKE_REQUIRED.spell] };
+  return { memory: [...SMOKE_REQUIRED.memory], trueHide: [...SMOKE_REQUIRED.trueHide], folderBack: [...SMOKE_REQUIRED.folderBack], spell: isMac ? [] : [...SMOKE_REQUIRED.spell] };
 }
 
 /**
@@ -2245,6 +2271,46 @@ async function smokeStuck({ result, first, delay }) {
     ses.webRequest.onBeforeRequest(null);
     await manager.remove(acc.id);
     manager.select(first);
+  }
+}
+
+/** Duas contas em Trabalho e uma em Pessoal: a pasta volta na segunda, não na primeira da ordem (1.10). */
+async function smokeFolderBack({ result, first, shellJs, delay }) {
+  const { checks } = result;
+  const open = async (folder) => {
+    await shellJs(`document.querySelector('.fold[data-folder="${folder}"]').click(); true`);
+    await delay(500);
+    return (manager.find(manager.activeId) || {}).name || null;
+  };
+  const before = { folders: folderList(), folder: manager.find(first).folder || null };
+  const added = [];
+  try {
+    setFolders([{ id: 'trabalho', name: 'Trabalho', icon: 'briefcase' }, { id: 'pessoal', name: 'Pessoal', icon: 'home' }]);
+    manager.update(first, { folder: 'pessoal' });
+    for (const name of ['Pasta 1', 'Pasta 2']) added.push(manager.add({ name, color: ACCOUNT_COLORS[3], service: 'whatsapp', folder: 'trabalho' }));
+    const [one, two] = added;
+    manager.select(two.id);
+    await delay(300);
+    result.home = await open('pessoal');
+    result.work = await open('trabalho');
+    checks.folderBackLast = manager.activeId === two.id && result.home === manager.find(first).name;
+    result.rail = await shellJs(`(document.querySelector('#accounts .acc.active') || { dataset: {} }).dataset.id || null`);
+    checks.folderBackShown = result.rail === two.id && manager.entries.get(two.id).view.getVisible() && !manager.entries.get(one.id).view.getVisible();
+    store.flush();
+    result.saved = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'palette.json'), 'utf8')).folderAccounts;
+    checks.folderBackSaved = !!result.saved && result.saved.trabalho === two.id && result.saved.pessoal === first;
+    // A última foi removida enquanto a outra pasta estava aberta: a pasta abre a primeira, como antes
+    await open('pessoal');
+    await manager.remove(two.id);
+    result.gone = await open('trabalho');
+    checks.folderBackGone = manager.activeId === one.id;
+  } finally {
+    for (const { id } of added) if (manager.find(id)) await manager.remove(id);
+    setFolders(before.folders);
+    manager.update(first, { folder: before.folder });
+    setActiveFolder(null);
+    manager.select(first);
+    await delay(300);
   }
 }
 

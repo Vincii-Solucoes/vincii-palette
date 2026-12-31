@@ -1132,7 +1132,8 @@ class AccountManager extends EventEmitter {
     if (touched) this.changed();
   }
 
-  async remove(id, folder = null) {
+  /** folder: a pasta aberta na barra; lastOf(pasta): a última conta aberta dela (null se não há). */
+  async remove(id, folder = null, lastOf = () => null) {
     const index = this.accounts.findIndex((a) => a.id === id);
     if (index < 0) return;
     const entry = this.entries.get(id);
@@ -1152,11 +1153,13 @@ class AccountManager extends EventEmitter {
       } catch {}
     }
     if (this.activeId === id) {
-      // Com uma pasta aberta, a vizinha dentro dela (a barra não pula de pasta); pasta vazia: a vizinha geral
+      // Com uma pasta aberta, a vizinha dentro dela (a barra não pula de pasta); era a única: a barra vai para a pasta da
+      // vizinha geral, na conta que estava aberta lá
       const pool = folder ? this.accounts.filter((a) => a.folder === folder) : [];
       const list = pool.length ? pool : this.accounts;
       const next = list.find((a) => this.accounts.indexOf(a) >= index) || list[list.length - 1];
-      this.activeId = next ? next.id : null;
+      const last = next && folder && !pool.length ? lastOf(next.folder) : null;
+      this.activeId = last ? last.id : next ? next.id : null;
     }
     this.applyVisibility();
     this.changed();
