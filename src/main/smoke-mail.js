@@ -9,7 +9,7 @@
 // Nada sai da máquina: o rastreador fica em 127.0.0.1:18080, os links do e-mail não chegam ao navegador do sistema
 // (shell.openExternal e shell.openPath ficam trocados por um registro durante o smoke) e o servidor de teste não
 // retransmite nada para fora.
-const { app, shell, BrowserWindow, session, nativeImage } = require('electron');
+const { app, shell, BrowserWindow, session, nativeImage, screen } = require('electron');
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
@@ -449,7 +449,15 @@ async function smokeMail({ result, dir, manager, mail, win, shellJs, delay, shot
     const mine = !dbg.isAttached();
     if (mine) dbg.attach('1.3');
     try {
-      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+      // Com o ponteiro fora da tela o corpo não recebe o mouse (1.9): o movimento devolve, e vale no quadro seguinte. Com o
+      // Palette atrás de outro programa, a conferência do cursor (o de verdade, que não é este) tira de novo: repete
+      const here = () => view.js(`!document.body.classList.contains('pointer-away')`);
+      for (let i = 0; i < 8; i++) {
+        await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+        await waitFor(here, 2000, 30);
+        await delay(150);
+        if (await here()) break;
+      }
       await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
       await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
     } finally {
@@ -601,7 +609,7 @@ async function smokeMail({ result, dir, manager, mail, win, shellJs, delay, shot
       return s && Array.isArray(s.folders) && s.folders.length > 0 && Array.isArray(s.messages) && s.messages.length > 0;
     }, 30000, 300)));
     const api = await view.js(`(() => ({ keys: Object.keys(window.mail || {}).sort(), require: typeof require, process: typeof process, ipc: typeof ipcRenderer }))()`);
-    ok('viewApiNarrow', !!api && api.keys.join(',') === 'call,clearContacts,contacts,forgetContact,info,onEvent,openAttachment,openLink,pickFiles,saveAttachment,setConversations,setPassword,setRemoteImages,signatureFetch,signatureImport,signaturePickImage,signaturePreview,updateIdentity,updateTags' && api.require === 'undefined' && api.process === 'undefined' && api.ipc === 'undefined', api);
+    ok('viewApiNarrow', !!api && api.keys.join(',') === 'call,clearContacts,contacts,dropFiles,forgetContact,info,onEvent,openAttachment,openLink,pickFiles,saveAttachment,setConversations,setPassword,setRemoteImages,signatureFetch,signatureImport,signaturePickImage,signaturePreview,updateIdentity,updateTags' && api.require === 'undefined' && api.process === 'undefined' && api.ipc === 'undefined', api);
     const info = await view.js(`window.mail.info()`);
     ok('infoMatches', !!info && info.id === id && info.email === 'ana@palette.test' && info.displayName === 'Ana Teste' && (info.state && info.state.state) === 'online', info && { email: info.email, state: info.state, showSubject: info.showSubject });
     ok('infoNoSecrets', !!info && !JSON.stringify(info).includes(password) && !JSON.stringify(info).includes('BEGIN CERTIFICATE'));
@@ -2072,6 +2080,232 @@ async function smokeMail({ result, dir, manager, mail, win, shellJs, delay, shot
     const cleared = await waitFor(() => (onDisk() === '{"folders":null,"list":null}' ? true : null), 8000, 200);
     ok('paneReset', !!reset && reset.list === before.list && reset.folders === before.folders && cleared === true, { reset, disk: onDisk() });
     if (cleared !== true) await view.js(`choosePaneWidth('list', null); choosePaneWidth('folders', null); true`);
+    await openFolder('INBOX');
+  });
+
+  // ---------- 12a. Arquivos arrastados do computador (1.9): em cima do texto do e-mail (iframe, outro processo) abre o
+  // editor; com ele aberto anexam; pasta tem aviso; o e-mail chega com os três; o temporário do que não veio do disco sai.
+  // No contêiner (PALETTE_SMOKE_SELKEYS), arrastos do X11 de verdade: drag-source.py (GTK) + xdotool ----------
+  await step('arrastar', async () => {
+    const dropDir = path.join(dir, 'arrastar');
+    fs.mkdirSync(path.join(dropDir, 'Pasta do smoke'), { recursive: true });
+    const put = (name, size) => {
+      const file = path.join(dropDir, name);
+      fs.writeFileSync(file, Buffer.alloc(size, 65));
+      return file;
+    };
+    const one = put('relatório final.txt', 1234);
+    const two = put('planilha.csv', 77);
+    const dropLogFile = path.join(app.getPath('userData'), 'calls.log');
+    const readLog = () => (fs.existsSync(dropLogFile) ? fs.readFileSync(dropLogFile, 'utf8') : '');
+    const logFrom = readLog().length;
+    const tmpRoot = path.join(app.getPath('userData'), 'mail-tmp');
+    const tmpCount = () => (fs.existsSync(tmpRoot) ? fs.readdirSync(tmpRoot).length : 0);
+    const tmpBefore = tmpCount();
+    const look = () => view.js(`(() => {
+      const z = document.getElementById('drop-zone');
+      return {
+        zone: z.hidden ? null : z.dataset.mode, title: z.querySelector('b').textContent,
+        away: document.body.classList.contains('pointer-away'),
+        open: !document.getElementById('compose').hidden,
+        files: Array.from(document.querySelectorAll('#compose-files .file-chip[data-token] .file-name')).map((n) => n.textContent),
+        active: (document.activeElement || {}).id || '',
+        toasts: Array.from(document.querySelectorAll('#toasts .toast:not(.leaving)')).map((n) => n.textContent),
+      };
+    })()`);
+    const discard = async () => {
+      await view.js(`(() => { const c = state.compose; if (c) { c.attachments = []; renderComposeFiles(); } return true; })()`);
+      if (!(await composeOpen())) return;
+      await view.set('#compose [name="to"]', '');
+      await view.click('#compose-discard');
+      await delay(200);
+      await view.js(`(() => { const b = document.querySelector('#modal-root .btn.danger, #modal-root .btn.primary'); if (b) b.click(); return true; })()`);
+      await waitFor(async () => !(await composeOpen()), 5000);
+    };
+    await openFolder('INBOX');
+    await waitFor(() => view.js(`(() => { const r = document.querySelector('#list .msg[data-uid]'); if (!r) return null; r.click(); return true; })()`), 15000, 300);
+    await waitFor(() => view.js(`!!document.getElementById('body-frame')`), 15000, 200);
+    await delay(400);
+    const spot = await view.js(`(() => { const r = document.getElementById('body-frame').getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + Math.min(r.height, 160) / 2) }; })()`);
+    const dbg = wc.debugger;
+    const mine = !dbg.isAttached();
+    if (mine) dbg.attach('1.3');
+    const drag = (type, x, y, files) =>
+      Promise.race([dbg.sendCommand('Input.dispatchDragEvent', { type, x, y, data: { items: [], files, dragOperationsMask: 1 } }).catch((e) => String(e)), delay(1500)]);
+    const over = async (x, y, files) => {
+      let s = null;
+      for (let i = 0; i < 3 && !(s && s.zone); i++) {
+        if (i) details.dropRetries = (details.dropRetries || 0) + 1;
+        await view.js('setPointerAway(true); true'); // o mouse da pessoa pode estar em cima da janela (Mac)
+        await delay(250); // o corpo só sai do caminho do mouse no quadro seguinte
+        await drag('dragEnter', x, y, files);
+        await drag('dragOver', x + 1, y + 1, files);
+        await drag('dragOver', x + 2, y + 1, files);
+        await delay(100);
+        s = await look();
+      }
+      return s;
+    };
+    // Soltar e conferir; o mouse da pessoa passando por cima da janela esconde a área no meio: de novo
+    const dropUntil = async (x, y, files, done) => {
+      for (let i = 0; i < 3; i++) {
+        if (i) {
+          details.dropRetries = (details.dropRetries || 0) + 1;
+          await over(x, y, files);
+        }
+        await drag('drop', x + 2, y + 1, files);
+        const s = await waitFor(async () => { const now = await look(); return done(now) ? now : null; }, 5000, 100);
+        if (s) return s;
+      }
+      return null;
+    };
+    try {
+      const subject = `Palette smoke arrastado ${stamp}`;
+      const overBody = await over(spot.x, spot.y, [one]);
+      await shot('mail-drop.png', wc);
+      const opened = await dropUntil(spot.x, spot.y, [one], (s) => s.open && s.files.length === 1);
+      ok('dropOpensEditor', overBody.zone === 'new' && overBody.title === 'Solte para escrever um e-mail' && !!opened && opened.files[0] === 'relatório final.txt' && opened.active === 'c-to' && opened.zone === null, { overBody, opened });
+      const overList = await over(400, 300, [two, path.join(dropDir, 'Pasta do smoke')]);
+      await shot('mail-drop-editor.png', wc);
+      const more = await dropUntil(400, 300, [two, path.join(dropDir, 'Pasta do smoke')], (s) => s.files.length === 2 && s.toasts.length > 0);
+      ok('dropAttaches', overList.zone === 'attach' && overList.title === 'Solte para anexar' && !!more && more.files.join() === 'relatório final.txt,planilha.csv', { overList, more });
+      ok('dropFolderNotice', !!more && more.toasts.some((t) => t === '“Pasta do smoke” é uma pasta: compacte em .zip para anexar.'), more && more.toasts);
+      // Sem arquivo por trás (imagem arrastada do navegador): um File da página, sem caminho
+      await view.js(`dropFiles([new File([new Uint8Array(555)], 'da página.png', { type: 'image/png' })]).then(() => true)`);
+      const third = await waitFor(async () => { const s = await look(); return s.files.length === 3 ? s : null; }, 8000, 100);
+      const tmpDuring = tmpCount();
+      await setCompose({ to: 'ana@palette.test', subject, body: 'Com arquivos arrastados.' });
+      const sent = await sendCompose();
+      const arrived = sent.closed ? await findOnServer('INBOX', subject, 25000) : null;
+      const message = arrived ? await engine('open', { folder: 'INBOX', uid: arrived.uid, markSeen: false }) : null;
+      const names = message ? (message.attachments || []).filter((a) => !a.inline).map((a) => `${a.filename}:${a.size}`).sort() : [];
+      ok('dropSent', !!third && names.join() === ['relatório final.txt:1234', 'planilha.csv:77', 'da página.png:555'].sort().join(), { names, error: sent.error });
+      ok('dropTempCleared', tmpDuring === tmpBefore + 1 && !!(await waitFor(() => (tmpCount() === tmpBefore ? true : null), 5000, 100)), { before: tmpBefore, during: tmpDuring, after: tmpCount() });
+      ok('dropDiskKept', fs.existsSync(one) && fs.existsSync(two));
+    } finally {
+      if (mine) {
+        try {
+          dbg.detach();
+        } catch {}
+      }
+    }
+    // Arrastos do sistema de verdade (contêiner): o run-smoke.sh faz com o mouse (xdotool) o que cada arquivo drop-N pede
+    // e responde com drop-N.ok. O que importa é por onde o ponteiro sai do texto do e-mail antes de o arrasto entrar
+    // direto nele: para uma janela por cima do texto (o Finder, o Explorer), da lista ou da barra, e para fora
+    if (process.env.PALETTE_SMOKE_SELKEYS === '1') {
+      await discard();
+      await openFolder('INBOX');
+      await openMessage(await messageUid(FIXTURES.attachments)); // tem uma imagem no texto (um quadrado teal)
+      await delay(600);
+      const w = win.getContentBounds();
+      const v = manager.entries.get(id).view.getBounds();
+      const at = (x, y) => `${Math.round(w.x + v.x + x)} ${Math.round(w.y + v.y + y)}`;
+      const box = await view.js(`(() => { const b = document.getElementById('body-frame').getBoundingClientRect(); const l = document.getElementById('list').getBoundingClientRect(); return { x: b.left, y: b.top, w: b.width, h: b.height, listX: l.left + l.width / 2, listY: l.top + 200, vh: window.innerHeight }; })()`);
+      const text = { x: box.x + box.w * 0.6, y: box.y + Math.min(box.h, box.vh - box.y) / 2 };
+      let n = 0;
+      const mouse = async (...lines) => {
+        const file = path.join(dir, `drop-${++n}`);
+        fs.writeFileSync(`${file}.tmp`, `${lines.join('\n')}\n`);
+        fs.renameSync(`${file}.tmp`, file);
+        return !!(await waitFor(() => (fs.existsSync(`${file}.ok`) ? true : null), 20000, 50));
+      };
+      const until = async (fn, ms = 5000) => !!(await waitFor(async () => (fn(await look()) ? true : null), ms, 60));
+      const files = [one, two].map((f) => `arquivo ${f}`);
+      const origin = (x, y) => [`origem ${at(x, y)}`, ...files]; // janelinha de 50×40 px
+      const onText = `vai ${at(text.x, text.y)}`;
+      const nudge = `vai ${at(text.x + 4, text.y + 2)}`;
+      const steps = {};
+      // 1. A janela de onde vem o arquivo está por cima do texto
+      const src = { x: box.x + 12, y: text.y - 20 };
+      const onSrc = `vai ${at(src.x + 25, src.y + 20)}`;
+      await mouse(...origin(src.x, src.y), onText, nudge);
+      steps.inside = await until((s) => !s.away);
+      await mouse(onSrc);
+      steps.leavesCovered = await until((s) => s.away);
+      await mouse('aperta', `vai ${at(src.x + 40, src.y + 22)}`, onText, nudge);
+      steps.enters = await until((s) => s.zone === 'new');
+      await shot('mail-drop-x11.png', wc);
+      await mouse(onSrc);
+      steps.exits = await until((s) => !s.zone && !s.open);
+      await mouse(onText, nudge);
+      steps.returns = await until((s) => s.zone === 'new');
+      win.blur(); // quem arrasta está em outro programa
+      await delay(400);
+      const behind = !win.isFocused();
+      await mouse('solta');
+      steps.dropped = await until((s) => s.open && !s.zone && s.active === 'c-to' && s.files.join() === 'relatório final.txt,planilha.csv');
+      steps.comesForward = behind && !!(await waitFor(() => (win.isFocused() ? true : null), 5000, 50));
+      // O Palette veio para a frente e cobriu a janelinha: outra, no mesmo lugar
+      await mouse(...origin(src.x, src.y), onSrc, 'aperta', `vai ${at(src.x + 40, src.y + 22)}`, onText, nudge, 'solta');
+      steps.attached = await until((s) => s.files.length === 4 && !s.zone);
+      await mouse(`vai ${at(box.listX, box.listY)}`, onText, nudge);
+      steps.mouseBack = await until((s) => !s.away);
+      await discard();
+      // 2. Por cima da lista; 3. para fora da janela, sem nada por cima
+      await mouse(...origin(box.listX, box.listY), onText, nudge);
+      const was2 = !(await look()).away;
+      await mouse(`vai ${at(box.listX + 25, box.listY + 20)}`);
+      steps.leavesOverList = was2 && (await until((s) => s.away));
+      await mouse(onText, nudge);
+      const was3 = !(await look()).away;
+      await mouse(`vai ${w.x + 300} ${Math.max(2, w.y - 20)}`);
+      steps.leavesWindow = was3 && (await until((s) => s.away));
+      // 4. Por cima da barra: nenhum aviso de saída existe, só a posição do cursor, com o Palette atrás
+      await mouse(`origem ${w.x + 6} ${w.y + v.y + 300}`, ...files, onText, nudge);
+      win.blur();
+      await delay(500);
+      details.dropBlurred = !win.isFocused();
+      await mouse(nudge, onText);
+      const was4 = !(await look()).away;
+      await mouse(`vai ${w.x + 30} ${w.y + v.y + 320}`);
+      steps.leavesOverRail = was4 && (await until((s) => s.away));
+      win.focus();
+      await delay(500);
+      // 5. A imagem do próprio e-mail, arrastada dentro da tela: não é arquivo de fora
+      await mouse('fecha', onText, nudge);
+      const shotImage = await wc.capturePage();
+      const size = shotImage.getSize();
+      const scale = size.width / v.width;
+      const px = shotImage.toBitmap(); // BGRA
+      const hits = [];
+      for (let y = Math.ceil(box.y); y < Math.min(box.vh, box.y + box.h) - 1; y += 2) {
+        for (let x = Math.ceil(box.x); x < box.x + box.w - 1; x += 2) {
+          const o = (Math.round(y * scale) * size.width + Math.round(x * scale)) * 4;
+          if (Math.abs(px[o] - 177) < 6 && Math.abs(px[o + 1] - 201) < 6 && px[o + 2] < 8) hits.push([x, y]);
+        }
+      }
+      const mid = hits.length > 100 ? { x: hits.reduce((a, p) => a + p[0], 0) / hits.length, y: hits.reduce((a, p) => a + p[1], 0) / hits.length } : null;
+      details.dropOwnImage = { hits: hits.length, mid };
+      if (mid) {
+        await view.js(`window.__own = []; for (const t of ['dragenter', 'dragover', 'drop']) window.addEventListener(t, (e) => { if (window.__own.length < 5) window.__own.push(t + ':' + Array.from(e.dataTransfer.types).join('+')); }, true); true`);
+        await mouse(`vai ${at(mid.x, mid.y)}`, 'aperta', `vai ${at(mid.x + 6, mid.y + 3)}`, `vai ${at(mid.x + 14, mid.y + 6)}`, `vai ${at(mid.x + 30, mid.y + 10)}`, `vai ${at(box.listX, box.listY)}`, `vai ${at(box.listX + 5, box.listY + 5)}`);
+        const during = await look();
+        await mouse('solta');
+        await delay(500);
+        const after = await look();
+        details.dropOwnImage = { ...details.dropOwnImage, events: await view.js('window.__own'), during: { zone: during.zone, away: during.away }, after: { zone: after.zone, open: after.open } };
+        steps.ownImage = during.zone === null && !after.open && after.zone === null;
+        await mouse(onText, nudge);
+        const was5 = !(await look()).away;
+        await mouse(`vai ${w.x + 300} ${Math.max(2, w.y - 20)}`);
+        steps.leavesAfterOwn = was5 && (await until((s) => s.away));
+        // 6. A imagem levada para a janela de outro programa, por cima do texto, e um arquivo de lá direto para o texto
+        await mouse(...origin(src.x, src.y), `vai ${at(mid.x, mid.y)}`, 'aperta', `vai ${at(mid.x + 6, mid.y + 3)}`, `vai ${at(mid.x + 14, mid.y + 8)}`, `vai ${at(src.x + 30, src.y + 10)}`, onSrc, 'solta');
+        win.blur();
+        await delay(400);
+        steps.leavesAfterOut = await until((s) => s.away && !s.open);
+        await mouse('aperta', `vai ${at(src.x + 40, src.y + 22)}`, onText, nudge);
+        steps.entersAfterOut = await until((s) => s.zone === 'new');
+        await mouse(onSrc, 'solta');
+        await until((s) => !s.zone);
+        win.focus();
+      } else steps.ownImage = false;
+      await mouse(onText, nudge, 'fim');
+      ok('dropReal', Object.values(steps).every(Boolean), { steps, box, text, src, view: v, window: w });
+    } else details.dropReal = 'só no contêiner Linux (xdotool)';
+    await discard();
+    const lines = readLog().slice(logFrom);
+    ok('dropLogClean', /arrastados: anexos=1 pastas=0/.test(lines) && !/relatório|planilha|Pasta do smoke|da página/.test(lines), lines.split('\n').filter((l) => /arrastados/.test(l)).slice(0, 3));
     await openFolder('INBOX');
   });
 

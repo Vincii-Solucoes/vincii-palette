@@ -12,6 +12,9 @@
 # corretor) e, com MAIL_HOST, as do e-mail pela lista REQUIRED do scripts/mail-test/summary.js — montado em /summary.js:
 #   -v "$PWD/../mail-test/summary.js:/summary.js:ro"
 # O script sai com 1 se o app não saiu bem, se faltou uma parte ou se alguma conferência obrigatória faltou ou falhou.
+# Como num computador de verdade: sem um idioma UTF-8 o Chromium derruba o app ao receber um arquivo arrastado com acento
+# no nome (1.9; medido com LANG vazio, C, POSIX e um idioma não instalado)
+export LANG=C.UTF-8
 export DISPLAY=:99
 Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &
 XV=$!
@@ -72,6 +75,31 @@ if [ -n "${MAIL_HOST:-}" ]; then
     press sel-keys-a ctrl+a && press sel-keys-z ctrl+z
     # 1.8: T e Esc com o foco no texto do e-mail (a etapa "larguras" clica nele antes de cada marca)
     press body-key-t t && press body-key-esc Escape
+    # 1.9: arrastar arquivos de verdade (etapa "arrastar" do smoke). Cada arquivo drop-N traz os gestos, um por linha:
+    # "origem X Y" + "arquivo <caminho>"… (a janelinha GTK drag-source.py), "vai X Y", "aperta", "solta", "fecha" (tira a
+    # origem) e "fim". Feito, cria drop-N.ok
+    OUT=/root/smoke-out; LOG=$OUT/xdotool-drop.log; SRC=; END=; OX=; OY=; FILES=()
+    origin() { [ -n "$OX" ] || return 0; [ -n "$SRC" ] && kill "$SRC" 2>/dev/null; python3 /drag-source.py "$OX" "$OY" "${FILES[@]}" >> $LOG 2>&1 & SRC=$!; OX=; FILES=(); sleep 1.5; }
+    for N in $(seq 1 99); do
+      for _ in $(seq 1 3400); do [ -f "$OUT/drop-$N" ] && break; sleep 0.1; done
+      [ -f "$OUT/drop-$N" ] || break
+      echo "drop-$N $(date +%T) $(grep -v ^arquivo "$OUT/drop-$N" | tr '\n' ';')" >> $LOG
+      while IFS= read -r LINE; do
+        [ "${LINE%% *}" = arquivo ] || origin
+        case "$LINE" in
+          "origem "*) read -r _ OX OY <<< "$LINE" ;;
+          "arquivo "*) FILES+=("${LINE#arquivo }") ;;
+          "vai "*) read -r _ X Y <<< "$LINE"; xdotool mousemove "$X" "$Y"; sleep 0.2 ;;
+          aperta) xdotool mousedown 1; sleep 0.2 ;;
+          solta) xdotool mouseup 1; sleep 0.3 ;;
+          fecha) [ -n "$SRC" ] && kill "$SRC" 2>/dev/null; SRC=; sleep 0.3 ;;
+          fim) END=1 ;;
+        esac
+      done < "$OUT/drop-$N"
+      touch "$OUT/drop-$N.ok"
+      [ -n "$END" ] && break
+    done
+    [ -n "$SRC" ] && kill "$SRC" 2>/dev/null
   ) &
 fi
 timeout "$LIMIT" dbus-run-session -- env PALETTE_SMOKE=/root/smoke-out "${CLIPBOARD[@]}" "${MAIL_ENV[@]}" PALETTE_STUCK_MS=45000 PALETTE_MEM_LOG_MS=30000 PALETTE_HIDE_AFTER_MS=8000 PALETTE_USER_DATA=/root/profile-smoke /opt/Palette/palette --no-sandbox --disable-gpu --disable-dev-shm-usage > /root/smoke-out/app.log 2>&1
@@ -82,6 +110,9 @@ FAIL=0
 cp -r /root/smoke-out/. /out/smoke/
 cp /root/profile-smoke/palette.json /out/smoke/profile-after.json 2>/dev/null
 cp /root/profile-smoke/calls.log /out/smoke/calls.log 2>/dev/null # diagnóstico (perfil de teste: contas e servidor de teste)
+cp /root/profile-smoke/chromium.log /out/smoke/chromium.log 2>/dev/null
+# O app caiu (128 + sinal): o fim do registro do Chromium diz onde
+if [ "$APP_EXIT" -gt 128 ]; then echo "=== o app caiu ==="; tail -15 /root/profile-smoke/chromium.log 2>/dev/null | cut -c1-300; fi
 kill $XV 2>/dev/null
 echo "=== seletor ==="; grep -E "seletor|picker" /root/smoke-out/app.log | head -20
 # App (1.7): memória, conta escondida de verdade e corretor — a lista do que é obrigatório vem do smoke.json

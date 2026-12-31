@@ -77,10 +77,12 @@ fi
 if [ "$SMOKE" = 1 ]; then
   rm -rf "$OUT" && mkdir -p "$OUT"
   echo "== smoke do e-mail (saída em ${OUT#"$ROOT"/}; log em app.log)"
+  # --disable-backgrounding-occluded-windows: a janela coberta por outro programa continua sendo desenhada (sem quadros as
+  # capturas e os cliques falham)
   (
     cd "$ROOT" && PALETTE_SMOKE="$OUT" PALETTE_USER_DATA="$OUT/profile" PALETTE_SMOKE_ONLY=mail \
       PALETTE_SMOKE_MAIL=127.0.0.1:1993:1143:1465:1587 PALETTE_MAIL_FAKE_SAFESTORAGE=1 PALETTE_STUCK_MS=45000 PALETTE_SCHEDULE_MIN_MS=10000 PALETTE_MAIL_BATCH_CHUNK=2 \
-      exec "$ELECTRON" .
+      exec "$ELECTRON" . --disable-backgrounding-occluded-windows
   ) > "$OUT/app.log" 2>&1 &
   APP=$!
   # vigia de 15 min (sai sozinho logo depois do app)

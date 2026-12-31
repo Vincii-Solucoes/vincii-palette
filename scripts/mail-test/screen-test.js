@@ -323,6 +323,17 @@
 //      repetido mostram a lista; estreitar, uma mensagem que não abre e alargar deixam o botão à vista.
 // 117. Lista de 220 a 300 px: cabeçalho (Entrada, Lixeira, busca) e chips inteiros e clicáveis; pastas em 160 com
 //      contadores grandes; gesto que não muda nada na tela não troca a guardada; recolher não faz a lista pular.
+// 1.9 (arrastar arquivos do computador; Input.dispatchDragEvent do CDP com arquivos de verdade):
+// 118. Editor aberto: a área em cima dele, soltar em qualquer lugar anexa (também minimizado, que volta, e num agendado
+//      aberto); enviando = não aceita e diz para esperar; com um diálogo = nada; fechada ou trocada durante a leitura = não
+//      anexa; mais de 50 = as que cabem e o aviso; o menu aberto fecha.
+// 119. Sem editor: a mensagem nova com os arquivos e o foco no Para; soltar em cima do texto do e-mail aberto; pasta, sem
+//      leitura e grande demais = aviso (sem abrir o editor se nada serve); sair ou desistir esconde a área; texto,
+//      mensagem da lista e imagem do próprio e-mail não contam; imagem do navegador (sem caminho) vai em bytes.
+// 120. O evento 'pointer' do main (as regras dele: pointer-test.js): com o ponteiro fora o corpo do e-mail não recebe o
+//      mouse, o primeiro sinal do mouse devolve, a rolagem ou um "voltou" no meio do arrasto não, e na tela de toque só
+//      vale com o Palette atrás.
+// 121. O que muda enquanto os arquivos são lidos: outra mensagem aberta, um diálogo, dois arrastos seguidos.
 // Imprime PASS/FAIL por conferência; código de saída ≠ 0 se alguma falhar. Leva cerca de 14 min.
 const fs = require('node:fs');
 const os = require('node:os');
@@ -481,6 +492,22 @@ ipcMain.handle('mail:call', async (_e, method, params) => {
   }
 });
 ipcMain.on('mail:remote-images', () => {});
+// Arquivos arrastados (1.9): como o main, mas com o caminho no lugar do token (o teste confere quem chegou)
+ipcMain.handle('mail:drop-files', async (_e, list, opts) => {
+  ipc.push({ channel: 'drop-files', value: { list: list.map((i) => (i.bytes ? { name: i.name, bytes: i.bytes.byteLength } : i)), opts } });
+  if (model.dropDelay) await sleep(model.dropDelay);
+  if (model.drop) return model.drop(list, opts);
+  const out = { files: [], folders: [], large: [], failed: [], extra: opts.extra || 0 };
+  for (const item of list) {
+    const name = item.path ? path.basename(item.path) : item.name;
+    if (item.large) out.large.push(name);
+    else if (item.bytes) out.files.push({ token: `b:${name}`, name, size: item.bytes.byteLength });
+    else if (!item.path || !fs.existsSync(item.path)) out.failed.push(name);
+    else if (fs.statSync(item.path).isDirectory()) out.folders.push(name);
+    else out.files.push({ token: `p:${item.path}`, name, size: fs.statSync(item.path).size });
+  }
+  return out;
+});
 
 const FOLDERS = [
   { path: 'INBOX', name: 'Entrada', special: 'inbox', level: 0, unseen: 0, total: 10, noselect: false },
@@ -9457,6 +9484,424 @@ async function scenario117() {
   }
 }
 
+// ---------- 118–120. (1.9) arrastar arquivos do computador para a tela ----------
+const DROP_DIR = path.join(PROFILE, 'arrastar');
+const dropFile = (name, bytes = 10) => {
+  fs.mkdirSync(DROP_DIR, { recursive: true });
+  const file = path.join(DROP_DIR, name);
+  if (!fs.existsSync(file)) fs.writeFileSync(file, Buffer.alloc(bytes, 1));
+  return file;
+};
+const dropFolder = (name) => {
+  const dir = path.join(DROP_DIR, name);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+};
+/** Um passo do arrasto do sistema (CDP). Sobre o iframe do corpo o comando fica sem resposta: não espera para sempre. */
+const drag = (type, x, y, { files = [], items = [], mask = 1 } = {}) =>
+  Promise.race([win.webContents.debugger.sendCommand('Input.dispatchDragEvent', { type, x, y, data: { items, files, dragOperationsMask: mask } }).catch((e) => String(e)), sleep(700)]);
+async function dragTo(x, y, data) {
+  await drag('dragEnter', x, y, data);
+  await drag('dragOver', x + 1, y + 1, data); // a área acabou de aparecer: este ainda é o "entrou" nela
+  await drag('dragOver', x + 2, y + 1, data);
+  await sleep(60);
+}
+/**
+ * O arrasto saiu da tela (ou a pessoa desistiu). O dragCancel do CDP só encerra o arrasto na origem; o sistema de
+ * verdade manda também o DragTargetDragLeave, que no Blink vira um dragleave sem relatedTarget no alvo atual (a saída de
+ * verdade é conferida no contêiner, com um arrasto do X11: dropLeave).
+ */
+async function dragOut(x, y, data) {
+  await drag('dragCancel', x, y, data);
+  await js(`(document.elementFromPoint(${x}, ${y}) || document.body).dispatchEvent(new DragEvent('dragleave', { bubbles: true, relatedTarget: null })); true`);
+  await sleep(60);
+}
+async function dropAt(x, y, data) {
+  await dragTo(x, y, data);
+  const before = await dropState();
+  await drag('drop', x + 1, y + 1, data);
+  await sleep(150);
+  return before;
+}
+/** O que a pessoa vê: a área de soltar (texto, modo, moldura), o editor e os anexos dele, os avisos e o foco. */
+const dropState = () => js(`(() => {
+  const z = document.getElementById('drop-zone');
+  const r = (n) => { const b = n.getBoundingClientRect(); return [Math.round(b.left), Math.round(b.top), Math.round(b.right), Math.round(b.bottom)]; };
+  const c = document.getElementById('compose');
+  const note = z.querySelector('.drop-note');
+  return {
+    zone: z.hidden ? null : { mode: z.dataset.mode, title: z.querySelector('b').textContent, note: note.hidden ? '' : note.textContent, frame: r(z.querySelector('.drop-frame')), full: r(z), hits: document.elementFromPoint(innerWidth / 2, innerHeight / 2) === z },
+    away: document.body.classList.contains('pointer-away'),
+    open: !c.hidden, min: c.classList.contains('min'), compose: r(c), mode: state.compose ? state.compose.mode || null : null,
+    files: state.compose ? state.compose.attachments.map((a) => a.name) : null,
+    chips: Array.from(document.querySelectorAll('#compose-files .file, #compose-files [data-token], #compose-files > *')).map((n) => n.textContent).join('|'),
+    toasts: Array.from(document.querySelectorAll('#toasts .toast:not(.leaving)')).map((n) => n.textContent),
+    menu: !!state.menu, modal: !!state.modal, active: (document.activeElement || {}).id || (document.activeElement || {}).name || 'body',
+  };
+})()`);
+const dropsOf = () => ipc.filter((x) => x.channel === 'drop-files').map((x) => x.value);
+const noToasts = () => js(`document.getElementById('toasts').replaceChildren(); true`);
+/** Mensagem com HTML aberta: o corpo num iframe, em outro processo. */
+async function withBody(m) {
+  m.handlers.open = (p) => ({ ok: true, value: { ...summary(p.uid), folder: 'INBOX', text: null, html: `<p>Texto do e-mail.</p>${'<p>Outra linha.</p>'.repeat(60)}`, attachments: [], messageId: `<m${p.uid}@exemplo.test>`, references: [], keywords: [] } });
+  await fresh(m);
+  win.webContents.debugger.attach('1.3'); // só com a página carregada: sem ela, os comandos ficam sem resposta
+  await realClick(10);
+  await settle(200);
+  await waitUntil(() => js(`!!document.getElementById('body-frame')`));
+  return js(`(() => { const r = document.getElementById('body-frame').getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + Math.min(r.height, 300) / 2) }; })()`);
+}
+const newDraft = async (subject = 'Rascunho') => {
+  await js(`openCompose({ mode: 'new' }).then(() => true)`);
+  await sleep(150);
+  await setValue('#c-subject', subject);
+};
+async function withDrag(fn) {
+  const [w0, h0] = win.getSize();
+  win.setContentSize(1200, 700);
+  try {
+    await fn();
+  } finally {
+    if (win.webContents.debugger.isAttached()) win.webContents.debugger.detach();
+    win.setSize(w0, h0);
+    await sleep(300);
+  }
+}
+
+async function scenario118() {
+  console.log('== 118. arrastar arquivos com o editor aberto: anexa onde quer que se solte; minimizado, enviando, com diálogo e agendado');
+  await withDrag(async () => {
+    const m = widthModel();
+    const body = await withBody(m);
+    const pdf = { files: [dropFile('relatório.pdf')] };
+    const three = { files: [dropFile('a.txt'), dropFile('b.txt'), dropFile('c.txt')] };
+    await newDraft();
+    // Em cima do editor
+    const over = await js(`(() => { const r = document.getElementById('compose').getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+    await dragTo(over.x, over.y, pdf);
+    const shown = await dropState();
+    check('118 a área aparece em cima do editor: "Solte para anexar"', !!shown.zone && shown.zone.mode === 'attach' && shown.zone.title === 'Solte para anexar' && shown.zone.note === '' && shown.zone.frame.join() === shown.compose.join() && shown.zone.full.join() === '0,0,1200,700' && shown.zone.hits, shown.zone);
+    await drag('drop', over.x, over.y, pdf);
+    await waitUntil(async () => (await dropState()).files.length === 1);
+    let s = await dropState();
+    check('118 soltar: o anexo entra, a área some, o rascunho fica', s.files.join() === 'relatório.pdf' && /relatório\.pdf/.test(s.chips) && !s.zone && s.open && (await js(`document.querySelector('#c-subject').value`)) === 'Rascunho' && s.toasts.length === 0, s);
+    const first = dropsOf()[0];
+    check('118 o main recebe o caminho e não precisa trazer a janela (o editor já estava aberto)', first.list.length === 1 && first.list[0].path === pdf.files[0] && first.opts.focus === false && first.opts.extra === 0, first);
+    // Em cima da lista e do texto do e-mail: também anexa
+    const onList = await dropAt(400, 300, three);
+    await waitUntil(async () => (await dropState()).files.length === 4);
+    const onBody = await dropAt(body.x, body.y, { files: [dropFile('foto.png')] });
+    await waitUntil(async () => (await dropState()).files.length === 5);
+    s = await dropState();
+    check('118 soltar em cima da lista ou do texto do e-mail aberto também anexa', s.files.join() === 'relatório.pdf,a.txt,b.txt,c.txt,foto.png' && onList.zone.note === '3 arquivos nesta mensagem' && !!onBody.zone, { files: s.files, note: onList.zone && onList.zone.note });
+    await dropAt(400, 300, pdf);
+    await sleep(200);
+    s = await dropState();
+    check('118 o mesmo arquivo de novo (mesmo token) não repete', s.files.length === 5, s.files);
+    // Minimizado: volta com o anexo; a moldura ocupa a tela toda
+    await click('#compose-min');
+    await sleep(150);
+    const min = await dropAt(400, 300, { files: [dropFile('d.txt')] });
+    await waitUntil(async () => (await dropState()).files.length === 6);
+    s = await dropState();
+    check('118 minimizado: diz que vai na mensagem que você está escrevendo e o editor volta com o anexo', min.min && min.zone.note === 'Vai na mensagem que você está escrevendo.' && min.zone.frame.join() === '10,10,1190,690' && !s.min && s.files.length === 6, { zone: min.zone, min: s.min });
+    // Menu aberto: fecha ao arrastar
+    await click('#compose-templates');
+    await waitUntil(async () => (await dropState()).menu, 3000);
+    const menuBefore = (await dropState()).menu;
+    await dragTo(400, 300, pdf);
+    const menuAfter = await dropState();
+    await dragOut(400, 300, pdf);
+    check('118 menu aberto fecha quando o arrasto chega', menuBefore && !menuAfter.menu && !!menuAfter.zone, { menuBefore, after: menuAfter.menu });
+    // Com um diálogo: nada
+    await js(`confirmModal({ title: 'Teste', text: 'x', okLabel: 'Ok' }); true`);
+    await sleep(150);
+    const calls0 = dropsOf().length;
+    const modal = await dropAt(400, 300, pdf);
+    s = await dropState();
+    check('118 com um diálogo aberto não aceita (nem área, nem anexo)', modal.modal && !modal.zone && dropsOf().length === calls0 && s.files.length === 6, { modal: modal.modal, zone: modal.zone });
+    await key('Escape');
+    await sleep(150);
+    // Muitos: só até 50, com aviso
+    await noToasts();
+    const many = { files: range(1, 46).map((n) => dropFile(`m${n}.txt`)) };
+    await dropAt(400, 300, many);
+    await waitUntil(async () => (await dropState()).files.length >= 50);
+    s = await dropState();
+    const end = await js(`(() => { const b = document.getElementById('compose-files'); return { bottom: b.scrollHeight - b.scrollTop - b.clientHeight <= 1, scrolls: b.scrollHeight > b.clientHeight }; })()`);
+    check('118 mais de 50: entram os que cabem, com o aviso, e a lista mostra os últimos', s.files.length === 50 && s.toasts.join() === 'No máximo 50 anexos por mensagem: 2 ficaram de fora.' && end.bottom && end.scrolls, { n: s.files.length, toasts: s.toasts, end });
+    // Fechada (ou trocada) enquanto o arquivo é lido: não entra em lugar nenhum
+    await js(`(() => { state.compose = null; document.getElementById('compose').hidden = true; return true; })()`);
+    await newDraft('Primeira');
+    await noToasts();
+    m.dropDelay = 600;
+    await dragTo(400, 300, pdf);
+    await drag('drop', 400, 300, pdf);
+    await js(`(() => { state.compose = null; document.getElementById('compose').hidden = true; return true; })()`);
+    await newDraft('Segunda');
+    await sleep(900);
+    m.dropDelay = 0;
+    s = await dropState();
+    check('118 mensagem trocada durante a leitura: o arquivo não entra na outra e há aviso', s.files.length === 0 && s.toasts.join() === 'O arquivo não foi anexado: a mensagem foi enviada ou fechada antes.', { files: s.files, toasts: s.toasts });
+    // Fechada sem abrir outra: idem, e o editor não reabre sozinho
+    await noToasts();
+    m.dropDelay = 600;
+    await dragTo(400, 300, pdf);
+    await drag('drop', 400, 300, pdf);
+    await js(`(() => { state.compose = null; document.getElementById('compose').hidden = true; return true; })()`);
+    await sleep(900);
+    s = await dropState();
+    check('118 mensagem fechada durante a leitura: nada abre, e há aviso', !s.open && s.toasts.join() === 'O arquivo não foi anexado: a mensagem foi enviada ou fechada antes.', { open: s.open, toasts: s.toasts });
+    // Enviar durante a leitura: o arquivo não entra na que já está saindo
+    let release = null;
+    m.handlers.send = () => new Promise((resolve) => { release = () => resolve({ ok: true, value: { messageId: '<x@exemplo.test>', savedToSent: null, sentSaved: false, signature: 'none' } }); });
+    await newDraft('Terceira');
+    await noToasts();
+    await setValue('#c-to', 'ana@exemplo.test');
+    await setValue('#c-body', 'Olá');
+    await dragTo(400, 300, pdf);
+    await drag('drop', 400, 300, pdf);
+    await click('#compose-send');
+    await waitUntil(() => js('!!(state.compose && state.compose.sending)'), 3000);
+    await sleep(900);
+    m.dropDelay = 0;
+    s = await dropState();
+    check('118 enviada durante a leitura: o arquivo não entra na que já está saindo, e há aviso', s.open && s.files.length === 0 && s.toasts.join() === 'O arquivo não foi anexado: a mensagem foi enviada ou fechada antes.', { open: s.open, files: s.files, toasts: s.toasts });
+    if (release) release();
+    await waitUntil(async () => !(await dropState()).open, 4000);
+    // Enviando: não aceita
+    await newDraft('Quarta');
+    await noToasts();
+    release = null;
+    await setValue('#c-to', 'ana@exemplo.test');
+    await setValue('#c-body', 'Olá');
+    await click('#compose-send');
+    await waitUntil(() => js('!!(state.compose && state.compose.sending)'), 3000);
+    await js(`window.__fx118 = null; window.addEventListener('dragover', (e) => { window.__fx118 = e.dataTransfer.dropEffect; }); true`);
+    const n0 = dropsOf().length;
+    const sending = await dropAt(400, 300, pdf);
+    s = await dropState();
+    check('118 enviando: a área diz para esperar e nada é anexado', !!sending.zone && sending.zone.mode === 'sending' && sending.zone.title === 'Aguarde o envio terminar' && dropsOf().length === n0 && s.files.length === 0 && !s.zone, sending.zone);
+    const fxSending = await js('window.__fx118');
+    if (release) release();
+    await waitUntil(async () => !(await dropState()).open, 4000);
+    await js(`window.__fx118 = null; confirmModal({ title: 'Pergunta', text: 'x', okLabel: 'Sim' }); true`);
+    await dropAt(400, 300, pdf);
+    const fxModal = await js('window.__fx118');
+    await js('closeModal(false); window.__fx118 = null; true');
+    await dropAt(400, 300, pdf);
+    const fxFree = await js('window.__fx118');
+    await waitUntil(async () => (await dropState()).open, 3000);
+    await js(`(() => { state.compose = null; document.getElementById('compose').hidden = true; return true; })()`);
+    check('118 o sistema recebe "não aceita" enviando ou com um diálogo aberto, e "copiar" sem eles', fxSending === 'none' && fxModal === 'none' && fxFree === 'copy', { fxSending, fxModal, fxFree });
+  });
+}
+
+async function scenario119() {
+  console.log('== 119. arrastar arquivos sem editor: abre a mensagem nova com eles; pastas, sem leitura, grandes, desistir e o que não conta');
+  await withDrag(async () => {
+    const m = widthModel();
+    const body = await withBody(m);
+    const pdf = { files: [dropFile('relatório.pdf', 2048)] };
+    const reset = async () => {
+      await js(`(() => { state.compose = null; document.getElementById('compose').hidden = true; document.getElementById('compose').classList.remove('min'); document.activeElement && document.activeElement.blur(); return true; })()`);
+      await noToasts();
+      ipc.length = 0;
+    };
+    // Direto no texto do e-mail (o ponteiro ainda não esteve na tela depois da carga)
+    await js(`setPointerAway(true); true`);
+    const before = await dropAt(body.x, body.y, pdf);
+    await waitUntil(async () => (await dropState()).open);
+    await sleep(150);
+    let s = await dropState();
+    check('119 em cima do texto do e-mail aberto: a área ocupa a tela', !!before.zone && before.zone.mode === 'new' && before.zone.title === 'Solte para escrever um e-mail' && before.zone.note === 'Com este arquivo anexado' && before.zone.frame.join() === '10,10,1190,690', before.zone);
+    check('119 soltar abre a mensagem nova com o arquivo e o foco no Para; a janela é chamada para a frente', s.open && s.files.join() === 'relatório.pdf' && /relatório\.pdf/.test(s.chips) && s.active === 'c-to' && !s.zone && s.toasts.length === 0 && dropsOf().length === 1 && dropsOf()[0].opts.focus === true, { files: s.files, active: s.active, drops: dropsOf().length });
+    check('119 a mensagem aberta continua a mesma', (await js('window.__mailSmoke.state().openUid')) === 10);
+    await reset();
+    // Vários, com uma pasta no meio: os arquivos entram e a pasta tem aviso
+    const mix = await dropAt(400, 300, { files: [dropFile('a.txt'), dropFolder('Fotos'), dropFile('b.txt')] });
+    await waitUntil(async () => (await dropState()).open);
+    s = await dropState();
+    check('119 arquivos e uma pasta: entram os arquivos, a pasta tem aviso com o nome', mix.zone.note === 'Com os 3 arquivos anexados' && s.files.join() === 'a.txt,b.txt' && s.toasts.join() === '“Fotos” é uma pasta: compacte em .zip para anexar.', { note: mix.zone.note, files: s.files, toasts: s.toasts });
+    await reset();
+    // Só o que não serve: o editor não abre
+    await dropAt(400, 300, { files: [dropFolder('Fotos'), dropFolder('Outra')] });
+    await waitUntil(async () => (await dropState()).toasts.length > 0);
+    const onlyFolders = await dropState();
+    await reset();
+    m.drop = () => ({ files: [], folders: [], large: ['video.mp4'], failed: ['x.pdf'], extra: 0 });
+    await dropAt(400, 300, pdf);
+    await waitUntil(async () => (await dropState()).toasts.length > 0);
+    const refused = await dropState();
+    m.drop = () => null;
+    await reset();
+    await dropAt(400, 300, pdf);
+    await waitUntil(async () => (await dropState()).toasts.length > 0);
+    const broken = await dropState();
+    m.drop = null;
+    check('119 só pastas, grande demais ou sem leitura: um aviso e o editor não abre', !onlyFolders.open && onlyFolders.toasts.join() === '2 pastas ficaram de fora: compacte em .zip para anexar.' && !refused.open && refused.toasts.join() === '“video.mp4” passa do limite de 25 MB. “x.pdf” não pôde ser lido.' && !broken.open && broken.toasts.join() === 'Não foi possível anexar o que você arrastou.', { a: onlyFolders.toasts, b: refused.toasts, c: broken.toasts });
+    await reset();
+    // Sair da tela ou desistir (Esc no arrasto): a área some e nada acontece
+    await dragTo(400, 300, pdf);
+    const inside = (await dropState()).zone;
+    await dragOut(400, 300, pdf);
+    await sleep(80);
+    s = await dropState();
+    check('119 sair ou desistir: a área some, nada é anexado, a tela segue como estava', !!inside && !s.zone && !s.open && dropsOf().length === 0, { inside: !!inside, zone: s.zone });
+    // Se o aviso de saída não chega, o mouse de volta esconde
+    await dragTo(400, 300, pdf);
+    win.webContents.sendInputEvent({ type: 'mouseMove', x: 500, y: 300 });
+    await sleep(100);
+    check('119 mouse normal com a área na tela (o aviso de saída não veio): some', !(await dropState()).zone);
+    // O que não conta: texto, link e uma mensagem da lista
+    await js(`setPointerAway(true); true`);
+    const textDrag = await dropAt(400, 300, { items: [{ mimeType: 'text/plain', data: 'olá' }] });
+    const mailDrag = await dropAt(400, 300, { items: [{ mimeType: 'application/x-palette-mail', data: '{}' }] });
+    s = await dropState();
+    check('119 texto ou mensagem da lista: nem área nem editor', !textDrag.zone && !mailDrag.zone && !s.open && dropsOf().length === 0, { text: textDrag.zone, mail: mailDrag.zone });
+    // Imagem do próprio e-mail (Files + text/html, com o ponteiro aqui dentro): não conta; de outra janela: conta
+    const image = { files: [dropFile('image.png')], items: [{ mimeType: 'text/html', data: '<img src="x">' }] };
+    await js(`setPointerAway(false); true`);
+    const own = await dropAt(400, 300, image);
+    const ownDrops = dropsOf().length;
+    await js(`setPointerAway(true); true`);
+    const foreign = await dropAt(400, 300, image);
+    await waitUntil(async () => (await dropState()).open);
+    s = await dropState();
+    check('119 imagem arrastada do próprio e-mail não conta; a de outra janela conta', !own.zone && ownDrops === 0 && !!foreign.zone && s.files.join() === 'image.png', { own: own.zone, foreign: !!foreign.zone, files: s.files });
+    await reset();
+    // Sem arquivo por trás (imagem do navegador): vão os bytes, e a página não inventa caminho
+    const mem = await js(`(async () => {
+      await dropFiles([new File([new Uint8Array(300)], 'colada.png', { type: 'image/png' }), new File([new Uint8Array(26 * 1024 * 1024)], 'enorme.bin')]);
+      const forged = await api.dropFiles([{ path: '/etc/hosts', name: 'hosts' }, '/etc/hosts'], { focus: false });
+      return { forged };
+    })()`);
+    await sleep(200);
+    s = await dropState();
+    const lists = dropsOf().map((d) => d.list);
+    check('119 arquivo sem caminho vai em bytes, o de mais de 25 MB não vai; o que não é arquivo do sistema nunca vira caminho', lists[0].length === 2 && lists[0][0].name === 'colada.png' && lists[0][0].bytes === 300 && lists[0][1].large === true && !('bytes' in lists[0][1]) && lists[1].length === 0 && mem.forged.files.length === 0 && s.files.join() === 'colada.png' && s.toasts.join() === '“enorme.bin” passa do limite de 25 MB.', { lists, toasts: s.toasts });
+    await reset();
+    // Programa que só oferece mover ou atalho: nunca "mover" (o arquivo sairia de lá)
+    const effects = {};
+    await js(`window.__fx = []; document.addEventListener('dragover', (e) => window.__fx.push(e.dataTransfer.dropEffect)); true`);
+    for (const [k, mask] of [['copiar', 1], ['atalho', 2], ['mover', 16], ['todos', 19]]) {
+      await dragTo(400, 300, { ...pdf, mask });
+      effects[k] = await js('window.__fx.pop()');
+      await dragOut(400, 300, { ...pdf, mask });
+    }
+    check('119 o sistema recebe "copiar" (ou atalho), nunca "mover"', effects.copiar === 'copy' && effects.todos === 'copy' && effects.atalho === 'link' && effects.mover === 'none', effects);
+    // Na busca, nos Agendados… também abre
+    await click('#compose-btn');
+    await sleep(150);
+    s = await dropState();
+    check('119 depois disso o Escrever comum abre vazio', s.open && s.files.length === 0);
+  });
+}
+
+async function scenario120() {
+  console.log('== 120. o evento pointer do main: com o ponteiro fora o corpo do e-mail não recebe o mouse; o mouse de volta devolve; no meio de um arrasto, não');
+  await withDrag(async () => {
+    const m = widthModel();
+    const body = await withBody(m);
+    const away = () => js(`({ away: document.body.classList.contains('pointer-away'), pe: getComputedStyle(document.getElementById('body-frame')).pointerEvents })`);
+    const tell = async (d) => {
+      send('pointer', d);
+      await sleep(60);
+      return away();
+    };
+    const pdf = { files: [dropFile('relatório.pdf')] };
+    const start = await away();
+    const out = await tell({ away: true, focused: false });
+    const back = await tell({ away: false, focused: true });
+    const odd = [];
+    for (const d of [null, {}, { away: 'sim' }, { away: 1 }]) odd.push((await tell(d)).away);
+    check('120 sem aviso o corpo recebe o mouse; away tira, o contrário devolve; aviso torto não muda nada', !start.away && start.pe !== 'none' && out.away && out.pe === 'none' && !back.away && back.pe !== 'none' && odd.every((x) => x === false), { start, out, back, odd });
+    const signs = {};
+    for (const type of ['mousemove', 'mousedown', 'wheel', 'touchstart']) {
+      await tell({ away: true, focused: false });
+      await js(`document.getElementById('list').dispatchEvent(new Event('${type}', { bubbles: true })); true`);
+      signs[type] = !(await away()).away;
+    }
+    check('120 movimento, clique, rolagem ou toque aqui dentro devolve na hora', Object.values(signs).every(Boolean), signs);
+    // Rolagem no meio do arrasto: a área fica, e soltar em cima do texto funciona
+    await tell({ away: true, focused: false });
+    await dragTo(body.x, body.y, pdf);
+    await js(`document.getElementById('drop-zone').dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 20 })); true`);
+    const wheel = (await dropState()).zone;
+    const insideMid = await tell({ away: false, focused: true }); // a janela veio para a frente no meio (arrastou até o Dock)
+    await drag('dragOver', body.x + 5, body.y, pdf);
+    await drag('drop', body.x + 5, body.y, pdf);
+    await waitUntil(async () => (await dropState()).open);
+    const s = await dropState();
+    check('120 rolagem ou "voltou" no meio do arrasto: a área fica e o arquivo entra', !!wheel && insideMid.away && s.open && s.files.join() === 'relatório.pdf', { wheel: !!wheel, insideMid, files: s.files });
+    // Arrastando da lista para cima do texto, sem o aviso do main: a área continua
+    await js(`(() => { state.compose = null; document.getElementById('compose').hidden = true; lastFileDrag = -Infinity; return true; })()`);
+    await tell({ away: false, focused: true });
+    await dragTo(400, 300, pdf);
+    await drag('dragOver', body.x, body.y, pdf);
+    await sleep(80);
+    const over = await dropState();
+    await dragOut(body.x, body.y, pdf);
+    check('120 arrastando da lista para cima do texto: a área continua', over.away && !!over.zone && over.zone.mode === 'new', { zone: over.zone });
+    // Tela de toque: com o Palette na frente o texto continua recebendo o toque
+    await win.webContents.debugger.sendCommand('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    await js(`setPointerAway(false); lastFileDrag = -Infinity; true`);
+    const touch = { points: await js('navigator.maxTouchPoints'), front: (await tell({ away: true, focused: true })).away, behind: (await tell({ away: true, focused: false })).away, kept: (await tell({ away: true, focused: true })).away };
+    await js(`document.getElementById('list').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch' })); true`);
+    await tell({ away: true, focused: false });
+    touch.finger = (await tell({ away: true, focused: true })).away; // voltou ao Palette tocando na barra do sistema
+    await js(`document.getElementById('list').dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse' })); true`);
+    await win.webContents.debugger.sendCommand('Emulation.setTouchEmulationEnabled', { enabled: false });
+    check('120 tela de toque: com o Palette na frente o primeiro toque no texto não se perde; atrás, vale (e continua valendo quando ele vem para a frente no meio de um arrasto)', touch.points === 5 && !touch.front && touch.behind && touch.kept && !touch.finger, touch);
+  });
+}
+
+async function scenario121() {
+  console.log('== 121. arrastar × o que muda enquanto os arquivos são lidos: outra mensagem, um diálogo, dois arrastos seguidos, avisos juntos');
+  await withDrag(async () => {
+    const m = widthModel();
+    await withBody(m);
+    const pdf = { files: [dropFile('relatório.pdf')] };
+    const two = { files: [dropFile('a.txt'), dropFile('b.txt'), dropFolder('Fotos')] };
+    const reset = async () => {
+      await js(`(() => { closeModal(false); state.compose = null; document.getElementById('compose').hidden = true; return true; })()`);
+      await clearToasts();
+    };
+    const slowDrop = async (data, during) => {
+      m.dropDelay = 700;
+      await dragTo(400, 300, data);
+      await drag('drop', 401, 301, data);
+      await sleep(100);
+      await during();
+      await sleep(1000);
+      m.dropDelay = 0;
+      return dropState();
+    };
+    // Sem editor ao soltar; no meio, a pessoa responde alguém: o arquivo não entra na resposta
+    let s = await slowDrop(two, () => key('r', {}, 'body'));
+    check('121 abriu uma resposta enquanto lia: nada entra nela; um aviso só, no plural, com o da pasta', s.open && s.mode === 'reply' && s.files.length === 0 && s.toasts.join('|') === 'Os 2 arquivos não foram anexados: você abriu outra mensagem antes. Arraste de novo para anexar nela. “Fotos” é uma pasta: compacte em .zip para anexar.', { mode: s.mode, files: s.files, toasts: s.toasts });
+    await reset();
+    // Dois arrastos seguidos: os dois na mesma mensagem
+    s = await slowDrop(pdf, async () => {
+      await dragTo(400, 300, { files: [dropFile('c.txt')] });
+      await drag('drop', 401, 301, { files: [dropFile('c.txt')] });
+    });
+    await waitUntil(async () => ((await dropState()).files || []).length === 2, 3000);
+    s = await dropState();
+    check('121 dois arrastos seguidos: os dois entram na mesma mensagem nova', s.open && s.files.slice().sort().join() === 'c.txt,relatório.pdf' && s.toasts.length === 0, { files: s.files, toasts: s.toasts });
+    await reset();
+    // Uma pergunta aberta no meio: fecha (sem responder que sim) e o editor vem para a frente
+    s = await slowDrop(pdf, () => js(`(() => { window.__answer = null; confirmModal({ title: 'Apagar de vez?', text: 'x', okLabel: 'Apagar', danger: true }).then((v) => (window.__answer = v)); return true; })()`));
+    const answer = await js('window.__answer');
+    check('121 pergunta aberta enquanto lia: fecha como Cancelar e o editor abre com o foco nele', !s.modal && answer === false && s.open && s.files.join() === 'relatório.pdf' && s.active === 'c-to', { modal: s.modal, answer, files: s.files, active: s.active });
+    await reset();
+    // Um diálogo com algo escrito fica
+    s = await slowDrop(pdf, () => js(`(() => { identityModal(); return true; })()`).then(() => sleep(150)).then(() => js(`(() => { const i = document.querySelector('#modal-root input'); i.value = 'Outro nome'; i.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`)));
+    check('121 diálogo com mudanças enquanto lia: fica aberto, e o aviso diz para arrastar de novo', s.modal && !s.open && s.toasts.join() === 'O arquivo não foi anexado: feche esta janela e arraste de novo.', { modal: s.modal, open: s.open, toasts: s.toasts });
+    await reset();
+  });
+}
+
 async function main() {
   win = new BrowserWindow({ show: false, width: 1100, height: 700, webPreferences: { preload: path.join(ROOT, 'src/preload/mail.js'), contextIsolation: true, sandbox: true } });
   // As teclas do corpo do e-mail (1.8) vêm do main: o mesmo módulo que o accounts.js liga na view da conta
@@ -9468,7 +9913,7 @@ async function main() {
   console.log(`== tela de: ${ROOT}`);
   // MAIL_SCREEN_ONLY=22,24 roda só esses cenários (depuração)
   const only = (process.env.MAIL_SCREEN_ONLY || '').split(',').filter(Boolean);
-  for (const scenario of [scenario1, scenario2, scenario3, scenario4, scenario5, scenario6, scenario7, scenario8, scenario9, scenario10, scenario11, scenario12, scenario13, scenario14, scenario15, scenario16, scenario17, scenario18, scenario19, scenario20, scenario21, scenario22, scenario23, scenario24, scenario25, scenario26, scenario27, scenario28, scenario29, scenario30, scenario31, scenario32, scenario33, scenario34, scenario35, scenario36, scenario37, scenario38, scenario39, scenario40, scenario41, scenario42, scenario43, scenario44, scenario45, scenario46, scenario47, scenario48, scenario49, scenario50, scenario51, scenario52, scenario53, scenario54, scenario55, scenario56, scenario57, scenario58, scenario59, scenario60, scenario61, scenario62, scenario63, scenario64, scenario65, scenario66, scenario67, scenario68, scenario69, scenario70, scenario71, scenario72, scenario72rest, scenario73, scenario74, scenario75, scenario76, scenario77, scenario78, scenario79, scenario80, scenario81, scenario82, scenario83, scenario90, scenario91, scenario92, scenario93, scenario94, scenario95, scenario96, scenario97, scenario98, scenario99, scenario100, scenario101, scenario102, scenario103, scenario104, scenario105, scenario106, scenario107, scenario108, scenario109, scenario110, scenario111, scenario112, scenario113, scenario114, scenario115, scenario116, scenario117]) {
+  for (const scenario of [scenario1, scenario2, scenario3, scenario4, scenario5, scenario6, scenario7, scenario8, scenario9, scenario10, scenario11, scenario12, scenario13, scenario14, scenario15, scenario16, scenario17, scenario18, scenario19, scenario20, scenario21, scenario22, scenario23, scenario24, scenario25, scenario26, scenario27, scenario28, scenario29, scenario30, scenario31, scenario32, scenario33, scenario34, scenario35, scenario36, scenario37, scenario38, scenario39, scenario40, scenario41, scenario42, scenario43, scenario44, scenario45, scenario46, scenario47, scenario48, scenario49, scenario50, scenario51, scenario52, scenario53, scenario54, scenario55, scenario56, scenario57, scenario58, scenario59, scenario60, scenario61, scenario62, scenario63, scenario64, scenario65, scenario66, scenario67, scenario68, scenario69, scenario70, scenario71, scenario72, scenario72rest, scenario73, scenario74, scenario75, scenario76, scenario77, scenario78, scenario79, scenario80, scenario81, scenario82, scenario83, scenario90, scenario91, scenario92, scenario93, scenario94, scenario95, scenario96, scenario97, scenario98, scenario99, scenario100, scenario101, scenario102, scenario103, scenario104, scenario105, scenario106, scenario107, scenario108, scenario109, scenario110, scenario111, scenario112, scenario113, scenario114, scenario115, scenario116, scenario117, scenario118, scenario119, scenario120, scenario121]) {
     // o 72 tem duas partes (scenario72 e scenario72rest): MAIL_SCREEN_ONLY=72 roda as duas
     if (only.length && !only.includes(scenario.name.replace('scenario', '').replace(/rest$/, ''))) continue;
     // Uma conferência que quebra (botão que não existe numa versão antiga…) não impede as outras

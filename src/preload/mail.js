@@ -4,7 +4,7 @@
 // Eventos do main ('state', 'open' de uma notificação…) podem chegar antes de a tela assinar: ficam guardados e são
 // entregues na ordem ao primeiro onEvent. Os avisos wa:* que o main manda a todas as views são ignorados (não há
 // ouvinte para eles aqui), menos o wa:mem da linha "memória" do calls.log (1.7), que só leva números deste processo.
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 const MAX_QUEUED = 200;
 const queued = [];
@@ -52,10 +52,48 @@ const sigSpec = (s) => {
   return out;
 };
 
+/**
+ * Arquivos soltos na tela (1.9). O caminho sai daqui direto para o main, nunca para a página: só um File que veio do
+ * disco tem caminho (um montado pela página dá '' e o que não é File lança). Sem caminho (imagem arrastada do navegador),
+ * vão os bytes, até 25 MB somados, e o main os guarda num arquivo temporário.
+ */
+const MAX_DROP_FILES = 200;
+const MAX_DROP_BYTES = 25 * 1024 * 1024;
+async function dropFiles(files, opts) {
+  const list = [];
+  let bytes = 0;
+  const all = Array.isArray(files) ? files : [];
+  for (const file of all.slice(0, MAX_DROP_FILES)) {
+    let path = '';
+    try {
+      path = webUtils.getPathForFile(file);
+    } catch {
+      continue;
+    }
+    // O nome vem do File: um anexo arrastado do Outlook (Windows) passa por um temporário que pode ter outro nome
+    const name = text(file.name).slice(0, 500);
+    if (path) {
+      list.push({ path, name });
+      continue;
+    }
+    if (bytes + file.size > MAX_DROP_BYTES) list.push({ name, large: true });
+    else {
+      bytes += file.size;
+      try {
+        list.push({ name, bytes: new Uint8Array(await file.arrayBuffer()) });
+      } catch {
+        list.push({ name });
+      }
+    }
+  }
+  return ipcRenderer.invoke('mail:drop-files', list, { focus: !!(opts && opts.focus === true), extra: Math.max(0, all.length - MAX_DROP_FILES) });
+}
+
 contextBridge.exposeInMainWorld('mail', {
   info: () => ipcRenderer.invoke('mail:info'),
   call: (method, params) => ipcRenderer.invoke('mail:call', text(method), params && typeof params === 'object' ? params : {}),
   pickFiles: () => ipcRenderer.invoke('mail:pick-files'),
+  dropFiles,
   saveAttachment: (p) => ipcRenderer.invoke('mail:save-attachment', attachment(p)),
   openAttachment: (p) => ipcRenderer.invoke('mail:open-attachment', attachment(p)),
   openLink: (url) => ipcRenderer.send('mail:open-link', text(url)),

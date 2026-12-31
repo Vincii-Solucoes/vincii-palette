@@ -8730,12 +8730,192 @@ async function attachFiles() {
     files = [];
   }
   if (state.compose !== c || !Array.isArray(files)) return;
+  const extra = addAttachments(c, files);
+  if (extra) toast(extraFilesText(extra), { error: true });
+}
+
+const MAX_FILES = 50; // o mesmo limite do main (service.js, MAX_ATTACHMENTS)
+const extraFilesText = (n) => `No máximo ${MAX_FILES} anexos por mensagem: ${n === 1 ? '1 ficou' : `${n.toLocaleString('pt-BR')} ficaram`} de fora.`;
+/** Põe os arquivos ({ token, name, size } do main) no editor, os últimos à vista. → quantos não couberam no limite. */
+function addAttachments(c, files) {
   const have = new Set(c.attachments.map((f) => f.token));
-  for (const file of files) {
-    if (file && typeof file.token === 'string' && !have.has(file.token)) c.attachments.push({ token: file.token, name: String(file.name || 'arquivo'), size: Number(file.size) || 0 });
-  }
+  const fresh = files.filter((f) => f && typeof f.token === 'string' && !have.has(f.token));
+  const room = Math.max(0, MAX_FILES - c.attachments.length);
+  for (const file of fresh.slice(0, room)) c.attachments.push({ token: file.token, name: String(file.name || 'arquivo'), size: Number(file.size) || 0 });
   renderComposeFiles();
   setComposeError('');
+  const box = $('#compose-files');
+  box.scrollTop = box.scrollHeight;
+  return Math.max(0, fresh.length - room);
+}
+
+// ---------- arquivos arrastados do computador (1.9) ----------
+// Arrastar um arquivo do Finder, do Explorer… para a tela de e-mail: com o editor aberto (também minimizado) ele entra
+// como anexo, solto em qualquer lugar; sem editor, abre uma mensagem nova já com ele. A tela não vê caminho nenhum: o
+// preload acha o do arquivo solto (webUtils) e o main devolve o token, como no clipe.
+
+// Com o ponteiro fora da tela os iframes não recebem o mouse (body.pointer-away): o arrasto que entrasse direto no corpo
+// do e-mail (outro processo, sem scripts) nunca chegaria aqui. Quem sabe da saída é o main (pointer-watch.js, evento
+// 'pointer'); o primeiro sinal do mouse aqui dentro devolve.
+let pointerAway = false;
+let lastFileDrag = -Infinity;
+let touchLast = false; // a última entrada vista aqui foi o dedo
+function setPointerAway(on) {
+  if (pointerAway === on) return;
+  pointerAway = on;
+  document.body.classList.toggle('pointer-away', on);
+}
+function onPointerInside(event) {
+  // Durante um arrasto de arquivo a página não recebe movimento nem clique: um deles diz que o arrasto acabou, mesmo sem
+  // o aviso. A rolagem pode vir no meio
+  if (dropZone && (event.type === 'wheel' || event.type === 'touchstart')) return;
+  hideDropZone();
+  setPointerAway(false);
+}
+function onPointerEvent(d) {
+  if (!d || typeof d.away !== 'boolean') return;
+  if (!d.away && (dropZone || performance.now() - lastFileDrag < 1000)) return; // um arrasto está passando agora
+  // Tela de toque com o Palette na frente: o dedo chega sem aviso, e o primeiro toque no texto não pode se perder. Para
+  // quem está com o mouse fica como estava (a janela pode ter vindo para a frente no meio de um arrasto)
+  if (d.away && d.focused === true && navigator.maxTouchPoints > 0) {
+    if (touchLast) setPointerAway(false);
+    return;
+  }
+  setPointerAway(d.away);
+}
+
+/** O arrasto traz arquivos de fora? Uma imagem arrastada do próprio e-mail também diz "Files", mas leva o HTML junto e o ponteiro nunca saiu daqui. */
+function isFileDrag(event) {
+  const types = event.dataTransfer ? Array.from(event.dataTransfer.types || []) : [];
+  if (!types.includes('Files') || types.includes(DRAG_TYPE)) return false;
+  return !types.includes('text/html') || pointerAway;
+}
+/** O que soltar aqui faz agora: new (abre o editor), attach (anexa no que está aberto), sending ou blocked (não aceita). */
+function dropMode() {
+  if (state.modal) return 'blocked';
+  if (!state.compose) return 'new';
+  return state.compose.sending ? 'sending' : 'attach';
+}
+
+let dropZone = null; // o que a área mostra agora (modo e quantos arquivos), ou null
+function hideDropZone() {
+  if (!dropZone) return;
+  dropZone = null;
+  $('#drop-zone').hidden = true;
+}
+function showDropZone(mode, count) {
+  if (mode === 'blocked') {
+    hideDropZone();
+    return;
+  }
+  const key = `${mode}:${count}`;
+  if (dropZone === key) return;
+  closeMenu({ restore: false });
+  dropZone = key;
+  const zone = $('#drop-zone');
+  const minimized = composeEl().classList.contains('min');
+  const [title, note] =
+    mode === 'sending'
+      ? ['Aguarde o envio terminar', 'Depois, arraste de novo.']
+      : mode === 'attach'
+        ? ['Solte para anexar', minimized ? 'Vai na mensagem que você está escrevendo.' : count > 1 ? `${count.toLocaleString('pt-BR')} arquivos nesta mensagem` : '']
+        : ['Solte para escrever um e-mail', count > 1 ? `Com os ${count.toLocaleString('pt-BR')} arquivos anexados` : 'Com este arquivo anexado'];
+  zone.dataset.mode = mode;
+  setIcon($('.ico-slot', zone), mode === 'sending' ? 'clock' : 'clip');
+  $('b', zone).textContent = title;
+  $('.drop-note', zone).textContent = note;
+  $('.drop-note', zone).hidden = !note;
+  // Com o editor à vista a moldura fica em cima dele; senão, na tela toda. Soltar vale em qualquer lugar
+  const frame = $('.drop-frame', zone);
+  const over = mode !== 'new' && !minimized ? composeEl().getBoundingClientRect() : null;
+  frame.style.inset = over ? `${over.top}px ${window.innerWidth - over.right}px ${window.innerHeight - over.bottom}px ${over.left}px` : '';
+  zone.hidden = false;
+}
+
+/** dragenter e dragover com arquivos: mostra a área e diz ao sistema se pode soltar. → false: não é um arrasto de arquivos. */
+function onFileDrag(event) {
+  if (!isFileDrag(event)) return false;
+  event.preventDefault();
+  lastFileDrag = performance.now();
+  setPointerAway(true); // até o arrasto acabar, o corpo do e-mail não fica com ele
+  const mode = dropMode();
+  const allowed = String(event.dataTransfer.effectAllowed || '');
+  // Só cópia (ou atalho, para quem só oferece isso): com "mover", o programa de origem apagaria o arquivo
+  const effect = /copy|all|uninitialized/i.test(allowed) ? 'copy' : /link/i.test(allowed) ? 'link' : 'none';
+  event.dataTransfer.dropEffect = mode === 'new' || mode === 'attach' ? effect : 'none';
+  showDropZone(mode, Array.from(event.dataTransfer.items || []).filter((item) => item.kind === 'file').length);
+  return true;
+}
+function onFileDrop(event) {
+  if (!isFileDrag(event)) return;
+  event.preventDefault();
+  const mode = dropMode();
+  hideDropZone();
+  const files = Array.from(event.dataTransfer.files || []); // só existem durante o evento
+  if (files.length && (mode === 'new' || mode === 'attach')) dropFiles(files);
+}
+
+/** Por que alguns dos arquivos soltos não entraram (nomes entre aspas; mais de um = a contagem). */
+function droppedProblems(r) {
+  const names = (list) => (Array.isArray(list) ? list.filter((n) => typeof n === 'string') : []);
+  const out = [];
+  const say = (list, one, many) => {
+    if (list.length === 1) out.push(['“', el('bdi', { text: list[0] }), `” ${one}`]);
+    else if (list.length) out.push([`${list.length.toLocaleString('pt-BR')} ${many}`]);
+  };
+  say(names(r.folders), 'é uma pasta: compacte em .zip para anexar.', 'pastas ficaram de fora: compacte em .zip para anexar.');
+  say(names(r.large), 'passa do limite de 25 MB.', 'arquivos passam do limite de 25 MB.');
+  say(names(r.failed), 'não pôde ser lido.', 'arquivos não puderam ser lidos.');
+  return out;
+}
+
+async function dropFiles(files) {
+  const c = state.compose;
+  let r = null;
+  try {
+    // Sem editor, a janela vem para a frente: falta escrever para quem vai. Com ele, quem arrasta segue no outro programa
+    r = await api.dropFiles(files, { focus: !c });
+  } catch {
+    r = null;
+  }
+  if (!r || !Array.isArray(r.files)) {
+    toast('Não foi possível anexar o que você arrastou.', { error: true });
+    return;
+  }
+  const problems = droppedProblems(r);
+  if (r.files.length) {
+    const now = state.compose;
+    const left = r.files.length === 1 ? 'O arquivo não foi anexado' : `Os ${r.files.length.toLocaleString('pt-BR')} arquivos não foram anexados`;
+    let extra = Number.isInteger(r.extra) && r.extra > 0 ? r.extra : 0;
+    // O que mudou enquanto os arquivos eram lidos (um disco de rede pode demorar): nada entra numa mensagem que já saiu,
+    // nem em outra que a pessoa abriu nesse meio (a que um arrasto anterior abriu, sim)
+    if ((c && now !== c) || (now && now.sending)) problems.unshift([`${left}: a mensagem foi enviada ou fechada antes.`]);
+    else if (!c && now && !now.fromDrop) problems.unshift([`${left}: você abriu outra mensagem antes. Arraste de novo para anexar nela.`]);
+    else if (now) {
+      restoreCompose();
+      extra += addAttachments(now, r.files);
+      if (extra) problems.push([extraFilesText(extra)]);
+    } else if (!closeModalIfClean()) problems.unshift([`${left}: feche esta janela e arraste de novo.`]);
+    else {
+      if (!(await openCompose({ mode: 'new', attachments: r.files }))) return;
+      if (state.compose) state.compose.fromDrop = true;
+      if (extra) problems.push([extraFilesText(extra)]);
+    }
+  }
+  if (problems.length) toast(problems.flatMap((text, i) => (i ? [' ', ...text] : text)), { error: true });
+}
+
+function wireFileDrop() {
+  for (const type of ['pointerdown', 'pointermove']) window.addEventListener(type, (event) => { touchLast = event.pointerType === 'touch'; }, { capture: true, passive: true });
+  for (const type of ['mousemove', 'mousedown', 'wheel', 'touchstart']) document.addEventListener(type, onPointerInside, { capture: true, passive: true });
+  document.addEventListener('dragenter', onFileDrag);
+  document.addEventListener('dragover', (event) => {
+    if (onFileDrag(event)) event.paletteDrop = true;
+  }, true);
+  document.addEventListener('dragleave', (event) => {
+    if (!event.relatedTarget) hideDropZone(); // saiu da tela, ou desistiu (Esc)
+  });
+  document.addEventListener('drop', onFileDrop, true);
 }
 
 /** Endereços, quantidade e anexos do editor, conferidos (Enviar e Enviar mais tarde) → { to, cc, bcc } | null. */
@@ -10547,6 +10727,9 @@ function handleEvent(name, data) {
       // Larguras (1.8): idem; no meio de um arrasto daqui, a resposta da gravação traz as duas
       if (data && data.paneWidths && !widthsBusy()) applyPaneWidths(data.paneWidths);
       break;
+    case 'pointer':
+      onPointerEvent(data);
+      break;
     case 'body-key':
       if (data) onBodyKey(data.key);
       break;
@@ -11252,8 +11435,9 @@ function wire() {
   }
 
   document.addEventListener('keydown', onKeydown);
-  // Arquivo solto na tela não navega a view (o main também barra); fora das pastas (mensagem arrastada para uma delas)
-  // não há para onde soltar
+  wireFileDrop();
+  // Fora os arquivos do computador (1.9), só as pastas recebem algo (uma mensagem arrastada da lista); nada que se solte
+  // aqui navega a view (o main também barra)
   document.addEventListener('dragover', (event) => {
     event.preventDefault();
     if (event.paletteDrop) return;

@@ -93,7 +93,7 @@
       <footer class="compose-foot">
         <button id="compose-send" class="btn primary" type="button"><span class="ico-slot" aria-hidden="true"></span><span class="lbl">Enviar</span></button>
         <button id="compose-later" class="icon-btn" type="button" title="Enviar mais tarde (⌘⇧Enter)" aria-label="Enviar mais tarde"></button>
-        <button id="compose-attach" class="icon-btn" type="button" title="Anexar arquivos" aria-label="Anexar arquivos"></button>
+        <button id="compose-attach" class="icon-btn" type="button" title="Anexar arquivos (ou arraste para cá)" aria-label="Anexar arquivos"></button>
         <button id="compose-templates" class="icon-btn" type="button" title="Modelos (⌘⇧M)" aria-label="Modelos" aria-haspopup="true" aria-expanded="false"></button>
         <span id="compose-hint" class="compose-hint"></span>
         <span id="compose-fields" class="compose-fields" hidden></span>
@@ -101,6 +101,10 @@
         <button id="compose-discard" class="icon-btn" type="button" title="Descartar" aria-label="Descartar"></button>
       </footer>
     </section>
+  </div>
+  <!-- Área de soltar (1.9): só aparece com um arquivo do computador sendo arrastado por cima da tela -->
+  <div id="drop-zone" class="drop-zone" aria-hidden="true" hidden>
+    <div class="drop-frame"><span class="ico-slot"></span><b></b><span class="drop-note"></span></div>
   </div>
   <div id="modal-root"></div>
   <div id="toasts" aria-live="polite"></div>

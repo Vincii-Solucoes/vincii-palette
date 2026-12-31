@@ -270,6 +270,11 @@ const FLAGS = ['\\Seen', '\\Flagged', '\\Answered'];
 const MAX_BODY = 2 * 1024 * 1024;
 const MAX_ATTACHMENTS = 50;
 const MAX_ATTACH_BYTES = 25 * 1024 * 1024;
+// Arquivo escolhido ou arrastado: quanto o token vale (o editor pode ficar aberto com o anexo por horas)
+const ATTACH_TTL = 24 * 60 * 60 * 1000;
+const DROP_STAT_MS = 10000; // disco de rede que não responde: o arquivo solto fica de fora
+const DROP_COPY_BYTES = 4 * MAX_ATTACH_BYTES; // o que um arrasto copia da pasta temporária do sistema (cada um até 25 MB)
+const DROP_RAISE_MS = 2000; // demorou mais que isso para ler: a pessoa já pode estar em outra coisa, e a janela fica
 
 function uidList(value, max = 500) {
   if (!Array.isArray(value) || !value.length || value.length > max || !value.every(isUid)) return null;
@@ -583,7 +588,7 @@ const hasSeparateSmtp = (s) => !!(s && typeof s.smtpPassword === 'string' && s.s
 // A sessão da descoberta automática só fala https (inclusive nos redirecionamentos): uma vez por processo
 const guardedDiscoverSessions = new WeakSet();
 
-function createMailService({ app, store, manager, notify, showAccount, logCall, pickFiles = null, pickSave = null, getWin, isSmoke = false, setSetting = null, isSuspended = () => false, isOnline = () => net.isOnline(), blocker = null }) {
+function createMailService({ app, store, manager, notify, showAccount, logCall, pickFiles = null, pickSave = null, getWin, raiseWindow = null, isSmoke = false, setSetting = null, isSuspended = () => false, isOnline = () => net.isOnline(), blocker = null }) {
   const userData = app.getPath('userData');
   const tmpRoot = path.join(userData, 'mail-tmp');
   const log = (message) => logCall(`e-mail ${message}`);
@@ -752,7 +757,14 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
 
   const states = new Map(); // id → { state, message?, error?, retryIn? }
   const pendingOpen = new Map(); // id → dados do 'open' esperando a tela carregar
-  const tokens = new Map(); // token → { account, path, name, size, expires, job? } (arquivos para anexar; job = cópia de um agendado)
+  // token → { account, path, name, size, expires, job?, temp? } (arquivos para anexar; job = cópia de um agendado; temp =
+  // pasta em mail-tmp só dele, de um arquivo arrastado que não veio do disco: sai junto com o token)
+  const tokens = new Map();
+  function forgetToken(token) {
+    const item = tokens.get(token);
+    tokens.delete(token);
+    if (item && item.temp) fs.rm(item.temp, { recursive: true, force: true }, () => {});
+  }
   const bursts = new Map(); // id → rajada de e-mails novos (agrupamento das notificações)
   const chains = new Map(); // id → fila de configure/start/forget da conta
   const notified = []; // smoke: notificações mostradas (ou suprimidas, com o motivo) e o clique de cada uma
@@ -947,10 +959,10 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
         return token;
       },
       dropJob: (job) => {
-        for (const [token, item] of tokens) if (item.job === job) tokens.delete(token);
+        for (const [token, item] of tokens) if (item.job === job) forgetToken(token);
       },
       drop: (list) => {
-        for (const token of list) tokens.delete(token);
+        for (const token of list) forgetToken(token);
       },
     },
     sigs,
@@ -1535,7 +1547,7 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
     states.delete(id);
     pendingOpen.delete(id);
     bursts.delete(id);
-    for (const [token, item] of tokens) if (item.account === id) tokens.delete(token);
+    for (const [token, item] of tokens) if (item.account === id) forgetToken(token);
     removeAccountData(id);
     enqueue(id, async () => {
       if (worker) await rpc('forget', { account: id });
@@ -1707,7 +1719,7 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
 
   function sweepTokens() {
     const now = Date.now();
-    for (const [token, item] of tokens) if (item.expires < now) tokens.delete(token);
+    for (const [token, item] of tokens) if (item.expires < now) forgetToken(token);
   }
 
   const invalid = (message) => ({ error: { code: 'invalid', message: message || ERROR_TEXT.invalid } });
@@ -1986,7 +1998,7 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
           // A versão da assinatura sumiu do disco: o e-mail saiu sem a parte rica e a tela avisa
           if (checked.sigSkipped && result.value && typeof result.value === 'object' && !result.value.duplicate && (!result.value.signature || result.value.signature === 'none')) result.value.signature = 'skipped';
           // Enviado (ou repetido) — os anexos escolhidos não servem mais; com erro, ficam para reenviar
-          for (const token of checked.used || []) tokens.delete(token);
+          for (const token of checked.used || []) forgetToken(token);
           afterSendOk(id, params, result.value);
           if (!(result.value && result.value.duplicate)) harvestSent(id, params.message);
         },
@@ -2140,6 +2152,123 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
     }
     manager.focusActive();
     return Array.isArray(paths) ? paths : [];
+  }
+
+  /** Arquivo do computador para anexar → o que a tela recebe dele: { token, name, size }. */
+  function attachToken(account, file, size, { name = safeFilename(path.basename(file)), ...extra } = {}) {
+    const token = crypto.randomUUID();
+    tokens.set(token, { account, path: file, name, size, expires: Date.now() + ATTACH_TTL, ...extra });
+    return { token, name, size };
+  }
+
+  /** O arquivo solto dá para anexar? 'file' (com o tamanho), 'folder' ou null (sumiu, sem permissão, disco que não responde). */
+  async function statDropped(file) {
+    let timer = null;
+    const late = new Promise((resolve) => (timer = setTimeout(() => resolve(null), DROP_STAT_MS)));
+    const look = (async () => {
+      const st = await fs.promises.stat(file);
+      if (st.isDirectory()) return { kind: 'folder' };
+      if (!st.isFile()) return null;
+      await fs.promises.access(file, fs.constants.R_OK);
+      return { kind: 'file', size: st.size };
+    })().catch(() => null);
+    const result = await Promise.race([look, late]);
+    clearTimeout(timer);
+    return result;
+  }
+
+  /** O arquivo está na pasta temporária do sistema? Some sem avisar: a miniatura da captura de tela, o que sai de um .zip aberto. */
+  async function inSystemTemp(file) {
+    try {
+      const [root, real] = await Promise.all([fs.promises.realpath(app.getPath('temp')), fs.promises.realpath(file)]);
+      const rel = path.relative(root, real); // no Windows não diferencia maiúsculas
+      return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Pasta só de um arquivo arrastado, em mail-tmp. `write(caminho)` grava o arquivo. → o anexo, ou null. O token não vence:
+   * esta cópia costuma ser a única, e o editor pode ficar aberto por dias. Sai depois do envio, com a conta ou ao sair do app.
+   */
+  async function dropCopy(account, name, size, write) {
+    const temp = path.join(tmpRoot, crypto.randomBytes(12).toString('hex'));
+    // Nome oculto ganha um "_": a limpeza de mail-tmp lê a marca .opened das pastas (rescueEdited)
+    const target = path.join(temp, name.startsWith('.') ? `_${name}` : name);
+    try {
+      await fs.promises.mkdir(temp, { recursive: true, mode: 0o700 });
+      await write(target);
+      return attachToken(account, target, size, { name, temp, expires: Infinity });
+    } catch {
+      fs.rm(temp, { recursive: true, force: true }, () => {});
+      return null;
+    }
+  }
+
+  /**
+   * Arquivos soltos na tela de e-mail → { files: [{ token, name, size }], folders, large, failed (nomes), extra (além de 50) }.
+   * Cada item é { path, name } (arquivo do disco, lido na hora de enviar, como no clipe) ou { name, bytes } (sem arquivo:
+   * uma imagem arrastada do navegador), que vai para uma pasta só dele em mail-tmp e sai com o token. O que está na pasta
+   * temporária do sistema é copiado já para lá: some antes do envio.
+   */
+  async function droppedFiles(id, list, opts) {
+    const out = { files: [], folders: [], large: [], failed: [], extra: plainObject(opts) && Number.isInteger(opts.extra) && opts.extra > 0 ? opts.extra : 0 };
+    if (!Array.isArray(list)) return out;
+    const at = Date.now();
+    sweepTokens();
+    const fileOf = (item) => (typeof item.path === 'string' && item.path.length <= 4096 && !item.path.includes('\0') && path.isAbsolute(item.path) ? item.path : null);
+    const items = list.slice(0, 200).filter((item) => plainObject(item) && (item.path == null || fileOf(item)));
+    const stats = await Promise.all(items.map((item) => (fileOf(item) ? statDropped(fileOf(item)) : null)));
+    let bytes = 0;
+    let copied = 0;
+    for (const [i, item] of items.entries()) {
+      const file = fileOf(item);
+      const name = safeFilename((typeof item.name === 'string' && item.name) || (file ? path.basename(file) : ''));
+      if (out.files.length >= MAX_ATTACHMENTS) {
+        out.extra++;
+        continue;
+      }
+      if (file) {
+        const st = stats[i];
+        if (!st) out.failed.push(name);
+        else if (st.kind === 'folder') out.folders.push(name);
+        else if (st.size <= MAX_ATTACH_BYTES && copied + st.size <= DROP_COPY_BYTES && (await inSystemTemp(file))) {
+          copied += st.size;
+          const copy = await dropCopy(id, name, st.size, async (target) => {
+            await fs.promises.copyFile(file, target, fs.constants.COPYFILE_EXCL);
+            await fs.promises.chmod(target, 0o600);
+          });
+          if (copy) out.files.push(copy);
+          else out.failed.push(name);
+        } else out.files.push(attachToken(id, file, st.size, { name }));
+        continue;
+      }
+      if (item.large === true || (item.bytes instanceof Uint8Array && bytes + item.bytes.byteLength > MAX_ATTACH_BYTES)) {
+        out.large.push(name);
+        continue;
+      }
+      if (!(item.bytes instanceof Uint8Array)) {
+        out.failed.push(name);
+        continue;
+      }
+      bytes += item.bytes.byteLength;
+      const copy = await dropCopy(id, name, item.bytes.byteLength, (target) => fs.promises.writeFile(target, item.bytes, { mode: 0o600, flag: 'wx' }));
+      if (copy) out.files.push(copy);
+      else out.failed.push(name);
+    }
+    if (!isMailAccount(id)) {
+      for (const f of out.files) forgetToken(f.token); // a conta foi removida enquanto os arquivos eram lidos
+      return { ...out, files: [] };
+    }
+    log(`conta="${nameOf(id)}" arrastados: anexos=${out.files.length} pastas=${out.folders.length} grandes=${out.large.length} sem leitura=${out.failed.length} a mais=${out.extra}`);
+    // Solto sem editor aberto: a mensagem nova espera o destinatário, então a janela vem para a frente (se a conta ainda é
+    // a da tela e a leitura foi rápida)
+    if (out.files.length && plainObject(opts) && opts.focus === true && typeof raiseWindow === 'function' && manager.activeId === id && Date.now() - at < DROP_RAISE_MS) {
+      raiseWindow();
+      manager.focusActive();
+    }
+    return out;
   }
 
   /** Um arquivo da assinatura (imagem ou HTML), pelo seletor do Palette (Linux, smoke) ou o do sistema. */
@@ -2424,13 +2553,13 @@ function createMailService({ app, store, manager, notify, showAccount, logCall, 
           continue;
         }
         if (!st.isFile()) continue;
-        const token = crypto.randomUUID();
-        const name = safeFilename(path.basename(file));
-        tokens.set(token, { account: id, path: file, name, size: st.size, expires: Date.now() + 60 * 60 * 1000 });
-        out.push({ token, name, size: st.size });
+        out.push(attachToken(id, file, st.size));
       }
       return out;
     });
+
+    // Arquivos arrastados para a tela (1.9): o caminho vem do preload (webUtils), nunca da página; sem caminho, os bytes
+    handleMail('mail:drop-files', (id, list, opts) => droppedFiles(id, list, opts));
 
     handleMail('mail:save-attachment', async (id, p) => {
       const a = attachmentParams(p);

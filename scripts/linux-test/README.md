@@ -45,7 +45,9 @@ sem ele, o resumo do e-mail reprova e diz como montar. Com `MAIL_HOST` o script 
 `PALETTE_SCHEDULE_MIN_MS=10000` (o agendar em 10 s), `PALETTE_MAIL_BATCH_CHUNK=2` (os lotes da seleção em pedaços de
 2: a etapa "seleção" confere 3 `move` para 5 mensagens) e `PALETTE_SMOKE_SELKEYS=1` (a mesma etapa pede Ctrl+A e
 Ctrl+Z reais, que o script manda pelo `xdotool` quando aparecem as marcas `sel-keys-a`/`sel-keys-z`: `selKeysReal`; e a
-etapa "larguras", T e Esc com o foco no texto do e-mail, marcas `body-key-t`/`body-key-esc`: `paneBodyKeys`).
+etapa "larguras", T e Esc com o foco no texto do e-mail, marcas `body-key-t`/`body-key-esc`: `paneBodyKeys`;
+e a etapa "arrastar": arquivos arrastados com o mouse de uma janelinha GTK, `drag-source.py`, pelos gestos que o smoke
+escreve em `drop-N`, um por linha: `dropReal`; o que o script fez fica em `xdotool-drop.log`).
 
 Saída em `out/`: `app-<modo>.log` (linhas `[dialog-test]`), capturas `shot-<modo>-<t>s.png` e as janelas X
 (`windows-<modo>-<t>s.txt`). Se aparecer uma janela "Teste (main)", o diálogo do processo principal abriu.

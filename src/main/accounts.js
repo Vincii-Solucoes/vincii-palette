@@ -8,7 +8,7 @@ const { EventEmitter } = require('node:events');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { BrowserWindow, Menu, WebContentsView, clipboard, dialog, session, shell } = require('electron');
+const { BrowserWindow, Menu, WebContentsView, clipboard, dialog, screen, session, shell } = require('electron');
 const { RAIL_WIDTH, FRAME_MARGIN, FRAME_RADIUS, SERVICES, isService, ACCOUNT_COLORS, BG, MAX_NAME_LENGTH, AVATAR_KINDS, ACCOUNT_ICON_KEYS, MAX_IMAGE_DATA_URL } = require('./constants');
 
 // Título da aba durante uma chamada recebida (pt-BR usa "Ligação"; "chamada" por garantia)
@@ -16,6 +16,7 @@ const CALL_TITLE_RE = /(liga[çc][ãa]o|chamada) de (voz|v[ií]deo) recebida|inc
 const { configureSession, applySpellLanguages, USER_AGENT } = require('./wa-session');
 const { keepAwakeReason, hideTiming, trimBlockReason, trimRetryIn } = require('./hiding');
 const { forwardBodyKeys } = require('./mail/body-keys');
+const { watchPointer } = require('./mail/pointer-watch');
 const MEM_REPLY_MS = 3000; // linha "memória" (1.7): quanto o main espera a resposta de cada view
 
 const PRELOAD = path.join(__dirname, '..', 'preload', 'account.js');
@@ -545,10 +546,13 @@ class AccountManager extends EventEmitter {
     wc.on('will-attach-webview', (event) => event.preventDefault());
     wc.on('context-menu', (_event, params) => this.showPageContextMenu(wc, params, { mail: true }));
     forwardBodyKeys(wc); // T, Esc, J e K depois de um clique no texto do e-mail (1.8)
+    // Arquivo arrastado direto para o texto do e-mail (1.9): o ponteiro saiu da tela?
+    entry.pointer = watchPointer(wc, { win: this.win, view, screen, isShown: () => !this.modalOpen && this.activeId === account.id });
     wc.on('did-finish-load', () => {
       entry.loaded = true;
       entry.forceUnload = false;
       entry.crashes = 0;
+      entry.pointer.refresh();
       this.emit('mail-view-loaded', account.id);
       this.emit('change', this.state());
     });
@@ -703,6 +707,7 @@ class AccountManager extends EventEmitter {
       const visible = showViews && id === this.activeId;
       if (visible && entry.trueHidden) this.unhide(id, 'tela'); // acorda antes de aparecer (o 1º quadro já sai normal)
       entry.view.setVisible(visible);
+      if (visible && entry.pointer) entry.pointer.refresh();
       if (visible) entry.shown = true; // linha "memória": para o Chromium, a view mostrada uma vez segue "visível"
     }
     this.refreshHiding();

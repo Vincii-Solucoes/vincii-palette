@@ -56,6 +56,7 @@ ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron scripts/mail-test/engine-tes
 ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron scripts/mail-test/engine-edge-test.js   # casos de borda do motor, sem contêiner
 node scripts/mail-test/criteria-test.js                # critérios de busca e campos do resumo, sem servidor (< 1 s)
 node scripts/mail-test/threads-test.js                 # agrupamento das conversas da lista (threads.js), sem DOM (< 1 s)
+node scripts/mail-test/pointer-test.js                 # quando o ponteiro saiu da tela de e-mail (pointer-watch.js), sem Electron (~4 s)
 node scripts/mail-test/scheduler-test.js               # o agendador do "Enviar mais tarde" (relógio e motor falsos), < 20 s
 ./node_modules/.bin/electron scripts/mail-test/sanitize-test.js                         # o sanitize.js de verdade (links enganosos, citação recolhida)
 ./node_modules/.bin/electron scripts/mail-test/service-test.js                          # o main do e-mail (canais, tabela da tela, modelos, agendados), sem servidor
@@ -642,6 +643,8 @@ PALETTE_SMOKE_MAIL=127.0.0.1:1993:1143:1465:1587 PALETTE_MAIL_FAKE_SAFESTORAGE=1
   `viewApiNarrow` confere a lista exata do `window.mail` (19 chaves, com as da 1.6.0: `updateTags`, `contacts`,
   `forgetContact`, `clearContacts`, `setConversations`, `signaturePickImage`, `signatureImport`, `signatureFetch`,
   `signaturePreview`).
+- A janela do teste pode ficar coberta por outro programa: o `run-mac.sh` abre o app com
+  `--disable-backgrounding-occluded-windows` (só no teste) e ela continua sendo desenhada. A tela precisa estar desbloqueada.
 - `run-mac.sh` reconstrói a imagem se algo mudou (cache do Docker), sobe ou reaproveita o contêiner, zera as caixas e
   roda `PALETTE_SMOKE_ONLY=mail PALETTE_SMOKE_MAIL=127.0.0.1:1993:1143:1465:1587 PALETTE_MAIL_FAKE_SAFESTORAGE=1
   PALETTE_STUCK_MS=45000 PALETTE_SCHEDULE_MIN_MS=10000 PALETTE_MAIL_BATCH_CHUNK=2 electron .` com perfil novo em `smoke.nosync/mail/profile`. Saída em `smoke.nosync/mail/`: `smoke.json` (chave

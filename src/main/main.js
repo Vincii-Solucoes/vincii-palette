@@ -233,6 +233,7 @@ function createWindow() {
     pickFiles: useOwnPicker || SMOKE_DIR ? (spec) => picker.open(spec) : null,
     pickSave: useOwnPicker || SMOKE_DIR ? (spec) => picker.save(spec) : null,
     getWin: () => win,
+    raiseWindow: showWindow, // arquivo arrastado que abriu o editor (1.9)
     isSmoke: !!SMOKE_DIR,
     setSetting: (key, value) => applySetting(key, value), // "Agrupar conversas" na própria tela de e-mail
     isSuspended: () => systemSuspended, // dormindo (DarkWake): agendados não saem

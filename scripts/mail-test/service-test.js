@@ -114,6 +114,11 @@
 //      expect, modo, subpastas e caixa; sem caixa, caixa malformada (maiúsculas, 15, 17, número, null), sem subpastas ou
 //      subpastas fora do formato (texto, fração, negativa, acima de 10 milhões) = invalid sem RPC; 'canceled' do motor
 //      chega com a frase. (Roda antes da 7.)
+//  25. Arquivos arrastados (1.9): mail:drop-files — arquivo do disco vira token (o caminho não volta à tela e vai certo
+//      ao motor no envio), pasta, sumido e sem permissão ficam de fora com o nome; caminho relativo, com NUL, número ou
+//      longo é ignorado; bytes vão para uma pasta 0700 só deles em mail-tmp (arquivo 0600, nome limpo) que sai depois do
+//      envio, com a conta removida e ao encerrar; acima de 25 MB somados e de 50 arquivos ficam de fora; a janela só vem
+//      para a frente com algo anexado e sem editor; de fora da tela = null; log só com contagens. (Roda antes da 7.)
 // Imprime PASS/FAIL por conferência; código de saída ≠ 0 se alguma falhar. Leva poucos segundos.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -1446,6 +1451,7 @@ async function main() {
   await batchChunkFixes();
   await boxFixes();
   await folderBoxFixes();
+  await droppedFilesPart();
 
   // 7. Logs
   console.log('== 7. logs');
@@ -2016,6 +2022,176 @@ async function folderBoxFixes() {
     check("'canceled' do motor (outra caixa) chega à tela com a frase, sem o detail", !!other && other.ok === false && other.error.code === 'canceled' && other.error.message === 'A conta mudou desde a confirmação.' && !('detail' in other.error) && !JSON.stringify(other).includes('segredo'), other);
   } finally {
     await Promise.race([fSvc.shutdown(), new Promise((r) => setTimeout(r, 4000))]);
+    electron.utilityProcess.fork = realFork;
+    handlers.clear();
+    for (const [k, v] of handlersBefore) handlers.set(k, v);
+  }
+}
+
+// ---------- 25. (1.9) arquivos arrastados para a tela ----------
+
+async function droppedFilesPart() {
+  console.log('== 25. arquivos arrastados: tokens, o que fica de fora, os sem caminho em mail-tmp e a janela para a frente');
+  const posted = [];
+  const realFork = electron.utilityProcess.fork;
+  electron.utilityProcess.fork = () => {
+    const proc = new EventEmitter();
+    proc.stdout = null;
+    proc.stderr = null;
+    proc.postMessage = (msg) => {
+      posted.push(JSON.parse(JSON.stringify(msg)));
+      if (!msg || msg.type !== 'call') return;
+      const sentOk = { messageId: '<x@exemplo.test>', savedToSent: null, sentSaved: false, accepted: ['ana@exemplo.test'], rejected: [], signature: 'none' };
+      setImmediate(() => {
+        proc.emit('message', { type: 'result', id: msg.id, ok: true, value: msg.method === 'send' ? sentOk : null });
+        if (msg.method === 'shutdown') setImmediate(() => proc.emit('exit', 0));
+      });
+    };
+    proc.kill = () => setImmediate(() => proc.emit('exit', 0));
+    setImmediate(() => proc.emit('spawn'));
+    return proc;
+  };
+  const handlersBefore = new Map(handlers);
+  const mgr = makeManager();
+  mgr.accounts.push({ ...mgr.accounts[0], id: 'm2', name: 'Outra', mail: { ...mgr.accounts[0].mail, email: 'outra@exemplo.test' } });
+  const raised = [];
+  mgr.focusActive = () => raised.push('foco');
+  const dSvc = createMailService({
+    app,
+    store: { get: () => ({}), flush: () => {} },
+    manager: mgr,
+    notify: () => {},
+    showAccount: () => {},
+    logCall: (line) => logs.push(String(line)),
+    getWin: () => null,
+    raiseWindow: () => raised.push('janela'),
+    isSmoke: true,
+  });
+  dSvc.registerIpc(() => {});
+  // O perfil do teste já fica na pasta temporária do sistema: a "temporária" daqui é outra
+  const systemTemp = app.getPath('temp');
+  const fakeTemp = path.join(PROFILE, 'temporaria');
+  fs.mkdirSync(fakeTemp, { recursive: true });
+  app.setPath('temp', fakeTemp);
+  const tmp = path.join(PROFILE, 'mail-tmp');
+  const kept = () => (fs.existsSync(tmp) ? fs.readdirSync(tmp) : []);
+  const dir = path.join(PROFILE, 'soltos');
+  fs.mkdirSync(path.join(dir, 'Fotos da viagem'), { recursive: true });
+  const file = (name, size = 12) => {
+    const f = path.join(dir, name);
+    fs.writeFileSync(f, Buffer.alloc(size, 7));
+    return f;
+  };
+  const drop = (list, opts = { focus: false, extra: 0 }, event = good()) => invoke('mail:drop-files', event, list, opts);
+  const send25 = (tokens) => callOf('send', { message: { to: [{ name: '', address: 'ana@exemplo.test' }], cc: [], bcc: [], subject: 'Oi', text: 'Oi', inReplyTo: null, references: [], attachments: tokens.map((token) => ({ token })), forward: null, replyTo: null } });
+  const lastSend = () => posted.filter((m) => m.type === 'call' && m.method === 'send').map((m) => m.params.message).pop();
+  const settleTmp = async (n) => {
+    for (let i = 0; i < 40 && kept().length !== n; i++) await new Promise((r) => setTimeout(r, 25));
+    return kept().length === n;
+  };
+  try {
+    const logAt = logs.length;
+    // Do disco: token, nome e tamanho; nada de caminho para a tela; o motor recebe o caminho no envio
+    const pdf = file('relatório final.pdf', 2048);
+    const r1 = await drop([{ path: pdf }, { path: path.join(dir, 'Fotos da viagem') }, { path: path.join(dir, 'sumiu.txt') }]);
+    check('arquivo do disco: token, nome e tamanho, sem o caminho; pasta e arquivo que sumiu ficam de fora com o nome', !!r1 && r1.files.length === 1 && /^[0-9a-f-]{36}$/.test(r1.files[0].token) && r1.files[0].name === 'relatório final.pdf' && r1.files[0].size === 2048 && r1.folders.join() === 'Fotos da viagem' && r1.failed.join() === 'sumiu.txt' && r1.large.length === 0 && r1.extra === 0 && !JSON.stringify(r1).includes(PROFILE), r1);
+    check('com o editor aberto (focus false) a janela não vem para a frente', raised.length === 0, raised);
+    const s1 = await send25([r1.files[0].token]);
+    const m1 = lastSend();
+    check('o envio leva o arquivo do disco pelo caminho; o token vale uma vez', !!s1 && s1.ok === true && m1.attachments.length === 1 && m1.attachments[0].path === pdf && m1.attachments[0].filename === 'relatório final.pdf' && (await send25([r1.files[0].token])).ok === false && fs.existsSync(pdf), { ok: s1 && s1.ok, att: m1 && m1.attachments.length });
+    if (process.platform !== 'win32' && process.getuid() !== 0) {
+      const locked = file('fechado.txt');
+      fs.chmodSync(locked, 0o000);
+      const r = await drop([{ path: locked }]);
+      fs.chmodSync(locked, 0o600);
+      check('arquivo sem permissão de leitura: fica de fora já ao soltar (não só no envio)', r.files.length === 0 && r.failed.join() === 'fechado.txt', r);
+    }
+    // Pedido torto: ignorado
+    const odd = await drop([{ path: 'relativo.txt' }, { path: `${pdf}\0.txt` }, { path: 42 }, { path: `/${'a'.repeat(5000)}` }, 'texto', null, [], { path: '' }, { name: 'sem nada.txt' }]);
+    check('caminho relativo, com NUL, número, longo demais ou item que não é objeto: ignorado', odd.files.length === 0 && odd.folders.length === 0 && odd.failed.join() === 'sem nada.txt', odd);
+    const shapes = [await drop('x'), await drop(null), await drop([], null), await drop([{ path: pdf }], 'x')];
+    check('lista ou opções fora do formato: nada quebra', shapes.slice(0, 3).every((r) => r && r.files.length === 0) && shapes[3].files.length === 1 && raised.length === 0);
+    // Sem arquivo por trás: bytes numa pasta só dele em mail-tmp
+    const before = kept().length;
+    const png = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
+    const r2 = await drop([{ name: '../../fora/im:agem\u202egnp.png', bytes: png }, { name: '.oculto', bytes: new Uint8Array(3) }], { focus: true });
+    const dirs = kept();
+    const all = dirs.flatMap((d) => fs.readdirSync(path.join(tmp, d)).map((n) => path.join(tmp, d, n)));
+    const modes = all.map((f) => [(fs.statSync(f).mode & 0o777).toString(8), (fs.statSync(path.dirname(f)).mode & 0o777).toString(8)].join());
+    check('sem caminho: os bytes vão para uma pasta 0700 só do arquivo em mail-tmp, 0600, com o nome limpo', r2.files.length === 2 && dirs.length === before + 2 && all.every((f) => path.dirname(path.dirname(f)) === tmp) && (process.platform === 'win32' || modes.every((x) => x === '600,700')) && r2.files[0].name === '.._.._fora_im_agemgnp.png' && r2.files[1].name === '.oculto' && all.some((f) => path.basename(f) === '_.oculto') && all.some((f) => fs.readFileSync(f).equals(Buffer.from(png))), { files: r2.files.map((f) => f.name), modes });
+    check('sem editor (focus true) e com algo anexado: a janela vem para a frente e o teclado vai para a conta', raised.join() === 'janela,foco', raised);
+    const s2 = await send25(r2.files.map((f) => f.token));
+    check('depois do envio os temporários saem', s2.ok === true && lastSend().attachments.length === 2 && (await settleTmp(before)), kept());
+    raised.length = 0;
+    await drop([{ path: path.join(dir, 'Fotos da viagem') }], { focus: true });
+    check('nada anexado: a janela fica onde está', raised.length === 0, raised);
+    // Limites: 25 MB somados nos sem caminho, 50 arquivos
+    const big = new Uint8Array(15 * 1024 * 1024);
+    const r3 = await drop([{ name: 'a.bin', bytes: big }, { name: 'b.bin', bytes: big }, { name: 'c.bin', bytes: new Uint8Array(1) }, { name: 'd.bin', large: true }]);
+    check('sem caminho, acima de 25 MB somados: o que passa fica de fora', r3.files.map((f) => f.name).join() === 'a.bin,c.bin' && r3.large.join() === 'b.bin,d.bin', { files: r3.files.map((f) => f.name), large: r3.large });
+    const many = Array.from({ length: 60 }, (_, i) => ({ path: file(`n${i}.txt`) }));
+    const r4 = await drop(many, { focus: false, extra: 7 });
+    check('mais de 50: os 50 primeiros, o resto na contagem (com o que o preload já cortou)', r4.files.length === 50 && r4.files[49].name === 'n49.txt' && r4.extra === 17, { n: r4.files.length, extra: r4.extra });
+    // Na pasta temporária do sistema (miniatura da captura de tela, .zip aberto): copiado já, porque o original some
+    const shotFile = path.join(fakeTemp, 'Captura 1.png');
+    fs.writeFileSync(shotFile, Buffer.from('captura'));
+    const tmpAt = kept().length;
+    const r6 = await drop([{ path: shotFile, name: 'Captura de Tela.png' }, { path: pdf, name: 'Boleto.pdf' }]);
+    fs.rmSync(shotFile);
+    const s6 = r6.files.length === 2 ? await send25([r6.files[0].token]) : null;
+    const sentShot = (lastSend().attachments || [])[0] || {};
+    check('da pasta temporária do sistema: copiado na hora (o original pode sumir), com o nome do File; o resto é lido no lugar', r6.files.map((f) => f.name).join() === 'Captura de Tela.png,Boleto.pdf' && !!s6 && s6.ok === true && path.dirname(path.dirname(sentShot.path || '')) === tmp && sentShot.filename === 'Captura de Tela.png' && (await settleTmp(tmpAt)), { r6, s6: s6 && s6.ok, sentShot: sentShot.filename });
+    // Dois de 15 MB da pasta temporária: cada um é copiado (a soma passa de 25 MB, e a pessoa tira um dos dois)
+    const huge = ['a.bin', 'b.bin'].map((n) => path.join(fakeTemp, n));
+    for (const f of huge) { fs.writeFileSync(f, ''); fs.truncateSync(f, 15 * 1024 * 1024); }
+    const hugeAt = kept().length;
+    const r7 = await drop([...huge.map((p) => ({ path: p, name: path.basename(p) })), { name: 'da pagina.png', bytes: new Uint8Array(300) }]);
+    for (const f of huge) fs.rmSync(f);
+    const s7 = r7.files.length === 3 ? await send25([r7.files[1].token]) : null;
+    check('dois de 15 MB da pasta temporária e uma imagem da página: os três copiados; o segundo sai com o original já apagado', r7.files.length === 3 && r7.large.length === 0 && (await settleTmp(hugeAt + 2)) && !!s7 && s7.ok === true && path.dirname(path.dirname(((lastSend().attachments || [])[0] || {}).path || '')) === tmp, { r7: { files: r7.files.length, large: r7.large }, kept: kept().length - hugeAt, s7: s7 && s7.ok });
+    // O rascunho fica aberto por mais de um dia: o que só existe na cópia não vence; o que está no disco é escolhido de novo
+    fs.writeFileSync(shotFile, Buffer.from('captura'));
+    const r8 = await drop([{ path: shotFile, name: 'Captura.png' }, { name: 'web.png', bytes: new Uint8Array(40) }, { path: pdf }]);
+    fs.rmSync(shotFile);
+    const realNow = Date.now;
+    Date.now = () => realNow() + 25 * 60 * 60 * 1000;
+    let s8 = [];
+    try {
+      for (const f of r8.files) s8.push(await send25([f.token]));
+    } finally {
+      Date.now = realNow;
+    }
+    check('25 h depois: a cópia da captura e a imagem da página ainda saem; o arquivo do disco expirou', s8.length === 3 && s8[0].ok === true && s8[1].ok === true && s8[2].ok === false && /expirou/.test((s8[2].error || {}).message || ''), s8.map((x) => x.ok || (x.error || {}).message));
+    // Demorou para ler, ou a pessoa já trocou de conta: a janela não vem
+    const realStat = fs.promises.stat;
+    fs.promises.stat = async (...a) => { await new Promise((r) => setTimeout(r, 2200)); return realStat(...a); };
+    const slow = await drop([{ path: pdf }], { focus: true });
+    fs.promises.stat = realStat;
+    mgr.activeId = 'm2';
+    const elsewhere = await drop([{ path: pdf }], { focus: true });
+    mgr.activeId = 'm1';
+    check('leitura demorada ou outra conta na tela: anexa sem trazer a janela', slow.files.length === 1 && elsewhere.files.length === 1 && raised.length === 0, raised);
+    // Outra conta, fora da tela, conta removida
+    const stranger = await drop([{ path: pdf }], { focus: true }, { sender: { mainFrame }, senderFrame: mainFrame });
+    const child = await drop([{ path: pdf }], { focus: true }, { sender: webContents, senderFrame: { ...mainFrame, routingId: 99 } });
+    check('de fora da tela de e-mail (ou de um quadro dentro dela): null', stranger === null && child === null && raised.length === 0, { stranger, child });
+    const now = kept().length;
+    const pending = drop([{ name: 'z.bin', bytes: new Uint8Array(8) }], { focus: true });
+    const gone = mgr.accounts.shift();
+    const r5 = await pending;
+    check('conta removida enquanto os arquivos eram lidos: nada anexado, sem temporário, sem trazer a janela', !!r5 && r5.files.length === 0 && (await settleTmp(now)) && raised.length === 0, { r5, tmp: kept().length - now });
+    mgr.accounts.unshift(gone);
+    dSvc.onAccountRemoved('m1');
+    check('remover a conta tira os temporários dela', await settleTmp(0), kept());
+    const lines = logs.slice(logAt).filter((l) => l.includes('arrastados'));
+    check('o log traz só contagens (nenhum nome de arquivo nem pasta)', lines.length > 0 && lines.every((l) => /arrastados: anexos=\d+ pastas=\d+ grandes=\d+ sem leitura=\d+ a mais=\d+$/.test(l)) && !/relatório|Fotos|sumiu|oculto/.test(lines.join()), lines[0]);
+    await drop([{ name: 'fica.bin', bytes: new Uint8Array(8) }]);
+    const left = kept().length;
+    await Promise.race([dSvc.shutdown(), new Promise((r) => setTimeout(r, 4000))]);
+    check('ao encerrar, mail-tmp some', left === 1 && kept().length === 0, { left, after: kept().length });
+  } finally {
+    app.setPath('temp', systemTemp);
+    await Promise.race([dSvc.shutdown(), new Promise((r) => setTimeout(r, 4000))]);
     electron.utilityProcess.fork = realFork;
     handlers.clear();
     for (const [k, v] of handlersBefore) handlers.set(k, v);
